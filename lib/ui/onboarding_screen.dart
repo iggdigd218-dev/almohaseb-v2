@@ -25,6 +25,7 @@ import '../core/l10n.dart';
 import '../core/security.dart';
 import '../core/sfx.dart';
 import '../core/theme.dart';
+import '../data/google_drive_service.dart';
 import '../data/providers.dart';
 import '../data/repository.dart';
 import '../data/sync/account_workspace.dart';
@@ -607,6 +608,16 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       try {
         CloudControlService.instance.stop();
       } catch (_) {}
+      try {
+        final db = await repo.database;
+        await GoogleAuthService(db).signOut();
+      } catch (_) {}
+      try {
+        await GoogleDriveService.instance.signOut();
+      } catch (_) {}
+      try {
+        await FirebaseAuthRest.clearSession(repo, keepDatabaseOpen: true);
+      } catch (_) {}
       await repo.setSetting('account.type', 'individual');
       await completeOnboarding(
         repo,
@@ -618,12 +629,14 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       await repo.setSetting('account.type', 'individual');
       await repo.setSetting('account.email', '');
       await repo.setSetting('email', '');
+      await repo.setSetting('drive.backup_email', '');
       await repo.setSetting('cloudWorkspaceProvisioned', '0');
       await repo.setSetting('sync.workspaceId', 'default');
       repo.debugSetWorkspaceId('default');
       try {
         final db = await repo.database;
         final now = DateTime.now().toIso8601String();
+        await db.delete('google_auth');
         await db.delete('workspaces', where: "id != 'default'");
         await db.insert(
           'workspaces',
@@ -659,14 +672,11 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
   Future<void> _resolveWorkspaceOrRedirectToRegister({
     required FirebaseAccount account,
     required bool isLoginFlow,
+    bool redirectToRegisterIfNotFound = false,
   }) async {
     final repo = ref.read(repoProvider);
     FirebaseAuthRest.primeAccountInMemory(account);
     final cleanAuthEmail = account.email.trim().toLowerCase();
-    if (cleanAuthEmail.isNotEmpty) {
-      await repo.setSetting('account.email', cleanAuthEmail);
-      await repo.setSetting('email', cleanAuthEmail);
-    }
     final st = await repo.settings();
     final url = effectiveBackendUrl(st['cloudBackendUrl']);
 
@@ -770,18 +780,21 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
 
     if (hasExistingWorkspace && existingWsId.isNotEmpty) {
       bool restored = false;
-      var didStopSyncEngine = false;
+
+      // إيقاف محرك المزامنة دائماً قبل تبديل ملف SQLite (سواء كان محلياً أو على جهاز جديد).
+      try {
+        ref.read(syncEngineProvider).stop();
+      } catch (_) {}
 
       if (trustedLocal != null) {
         try {
-          try {
-            ref.read(syncEngineProvider).stop();
-            didStopSyncEngine = true;
-          } catch (_) {}
           restored = await AccountWorkspace.switchToExistingWorkspace(
             repo,
             backendUrl: url,
             targetWorkspaceId: trustedLocal.workspaceId,
+            overrideAccount: account,
+            resolutionMeta: cloudRes.meta,
+            knownExistingInCloud: cloudRes.found,
           );
         } catch (e) {
           debugPrint('switchToExistingWorkspace trustedLocal warning: $e');
@@ -810,24 +823,20 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
           repo,
           backendUrl: url,
           targetWorkspaceId: existingWsId,
+          overrideAccount: account,
+          resolutionMeta: cloudRes.meta,
+          knownExistingInCloud: cloudRes.found,
         );
       }
 
       if (restored) {
-        if (didStopSyncEngine) {
-          try {
-            final engine = ref.read(syncEngineProvider);
-            await engine.start();
-            unawaited(engine.forceSyncNow());
-          } catch (_) {}
-        }
         await repo.setSetting('account.type', 'enterprise');
         await repo.setSetting(kOnboardingDoneKey, '1');
         await repo.setSetting('onboardingCompleted', '1');
         await FirebaseAuthRest.saveSession(repo, account);
-        if (account.email.trim().isNotEmpty) {
-          await repo.setSetting('account.email', account.email.trim());
-          await repo.setSetting('email', account.email.trim());
+        if (cleanAuthEmail.isNotEmpty) {
+          await repo.setSetting('account.email', cleanAuthEmail);
+          await repo.setSetting('email', cleanAuthEmail);
           try {
             final targetDb = await repo.database;
             await GoogleAuthService(targetDb).persistAccount(
@@ -838,9 +847,29 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
             );
           } catch (_) {}
         }
+
+        // إعادة تشغيل محرك المزامنة على قاعدة البيانات الرسمية للمنشأة وجلب آخر التعديلات قبل فتح الشاشة الرئيسية
+        try {
+          final engine = ref.read(syncEngineProvider);
+          engine.stop();
+          await engine.start();
+          await engine
+              .forceSyncNow()
+              .timeout(const Duration(seconds: 12), onTimeout: () {});
+        } catch (_) {}
+
         if (url.isNotEmpty) {
           await repo.setSetting('cloudWorkspaceProvisioned', '1');
-          unawaited(provisionCloudAfterSignIn(repo, ref, url));
+          if (mounted) {
+            unawaited(
+              provisionCloudAfterSignIn(
+                repo,
+                ref,
+                url,
+                isExistingWorkspaceRestore: true,
+              ),
+            );
+          }
         }
 
         _invalidateAllSessionProviders();
@@ -865,8 +894,8 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       return;
     }
 
-    // إذا كان تدفق تسجيل دخول عادي ولم يُعثر على أي منشأة سابقة:
-    if (isLoginFlow) {
+    // إذا كان تدفق تسجيل دخول عادي بالبريد/كلمة المرور ولم يُعثر على أي منشأة سابقة:
+    if (isLoginFlow && !redirectToRegisterIfNotFound) {
       if (!mounted) return;
       setState(() {
         _authError = AppLocalizations.of(context).errAccountOrWorkspaceNotFound;
@@ -876,7 +905,8 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       return;
     }
 
-    // في حال تدفق إنشاء حساب جديد وتأكد عدم وجود منشأة مسجلة (notFound):
+    // في حال تدفق إنشاء حساب جديد أو تسجيل دخول عبر Google وتأكد عدم وجود منشأة مسجلة (notFound):
+    // يتم التوجيه فوراً إلى شاشة إكمال تسجيل بيانات المنشأة مع تعبئة البريد الإلكتروني مسبقاً.
     await FirebaseAuthRest.saveSession(repo, account);
     if (cleanAuthEmail.isNotEmpty) {
       await repo.setSetting('account.email', cleanAuthEmail);
@@ -1192,6 +1222,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
       await _resolveWorkspaceOrRedirectToRegister(
         account: account,
         isLoginFlow: isLoginFlow,
+        redirectToRegisterIfNotFound: true,
       );
     } catch (e) {
       if (mounted) {

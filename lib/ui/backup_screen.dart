@@ -20,7 +20,6 @@ import '../data/sync/catalog_recovery_service.dart';
 import '../data/sync/google_auth_service.dart';
 import '../data/sync/subscription_guard.dart';
 import '../data/sync/sync_engine.dart';
-import 'profile_dialog.dart';
 import 'trial_ui.dart' show ensureFeatureUnlocked;
 import 'widgets.dart';
 
@@ -41,6 +40,9 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
   String? _cloudError;
   GoogleAccountInfo? _googleAccount;
   GoogleDriveBackupInfo? _cloudBackup;
+  List<LocalBackupEntry> _localBackups = const [];
+  String _workspaceId = '';
+  String _storeName = '';
 
   /// بريد الحساب من الجلسة **الموحّدة** (قسم «حساب المؤسسة»).
   String? _accountEmail;
@@ -95,8 +97,12 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     String? cloudError;
     bool liveSync = false;
     String? accountEmail;
+    String wsId = '';
+    String storeName = '';
+    List<LocalBackupEntry> localBackups = const [];
     try {
       final repo = ref.read(repoProvider);
+      wsId = await repo.activeWorkspaceId();
       final engine = _tryReadSyncEngine();
       liveSync = await BackupEngine.isLiveCloudSyncActive(
         repo,
@@ -107,23 +113,30 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       }
       final wsMode = await repo.workspaceMode();
       final stAll = await repo.settings();
+      storeName = (stAll['businessName'] ?? '').trim();
+      localBackups = await BackupEngine.listLocalBackups(repo);
       final isLocalStandalone = wsMode == 'standalone' &&
           (stAll['cloudWorkspaceProvisioned'] ?? '') != '1' &&
           (stAll['account.email'] ?? '').trim().isEmpty;
-      final settingEmail = ((await repo.getSetting('account.email')) ??
-              (await repo.getSetting('email')) ??
-              (await repo.getSetting('drive.backup_email')) ??
-              '')
-          .trim();
-      final db = await repo.database;
-      final authService = GoogleAuthService(db);
-      var dbUser = await authService.currentUserFromDb();
-      // تفعيل signInSilently() تلقائياً عند فتح شاشة النسخ لاستعادة توكنات Google Drive فوراً
-      final silentUser = await authService.signInSilently();
-      dbUser = silentUser ?? dbUser;
+      final settingEmail = isLocalStandalone
+          ? (stAll['drive.backup_email'] ?? '').trim()
+          : ((stAll['account.email']) ??
+                  (stAll['email']) ??
+                  (stAll['drive.backup_email']) ??
+                  '')
+              .trim();
+      String dbEmail = '';
+      if (!isLocalStandalone) {
+        final db = await repo.database;
+        final authService = GoogleAuthService(db);
+        var dbUser = await authService.currentUserFromDb();
+        final silentUser = await authService.signInSilently();
+        dbUser = silentUser ?? dbUser;
+        dbEmail = dbUser?.email.trim() ?? '';
+      }
       final resolvedEmail = [
         settingEmail,
-        dbUser?.email.trim() ?? '',
+        dbEmail,
       ].firstWhere((e) => e.isNotEmpty && e.contains('@'), orElse: () => '');
       if (resolvedEmail.isNotEmpty) {
         accountEmail = resolvedEmail;
@@ -155,7 +168,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
           } catch (_) {}
         }
         try {
-          backup = await _drive.latestBackup();
+          backup = await _drive.latestBackup(workspaceId: wsId);
         } catch (e) {
           cloudError = '$e';
         }
@@ -170,14 +183,24 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       _cloudError = cloudError;
       _accountEmail = accountEmail;
       _liveSyncActive = liveSync;
+      _workspaceId = wsId;
+      _storeName = storeName;
+      _localBackups = localBackups;
       _cloudLoading = false;
     });
   }
 
-  /// إنشاء حزمة احتياطية مضغوطة محمية (.nexora) تحتوي على database.db (VACUUM INTO) و manifest.json.
+  /// إنشاء حزمة احتياطية مضغوطة محمية (.nexora) محفوظة في مجلد المنشأة (الاحتفاظ بـ 10 يدوية / 5 تلقائية).
   Future<File> _createBackupFile({bool auto = false}) async {
     final repo = ref.read(repoProvider);
-    return BackupEngine.createNexoraPackage(repo, auto: auto);
+    final file = await BackupEngine.saveScopedLocalBackup(repo, isAuto: auto);
+    try {
+      final list = await BackupEngine.listLocalBackups(repo);
+      if (mounted) {
+        setState(() => _localBackups = list);
+      }
+    } catch (_) {}
+    return file;
   }
 
   Future<void> _backup() async {
@@ -293,13 +316,23 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
         }
       } else {
         if (!mounted) return;
+        final m = inspection.manifest;
+        final backupDateStr = m.lastTransactionDate != null
+            ? Fmt.dateTime(m.lastTransactionDate!.toLocal())
+            : (m.createdAtDate != null
+                ? Fmt.dateTime(m.createdAtDate!.toLocal())
+                : m.createdAt);
+        final wsInfo = m.workspaceId.isNotEmpty ? '\n• المنشأة: ${m.workspaceId}' : '';
         final ok = await confirmDialog(
           context,
           title: '⚠️ تأكيد استعادة النسخة الاحتياطية',
           message:
-              'سيتم إنشاء لقطة أمان تلقائية لبياناتك الحالية باسم '
-              '(${BackupEngine.safetySnapshotPrefix}) ثم استبدال قاعدة البيانات '
-              'بمحتوى النسخة المختارة.\n\nهل تريد المتابعة؟',
+              'سيتم أخذ لقطة أمان تلقائية لبياناتك الحالية باسم '
+              '(${BackupEngine.safetySnapshotPrefix}) ثم استبدال قاعدة البيانات بالكامل.\n\n'
+              'تفاصيل التوافق:$wsInfo\n'
+              '• تاريخ النسخة: $backupDateStr\n'
+              '• إصدار المخطط: v${m.schemaVersion}\n\n'
+              'هل تريد المتابعة؟',
           confirmText: 'استعادة الآن',
           danger: true,
         );
@@ -367,34 +400,34 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     }
   }
 
-  Future<GoogleAccountInfo?> _ensureGoogleAccount() async {
-    var account = _googleAccount ?? await _drive.restoreSession();
+  Future<GoogleAccountInfo?> _ensureGoogleAccount({
+    bool forcePicker = false,
+  }) async {
+    var account =
+        forcePicker ? null : (_googleAccount ?? await _drive.restoreSession());
     if (account == null) {
       try {
-        final repo = ref.read(repoProvider);
-        final db = await repo.database;
-        await GoogleAuthService(db).signInSilently();
-        account = await _drive.restoreSession();
-      } catch (_) {}
-    }
-    if (account == null && (_accountEmail?.trim().isNotEmpty ?? false)) {
-      try {
-        account = await _drive.signIn();
+        account = await _drive.signIn(forceAccountPicker: forcePicker);
       } catch (_) {}
     }
     if (account != null) {
+      try {
+        final repo = ref.read(repoProvider);
+        if (account.email.trim().isNotEmpty) {
+          await repo.setSetting('drive.backup_email', account.email.trim());
+        }
+      } catch (_) {}
       GoogleDriveBackupInfo? backup;
       String? cloudError;
       try {
-        backup = await _drive.latestBackup();
+        backup = await _drive.latestBackup(workspaceId: _workspaceId);
       } catch (e) {
         cloudError = '$e';
       }
       if (mounted) {
         setState(() {
           _googleAccount = account;
-          if ((_accountEmail == null || _accountEmail!.isEmpty) &&
-              account!.email.trim().isNotEmpty) {
+          if (account!.email.trim().isNotEmpty) {
             _accountEmail = account.email.trim();
           }
           _cloudBackup = backup;
@@ -405,6 +438,35 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     return account;
   }
 
+  /// اختيار أو تبديل حساب Google Drive مباشرة من نافذة النسخ الاحتياطي
+  /// (يعمل في الاستخدام المحلي المستقل والاستخدام السحابي دون التأثير على نوع الحساب المحلي).
+  Future<void> _selectDriveGoogleAccount() async {
+    setState(() => _busy = true);
+    try {
+      final account = await _ensureGoogleAccount(forcePicker: true);
+      if (account == null) {
+        if (mounted) {
+          showSnack(
+            context,
+            'لم يتم اختيار حساب Google للنسخ الاحتياطي',
+            error: true,
+          );
+        }
+        return;
+      }
+      if (mounted) {
+        showSnack(
+          context,
+          'تم ربط حساب Google Drive للنسخ الاحتياطي (${account.email}) ✅',
+        );
+      }
+    } catch (e) {
+      if (mounted) showSnack(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _uploadToGoogle() async {
     setState(() => _busy = true);
     try {
@@ -413,16 +475,25 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
         if (mounted) {
           showSnack(
             context,
-            'سجّل الدخول من «الإعدادات ← حساب المؤسسة (Google)» أولاً',
+            'يرجى اختيار حساب Google للنسخ الاحتياطي أولاً',
             error: true,
           );
         }
         return;
       }
+      final repo = ref.read(repoProvider);
+      final wsId = _workspaceId.isNotEmpty
+          ? _workspaceId
+          : await repo.activeWorkspaceId();
+      final storeName = _storeName.isNotEmpty
+          ? _storeName
+          : ((await repo.settings())['businessName'] ?? '').trim();
       final file = await _createBackupFile(auto: false);
       final backup = await _drive.uploadBackupFile(
         file,
         fileName: p.basename(file.path),
+        workspaceId: wsId,
+        storeName: storeName,
       );
       if (mounted) {
         setState(() {
@@ -459,7 +530,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       if (mounted) {
         showSnack(
           context,
-          'سجّل الدخول من «الإعدادات ← حساب المؤسسة (Google)» أولاً',
+          'يرجى اختيار حساب Google للنسخ الاحتياطي أولاً',
           error: true,
         );
       }
@@ -467,15 +538,22 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     }
 
     if (!mounted) return;
+    final wsId = _workspaceId.isNotEmpty
+        ? _workspaceId
+        : await repo.activeWorkspaceId();
+    if (!mounted) return;
     final selectedFile = await showDriveBackupPickerDialog(
       context,
       driveService: _drive,
+      workspaceId: wsId,
     );
     if (selectedFile == null || !mounted) return;
 
     setState(() => _busy = true);
     try {
       await _inspectAndExecuteRestore(selectedFile);
+      final refreshed = await BackupEngine.listLocalBackups(repo);
+      if (mounted) setState(() => _localBackups = refreshed);
     } catch (e) {
       if (mounted) {
         showSnack(context, 'تعذّرت الاستعادة من Google Drive: $e', error: true);
@@ -483,12 +561,6 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
-  }
-
-  /// يفتح نافذة الحساب الموحدة (المدخل الوحيد لتسجيل الدخول بـ Google في التطبيق).
-  Future<void> _openAccountSection() async {
-    await showAccountProfileDialog(context, ref);
-    if (mounted) await _loadCloudState();
   }
 
   Future<void> _shareToDriveDirectly() async {
@@ -722,6 +794,127 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                   const SizedBox(height: 12),
                   const LinearProgressIndicator(),
                 ],
+                if (_localBackups.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  const Divider(height: 1),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Icon(Icons.folder_copy_outlined,
+                          size: 18, color: AppColors.primaryOf(context)),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          'النسخ المحلية المحفوظة للمنشأة (10 يدوية / 5 تلقائية)',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  for (final entry in _localBackups.take(6))
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest
+                            .withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                            color: AppColors.borderOf(context)),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            entry.kind == 'safety'
+                                ? Icons.health_and_safety_outlined
+                                : (entry.kind == 'auto'
+                                    ? Icons.schedule_rounded
+                                    : Icons.archive_outlined),
+                            size: 18,
+                            color: entry.kind == 'safety'
+                                ? const Color(0xFFD97706)
+                                : AppColors.primaryOf(context),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  entry.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                Text(
+                                  '${entry.kind == 'safety' ? 'لقطة أمان' : (entry.kind == 'auto' ? 'تلقائي' : 'يدوي')} • ${Fmt.dateTime(entry.modifiedTime)}${entry.sizeLabel.isNotEmpty ? ' • ${entry.sizeLabel}' : ''}',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: AppColors.text3Of(context),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'مشاركة',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: _busy
+                                ? null
+                                : () => Share.shareXFiles([
+                                      XFile(entry.file.path),
+                                    ], subject: entry.name),
+                            icon: const Icon(Icons.share_outlined, size: 18),
+                          ),
+                          IconButton(
+                            tooltip: 'استعادة هذه النسخة',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: (_busy || restoreDisabledBySync)
+                                ? null
+                                : () async {
+                                    if (await ensureFeatureUnlocked(
+                                      context,
+                                      ref,
+                                      featureKey: 'restore',
+                                      featureName: 'نقاط الاسترجاع',
+                                      description:
+                                          'استرجع بياناتك من أي نسخة احتياطية بأمان.',
+                                    )) {
+                                      setState(() => _busy = true);
+                                      try {
+                                        await _inspectAndExecuteRestore(
+                                            entry.file);
+                                      } catch (e) {
+                                        if (mounted) {
+                                          showSnack(
+                                            context,
+                                            'تعذّرت الاستعادة: $e',
+                                            error: true,
+                                          );
+                                        }
+                                      } finally {
+                                        if (mounted) {
+                                          setState(() => _busy = false);
+                                        }
+                                      }
+                                    }
+                                  },
+                            icon: const Icon(Icons.restore_rounded, size: 19),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
               ],
             ),
           ),
@@ -747,20 +940,18 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                 else if (_accountEmail == null) ...[
                   const ListTile(
                     contentPadding: EdgeInsets.zero,
-                    leading: Icon(Icons.manage_accounts_outlined),
-                    title: Text('تسجيل الدخول بـ Google من مكانه الموحّد'),
+                    leading: Icon(Icons.add_to_drive_rounded),
+                    title: Text('اختيار حساب Google للنسخ الاحتياطي على Drive'),
                     subtitle: Text(
-                      'مدخل التسجيل بـ Google واحد فقط في التطبيق: '
-                      'الإعدادات ← «حساب المؤسسة (Google)». سجّل الدخول هناك '
-                      'ليُربط حسابك بمساحة عملك، ثم عد لرفع النسخ واستعادتها.',
+                      'اختر حساب Google مباشرة من هنا لحفظ نسخك الاحتياطية واستعادتها من Google Drive (يعمل مع الاستخدام المحلي المستقل والحساب السحابي).',
                     ),
                   ),
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton.icon(
-                      onPressed: _busy ? null : _openAccountSection,
-                      icon: const Icon(Icons.manage_accounts_outlined),
-                      label: const Text('الانتقال إلى قسم الحساب'),
+                      onPressed: _busy ? null : _selectDriveGoogleAccount,
+                      icon: const Icon(Icons.account_circle_outlined),
+                      label: const Text('اختيار حساب Google للنسخ الاحتياطي'),
                     ),
                   ),
                 ] else ...[
@@ -773,10 +964,15 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                       ),
                     ),
                     title: const Text(
-                      'حساب المؤسسة',
+                      'حساب Google Drive للنسخ الاحتياطي',
                       style: TextStyle(fontWeight: FontWeight.w700),
                     ),
                     subtitle: Text(_accountEmail!),
+                    trailing: TextButton.icon(
+                      onPressed: _busy ? null : _selectDriveGoogleAccount,
+                      icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                      label: const Text('تغيير الحساب'),
+                    ),
                   ),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -1040,20 +1236,24 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
 Future<File?> showDriveBackupPickerDialog(
   BuildContext context, {
   GoogleDriveService? driveService,
+  String? workspaceId,
 }) {
   return showDialog<File?>(
     context: context,
     builder: (_) => DriveBackupPickerDialog(
       driveService: driveService ?? GoogleDriveService.instance,
+      workspaceId: workspaceId,
     ),
   );
 }
 
 class DriveBackupPickerDialog extends StatefulWidget {
   final GoogleDriveService driveService;
+  final String? workspaceId;
   const DriveBackupPickerDialog({
     super.key,
     required this.driveService,
+    this.workspaceId,
   });
 
   @override
@@ -1088,7 +1288,9 @@ class _DriveBackupPickerDialogState extends State<DriveBackupPickerDialog> {
       _error = null;
     });
     try {
-      final list = await widget.driveService.listBackups();
+      final list = await widget.driveService.listBackups(
+        workspaceId: widget.workspaceId,
+      );
       if (!mounted) return;
       setState(() {
         _allBackups = list;

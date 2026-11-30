@@ -37,7 +37,6 @@ import 'apply_remote.dart';
 import 'firebase_auth_service.dart';
 import 'snapshot_apply.dart';
 import 'subscription_guard.dart';
-import 'cloud_firebase_transport.dart';
 import '../../core/cloud_config.dart';
 import '../../core/rbac.dart';
 
@@ -758,33 +757,28 @@ class CloudJoin {
     return parsed;
   }
 
-  /// يتحقق مما إذا كانت الدعوة لا تزال سارية المفعول، مع تسامح ذكي لفروق
-  /// ضبط الساعة أو المنطقة الزمنية بين هاتف المدير وجهاز الكمبيوتر/الهاتف المنضم.
+  /// يتحقق مما إذا كانت الدعوة لا تزال سارية المفعول، مع تسامح دقيقتين فقط لفروق
+  /// ضبط الساعة بعد معالجة فارق التوقيت في `_parseInviteExpiry`.
   static bool _isInviteLive(Map<String, dynamic> rec) {
     final exp = _parseInviteExpiry(rec);
     if (exp == null) return false;
     final now = DateTime.now();
     if (now.isBefore(exp)) return true;
     final rawCreated = '${rec['createdAt'] ?? ''}'.trim();
-    if (rawCreated.isNotEmpty) {
+    if (rawCreated.isNotEmpty && rec['tzOffsetMin'] == null) {
       final created = DateTime.tryParse(rawCreated);
       if (created != null &&
           exp.difference(created) >= const Duration(minutes: 10)) {
-        DateTime adjustedExp = exp;
-        final tzMin = rec['tzOffsetMin'];
-        if (tzMin == null) {
-          final createdDiffMin = now.difference(created).inMinutes;
-          if (createdDiffMin.abs() >= 45 && createdDiffMin.abs() <= 720) {
-            final roundedHours = (createdDiffMin / 60).round();
-            final shiftedCreated =
-                created.add(Duration(hours: roundedHours));
-            if (now.difference(shiftedCreated).inMinutes.abs() <= 20) {
-              adjustedExp = exp.add(Duration(hours: roundedHours));
+        final createdDiffMin = now.difference(created).inMinutes;
+        if (createdDiffMin.abs() >= 45 && createdDiffMin.abs() <= 720) {
+          final roundedHours = (createdDiffMin / 60).round();
+          final shiftedCreated = created.add(Duration(hours: roundedHours));
+          if (now.difference(shiftedCreated).inMinutes.abs() <= 20) {
+            final adjustedExp = exp.add(Duration(hours: roundedHours));
+            if (now.isBefore(adjustedExp)) {
+              return true;
             }
           }
-        }
-        if (now.isBefore(adjustedExp.add(const Duration(minutes: 15)))) {
-          return true;
         }
       }
     }
@@ -1049,6 +1043,48 @@ class CloudJoin {
     }
   }
 
+  /// يطهّر مفاتيح الـ Map من الأحرف المحظورة في Firebase RTDB (`.` `$` `#` `[` `]` `/`)
+  /// مع الحفاظ على ختم الخادم الذري `{'.sv': 'timestamp'}` كما هو، لمنع رفض HTTP 400
+  /// (`Invalid data; couldn't parse key`).
+  static Object? _sanitizeRtdbValue(Object? value) {
+    if (value is Map) {
+      if (value.length == 1 && value.containsKey('.sv')) {
+        return value;
+      }
+      final out = <String, Object?>{};
+      for (final entry in value.entries) {
+        final rawKey = '${entry.key}';
+        if (rawKey.isEmpty) continue;
+        final safeKey = rawKey == '.sv'
+            ? rawKey
+            : rawKey.replaceAll(RegExp(r'[.$#\[\]/]'), '_');
+        if (safeKey.isEmpty) continue;
+        out[safeKey] = _sanitizeRtdbValue(entry.value);
+      }
+      return out;
+    }
+    if (value is List) {
+      return [for (final item in value) _sanitizeRtdbValue(item)];
+    }
+    return value;
+  }
+
+  /// هل يمثل الرد رفض صلاحية من قواعد RTDB (`Permission denied`) مع وجود توكن صالح،
+  /// وليس انتهاء صلاحية التوكن؟ في هذه الحالة لا نصفّر التوكن الحي في الذاكرة.
+  static bool _shouldRefreshTokenOnReject(int statusCode, String responseBody) {
+    if (statusCode != 401 && statusCode != 403) return false;
+    final lower = responseBody.toLowerCase();
+    final isRuleDenial = statusCode == 403 ||
+        (lower.contains('permission denied') &&
+            !lower.contains('expired') &&
+            !lower.contains('invalid') &&
+            !lower.contains('revoked'));
+    if (isRuleDenial && FirebaseAuthRest.cachedIdToken != null) {
+      return false;
+    }
+    return true;
+  }
+
   static Future<Map<String, dynamic>?> _getJson(
     String url, {
     bool refreshOnReject = true,
@@ -1056,7 +1092,8 @@ class CloudJoin {
     var token = await _ensureToken();
     var uri = _authedUrl(url, token);
     var res = await http.get(uri).timeout(const Duration(seconds: 30));
-    if (refreshOnReject && (res.statusCode == 401 || res.statusCode == 403)) {
+    if (refreshOnReject &&
+        _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
       final fresh = await FirebaseAuthRest.forceRefreshToken();
       if (fresh != null && fresh.isNotEmpty) {
         token = fresh;
@@ -1087,20 +1124,23 @@ class CloudJoin {
     Duration timeout = const Duration(seconds: 60),
     bool refreshOnReject = true,
   }) async {
+    final safeBody = _sanitizeRtdbValue(body) ?? body;
+    final encodedBody = jsonEncode(safeBody);
     var token = await _ensureToken();
     var uri = _authedUrl(url, token);
     var res = await http
         .put(uri,
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(body))
+            body: encodedBody)
         .timeout(timeout);
-    if (refreshOnReject && (res.statusCode == 401 || res.statusCode == 403)) {
+    if (refreshOnReject &&
+        _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
       final fresh = await FirebaseAuthRest.forceRefreshToken();
       if (fresh != null && fresh.isNotEmpty) {
         res = await http
             .put(_authedUrl(url, fresh),
                 headers: {'Content-Type': 'application/json'},
-                body: jsonEncode(body))
+                body: encodedBody)
             .timeout(timeout);
       }
     }
@@ -1122,19 +1162,21 @@ class CloudJoin {
   static Future<void> _patchJson(String url, Map<String, dynamic> body,
       {Duration timeout = const Duration(seconds: 20)}) async {
     try {
+      final safeBody = _sanitizeRtdbValue(body) ?? body;
+      final encodedBody = jsonEncode(safeBody);
       var token = await _ensureToken();
       var res = await http
           .patch(_authedUrl(url, token),
               headers: {'Content-Type': 'application/json'},
-              body: jsonEncode(body))
+              body: encodedBody)
           .timeout(timeout);
-      if (res.statusCode == 401 || res.statusCode == 403) {
+      if (_shouldRefreshTokenOnReject(res.statusCode, res.body)) {
         final fresh = await FirebaseAuthRest.forceRefreshToken();
         if (fresh != null && fresh.isNotEmpty) {
           res = await http
               .patch(_authedUrl(url, fresh),
                   headers: {'Content-Type': 'application/json'},
-                  body: jsonEncode(body))
+                  body: encodedBody)
               .timeout(timeout);
         }
       }
@@ -1182,7 +1224,8 @@ class CloudJoin {
       var token = await _ensureToken();
       var uri = _authedUrl(url, token);
       var res = await http.delete(uri).timeout(const Duration(seconds: 20));
-      if (refreshOnReject && (res.statusCode == 401 || res.statusCode == 403)) {
+      if (refreshOnReject &&
+          _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
         final fresh = await FirebaseAuthRest.forceRefreshToken();
         if (fresh != null) {
           await http
@@ -1482,12 +1525,17 @@ class CloudJoin {
     snapshot['workspaceMode'] = 'member';
     snapshot['hostDeviceId'] = hostDevId;
     try {
-      final orgKeys = allowMediaSync
+      // في لقطة الانضمام السريعة (includeMediaThumbs == false) يتزامن الشعار في الخلفية
+      // عبر backfillCloudMediaIfNeeded؛ وعند تضمينه يُحفظ بمفتاح آمن لـ Firebase RTDB
+      // (`org_icon_b64` بدون نقطة `.`) لأن RTDB يرفض المفاتيح المحتوية على `.` بـ HTTP 400.
+      final orgKeys = (allowMediaSync && includeMediaThumbs)
           ? "('businessName','businessNameEn','businessActivity','org.icon.b64','address','phone','whatsapp','managerName','voucherFooter','defaultVoucherNotes')"
           : "('businessName','businessNameEn','businessActivity','address','phone','whatsapp','managerName','voucherFooter','defaultVoucherNotes')";
       final orgRows = await db.query('settings', where: 'key IN $orgKeys');
       snapshot['orgSettings'] = {
-        for (final r in orgRows) '${r['key']}': r['value']
+        for (final r in orgRows)
+          ('${r['key']}' == 'org.icon.b64' ? 'org_icon_b64' : '${r['key']}'):
+              r['value']
       };
     } catch (_) {}
     return snapshot;
@@ -1609,7 +1657,7 @@ class CloudJoin {
       'tzOffsetMin': tzOffsetMin,
     };
 
-    // كتابة عقدة الدعوة ومفتاحي الفهرس (PIN + توكن) بالتوازي في خطوة واحدة سريعة
+    // كتابة عقدة الدعوة ومفتاحي الفهرس (PIN + توكن) بالتوازي مع التحقق من عدم تصادم حجز PIN متزامن
     await Future.wait<void>([
       _putJson('$root/invites/$token.json', invitePayload,
           timeout: const Duration(seconds: 15)),
@@ -1618,6 +1666,25 @@ class CloudJoin {
       _writeInviteIndex(url, _inviteTokenKey(token), indexPayload,
           timeout: const Duration(seconds: 15)),
     ]);
+
+    try {
+      final verifyPinRec = await _readInviteIndex(url, _invitePinKey(pin));
+      if (verifyPinRec != null &&
+          normalizeInviteCode('${verifyPinRec['token'] ?? ''}') !=
+              normalizeInviteCode(token)) {
+        pin = newPairPin();
+        final updatedInvitePayload = {...invitePayload, 'pin': pin};
+        final updatedIndexPayload = {...indexPayload, 'pin': pin};
+        await Future.wait<void>([
+          _putJson('$root/invites/$token.json', updatedInvitePayload,
+              timeout: const Duration(seconds: 15)),
+          _writeInviteIndex(url, _invitePinKey(pin), updatedIndexPayload,
+              timeout: const Duration(seconds: 15)),
+          _writeInviteIndex(url, _inviteTokenKey(token), updatedIndexPayload,
+              timeout: const Duration(seconds: 15)),
+        ]);
+      }
+    } catch (_) {}
 
     return CloudInviteInfo(
       backendUrl: url,
@@ -1700,10 +1767,16 @@ class CloudJoin {
     Map<String, Object?>? snapRec = await _getJson('$root/joinSnapshot.json');
     // انتظار ذكي لضمان اكتمال اللقطة الذرية قبل تطبيق أي سطر
     if (snapRec?['data'] is! Map && isApprovedInCloud) {
-      for (var retry = 0; retry < 12; retry++) {
-        await Future<void>.delayed(const Duration(milliseconds: 400));
+      for (var retry = 0; retry < 8; retry++) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
         snapRec = await _getJson('$root/joinSnapshot.json');
         if (snapRec?['data'] is Map) break;
+      }
+      // تراجع تلقائي سلس إلى snapshot.json إن تأخرت أو حُذفت joinSnapshot.json
+      if (snapRec?['data'] is! Map) {
+        try {
+          snapRec = await _getJson('$root/snapshot.json');
+        } catch (_) {}
       }
     }
     if (snapRec?['data'] is Map) {
@@ -1716,8 +1789,7 @@ class CloudJoin {
             if (e.value is num) '${e.key}': (e.value as num).toInt(),
         };
       }
-    } else if (!isApprovedInCloud &&
-        snapRec != null &&
+    } else if (snapRec != null &&
         (snapRec['accounts'] != null ||
             snapRec['items'] != null ||
             snapRec['transactions'] != null)) {
@@ -3063,6 +3135,22 @@ class CloudJoin {
             }
           } catch (_) {}
         }
+        if (remoteEntry is Map) {
+          // الحفاظ على بصمة وهوية ومعلومات الاعتماد السحابية للعضو حتى لا تمحوها دورة syncRoster التالية
+          for (final k in const [
+            'uid',
+            'status',
+            'revoked',
+            'joined_at_ms',
+            'approved_at_ms',
+            'fingerprint',
+            'hw_fingerprint',
+          ]) {
+            if (map[k] == null && remoteEntry[k] != null) {
+              map[k] = remoteEntry[k];
+            }
+          }
+        }
         if (!canManage && remoteEntry is Map) {
           // الحفاظ الصارم على الدور والصلاحيات والمستخدم المعيّن من قبل المدير في السحابة
           // يمنع نبضات الجهاز العضو الدورية من الكتابة فوق الدور أو الصلاحيات التي عيّنها المدير
@@ -3339,9 +3427,15 @@ class CloudJoin {
           if (inv != null) {
             matchedToken = tok;
             invite = inv;
-          } else if (_isInviteLive(rec)) {
-            matchedToken = tok;
-            invite = Map<String, dynamic>.from(rec);
+          } else {
+            // الدعوة الأصلية محذوفة أو ملغاة وبقي الفهرس يتيماً — نحذفه ولا نقبله.
+            unawaited(
+              _purgeInviteIndex(
+                url,
+                pin: isPin ? input : '${rec['pin'] ?? ''}',
+                token: tok,
+              ).catchError((_) {}),
+            );
           }
         }
       }
@@ -3745,12 +3839,44 @@ class CloudJoin {
     }
   }
 
-  /// تطهير شامل للبيانات المحلية والسحابية السابقة للعضو وعزله عن أي مؤسسة سابقة
-  /// لحظة موافقته على تحذير تقديم طلب الانضمام إلى منشأة قائمة.
+  /// تجهيز آمن للعضو قبل إرسال طلب الانضمام (بدون مسح الجداول المحاسبية المحلية قبل موافقة المدير):
+  /// 1) حفظ نسخة احتياطية صامتة للبيانات والعمليات المعلقة (`kBackupBeforeJoining`).
+  /// 2) تهيئة جلسة مصادقة مجهولة معزولة للمنشأة المستهدفة ليُقبل كتابة `/joinRequests`.
+  static Future<void> prepareJoiningMemberForRequest(
+    Repo repo, {
+    required String backendUrl,
+    required String targetWorkspaceId,
+  }) async {
+    try {
+      final data = await repo.exportAll(withImages: false, localOnly: true);
+      await FactoryReset.silentBackup(
+        data,
+        fileName: FactoryReset.kBackupBeforeJoining,
+      );
+    } catch (_) {}
+    try {
+      final db = await repo.database;
+      await GoogleAuthService(db).signOut(keepDatabaseOpen: true);
+    } catch (_) {}
+    try {
+      await FirebaseAuthRest.clearSession(repo, keepDatabaseOpen: true);
+      if (targetWorkspaceId.trim().isNotEmpty) {
+        await FirebaseAuthRest.ensureScopedAnonymous(
+          repo,
+          targetWorkspaceId.trim(),
+        );
+      }
+      await FirebaseAuthRest.initSilentAuth(repo, forceReload: true);
+      await FirebaseAuthRest.cloudIdToken();
+    } catch (_) {}
+  }
+
+  /// تطهير شامل للبيانات المحلية والسحابية السابقة للعضو وعزله عن أي مؤسسة سابقة.
   static Future<void> purgeAndIsolateJoiningMember(
     Repo repo, {
     required String backendUrl,
     required String targetWorkspaceId,
+    bool preserveAnonymousSession = false,
   }) async {
     final url = backendUrl.trim();
     try {
@@ -3764,7 +3890,7 @@ class CloudJoin {
       while (root.endsWith('/')) {
         root = root.substring(0, root.length - 1);
       }
-      if (root.isNotEmpty && oldUid.isNotEmpty) {
+      if (root.isNotEmpty && oldUid.isNotEmpty && !preserveAnonymousSession) {
         try {
           await _delete(
               '$root/workspaces/_registry/accounts_index/${Uri.encodeComponent(oldUid)}.json');
@@ -3778,14 +3904,21 @@ class CloudJoin {
           await _delete('$root/workspaces/_registry/emails_index/$emailKey.json');
         } catch (_) {}
       }
-      await FirebaseAuthRest.clearSession(repo, keepDatabaseOpen: true);
-      if (targetWorkspaceId.trim().isNotEmpty) {
+      await FirebaseAuthRest.clearSession(
+        repo,
+        keepDatabaseOpen: true,
+        preserveAnonymous: preserveAnonymousSession,
+      );
+      if (!preserveAnonymousSession && targetWorkspaceId.trim().isNotEmpty) {
         await FirebaseAuthRest.ensureScopedAnonymous(
           repo,
           targetWorkspaceId.trim(),
         );
       }
-      await FirebaseAuthRest.initSilentAuth(repo, forceReload: true);
+      await FirebaseAuthRest.initSilentAuth(
+        repo,
+        forceReload: !preserveAnonymousSession,
+      );
       try {
         await FirebaseAuthRest.cloudIdToken();
       } catch (_) {}
@@ -3832,9 +3965,9 @@ class CloudJoin {
         }
       }
 
-      // 3) تفريغ جميع الجداول المحاسبية المحلية فوراً قبل إرسال الطلب
+      // 3) تفريغ جميع الجداول المحاسبية المحلية مع حفظ العمليات في الأرشيف
       db = await repo.database;
-      await FactoryReset.wipeAccountingTables(db);
+      await FactoryReset.wipeAccountingTables(db, preserveOperations: true);
     } catch (_) {}
   }
 
@@ -4274,6 +4407,9 @@ class CloudJoin {
     final root = _root(backendUrl, workspaceId);
     final encApproved = Uri.encodeComponent(deviceId);
     final memberUid = '${existingReq?['uid'] ?? ''}'.trim();
+    final memberFp =
+        '${existingReq?['fingerprint'] ?? existingReq?['hw_fingerprint'] ?? ''}'
+            .trim();
     final approvalNowMs = DateTime.now().millisecondsSinceEpoch;
 
     Future<void> writeApprovedSignal() async {
@@ -4299,23 +4435,6 @@ class CloudJoin {
 
     Future<void> uploadJoinSnapshotOnly() async {
       try {
-        // سحب تفاضلي سريع للعمليات الحديثة فقط (إن كان للمدير مؤشر مزامنة سابق > 0)
-        // لضمان احتواء اللقطة على آخر حركات الأعضاء قبل ختم serverWatermarkMs.
-        try {
-          final transport = CloudFirebaseTransport(
-            repo: repo,
-            dbProvider: () => repo.database,
-            backendUrl: backendUrl,
-            workspaceId: targetWsId,
-          );
-          final prevCursor = await transport.getLastSyncedCursor();
-          if (prevCursor > 0) {
-            await transport
-                .pull()
-                .timeout(const Duration(milliseconds: 2500));
-          }
-        } catch (_) {}
-
         // بناء لقطة انضمام سريعة وخفيفة بدون تضمين صور الأصناف (تتزامن لاحقاً عبر العمليات)
         // لتجنب تجاوز مهلة الرفع على شبكات الجوال البطيئة.
         final snap = await buildWorkspaceSnapshot(
@@ -4369,6 +4488,8 @@ class CloudJoin {
           {
             ..._safeDeviceRow(deviceRow),
             if (memberUid.isNotEmpty) 'uid': memberUid,
+            if (memberFp.isNotEmpty) 'fingerprint': memberFp,
+            if (memberFp.isNotEmpty) 'hw_fingerprint': memberFp,
             'status': 'active',
             'revoked': false,
             'joined_at_ms': approvalNowMs,
@@ -4392,28 +4513,29 @@ class CloudJoin {
       }
     }
 
-    Future<void> clearEvictionsStrict() async {
+    Future<void> clearEvictionsBestEffort() async {
       for (final node in const [
         'evictions',
         'revoked_devices',
         'ejected_devices',
       ]) {
         try {
-          await _delete('$root/$node/$encApproved.json');
-        } catch (_) {
-          // محاولة ثانية لتأكيد إزالة شواهد الطرد السابقة قبل اعتماد العضو
-          await _delete('$root/$node/$encApproved.json').catchError((_) {});
-        }
+          await _delete(
+            '$root/$node/$encApproved.json',
+            refreshOnReject: false,
+          );
+        } catch (_) {}
       }
     }
 
-    // الترتيب الذري السريع:
-    // 1) رفع اللقطة الخفيفة + تحديث الروستر الإلزامي وحذف شواهد الطرد بالتوازي.
-    // 2) فور اكتمال رفع اللقطة والروستر، نكتب إشارة approved حتى يجد العضو اللقطة جاهزة فوراً.
+    // الترتيب المترابط الموثوق:
+    // 1) إزالة أي شواهد طرد سابقة للجهاز المستهدف أولاً.
+    // 2) تسجيل العضو في roster و members ورفع اللقطة المحدثة.
+    // 3) بعد اكتمال الخطوات أعلاه بنجاح، نكتب إشارة approved حتى يجد العضو صلاحياته ولقطته جاهزة فوراً.
+    await clearEvictionsBestEffort();
     await Future.wait<void>([
       uploadJoinSnapshotOnly(),
       writeRosterStrict(),
-      clearEvictionsStrict(),
       if (memberUid.isNotEmpty)
         _putJson(
           '$root/members/${Uri.encodeComponent(memberUid)}.json',
@@ -4423,7 +4545,8 @@ class CloudJoin {
             'deviceId': deviceId,
             'joined_at': {'.sv': 'timestamp'},
           },
-          timeout: const Duration(seconds: 20),
+          timeout: const Duration(seconds: 15),
+          refreshOnReject: false,
         ).catchError((_) {}),
     ]);
 
