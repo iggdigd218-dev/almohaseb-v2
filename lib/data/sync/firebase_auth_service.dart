@@ -209,6 +209,20 @@ class FirebaseAuthRest {
   /// الهوية المجهولة للجهاز (قبل/بلا ربط حساب Google).
   static String get anonymousUid => _anonUid ?? '';
 
+  /// استرجاع جلسة الحساب النشطة في الذاكرة (قبل تبديل قاعدة البيانات).
+  static FirebaseAccount? get activeAccount {
+    if (!hasAccountSession) return null;
+    final remSec = ((_accountExpiryMs - DateTime.now().millisecondsSinceEpoch) ~/ 1000)
+        .clamp(60, 3600);
+    return FirebaseAccount(
+      uid: _accountUid ?? '',
+      email: '',
+      idToken: _accountIdToken ?? '',
+      refreshToken: _accountRefreshToken ?? '',
+      expiresInSeconds: remSec,
+    );
+  }
+
   /// تفعيل توكن الحساب في الذاكرة فوراً قبل أي استعلام سحابي (لمنع 401 أثناء البحث والاسترداد).
   static void primeAccountInMemory(FirebaseAccount a) {
     if (a.idToken.isNotEmpty) {
@@ -846,10 +860,24 @@ class FirebaseAuthRest {
     return null;
   }
 
-  /// (401/403) تحديث قسري للتوكن ثم إعادته — لإعادة محاولة واحدة فقط.
-  static Future<String?> forceRefreshToken() async {
+  static Future<String?>? _forceRefreshInFlight;
+
+  /// (401/403) تحديث قسري للتوكن ثم إعادته — مع دمج الاستدعاءات المتزامنة
+  /// في طلب واحد لمنع تصفير التوكن أثناء عمليات الرفع المتوازية.
+  static Future<String?> forceRefreshToken() {
+    final inflight = _forceRefreshInFlight;
+    if (inflight != null) return inflight;
+    final fut = _doForceRefreshToken();
+    _forceRefreshInFlight = fut;
+    return fut.whenComplete(() {
+      if (identical(_forceRefreshInFlight, fut)) {
+        _forceRefreshInFlight = null;
+      }
+    });
+  }
+
+  static Future<String?> _doForceRefreshToken() async {
     if (hasAccountSession) {
-      _accountExpiryMs = 0;
       final fresh = await _refreshAccountToken();
       if (fresh != null &&
           _accountUid != null &&
@@ -861,6 +889,7 @@ class FirebaseAuthRest {
       // كي يتحوّل `cachedIdToken` تلقائياً للهوية المجهولة الصالحة.
       if (_accountRefreshToken == null || _accountRefreshToken!.isEmpty) {
         _accountIdToken = null;
+        _accountExpiryMs = 0;
       }
     }
     _anonExpiryMs = 0;
