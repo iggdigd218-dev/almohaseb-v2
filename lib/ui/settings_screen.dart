@@ -30,7 +30,6 @@ import 'appearance_screen.dart';
 import 'join_approval_flow.dart' show startJoinApprovalFlow;
 import 'package:url_launcher/url_launcher.dart';
 import 'logout_flow.dart' show showLogoutRequestsSheet, showSecuredLogout;
-import 'group_management_screen.dart';
 import 'support_chat_screen.dart';
 import 'gemini_assistant_sheet.dart';
 import 'widgets.dart';
@@ -50,15 +49,7 @@ const _orgFields = <(String, String, IconData, TextInputType?, int)>[
   ('businessName', 'اسم المؤسسة', Icons.business_outlined, null, 1),
   ('businessNameEn', 'الاسم بالإنجليزية', Icons.translate, null, 1),
   ('address', 'العنوان', Icons.location_on_outlined, null, 2),
-  ('phone', 'الهاتف', Icons.phone_outlined, TextInputType.phone, 1),
   ('whatsapp', 'واتساب', Icons.chat_outlined, TextInputType.phone, 1),
-  (
-    'email',
-    'البريد الإلكتروني',
-    Icons.email_outlined,
-    TextInputType.emailAddress,
-    1,
-  ),
   (
     'managerName',
     'اسم المسؤول (يظهر على السندات)',
@@ -200,9 +191,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       builder: (ctx) => AlertDialog(
         icon: const Icon(Icons.settings_backup_restore_rounded,
             color: Color(0xFFB45309), size: 40),
-        title: const Text('استرجاع إدارة المجموعة'),
+        title: const Text('استرجاع إدارة الأجهزة'),
         content: const Text(
-          'ستستعيد ملكية المجموعة وتصبح المدير من جديد، ويتحول الجهاز '
+          'ستستعيد إدارة المنشأة والأجهزة وتصبح المدير من جديد، ويتحول الجهاز '
           'الذي سلّمته الإدارة إلى عضو.\n\n'
           'استخدم هذا فقط إذا تعذّر تفعيل الإدارة على الجهاز الجديد.\n\n'
           'هل تريد المتابعة؟',
@@ -285,8 +276,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       if (await repo.isWorkspaceOwner()) {
         if (context.mounted) {
           showSnack(context,
-              'أنت مدير المجموعة — لا يوجد مدير أعلى ليوافق على مغادرتك. '
-              'استخدم «تسليم الإدارة» أو «حل المجموعة» من إدارة المجموعة.');
+              'أنت مدير المنشأة — لا يوجد مدير أعلى ليوافق على مغادرتك. '
+              'استخدم «تسليم الإدارة» أو «حل المجموعة» من إدارة الأجهزة.');
         }
         return;
       }
@@ -462,7 +453,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             _Collapsible(
                               title: 'بيانات المؤسسة',
                               icon: Icons.storefront_outlined,
-                              color: AppColors.primary,
+                              color: AppColors.primaryOf(context),
                               initiallyExpanded: true,
                               children: [
                                 for (final f in _orgFields)
@@ -479,6 +470,36 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       ),
                                     ),
                                   ),
+                                Container(
+                                  margin: const EdgeInsets.only(top: 4),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .surfaceContainerHighest
+                                        .withValues(alpha: 0.55),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                        color: Theme.of(context).dividerColor),
+                                  ),
+                                  child: const Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Icon(Icons.verified_user_outlined,
+                                          size: 18, color: Color(0xFF0284C7)),
+                                      SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          'البريد الإلكتروني ورقم الهاتف الأساسي للحساب محميان ومرتبطان بالهوية السحابية ولا يُعدّلان من هنا؛ وتعتمد الفواتير وكشوفات الحساب رقم الواتساب تلقائياً عند عدم وجود رقم آخر.',
+                                          style: TextStyle(
+                                              fontSize: 11.5, height: 1.45),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ],
                             )
                           else
@@ -659,12 +680,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 trailing: const Icon(Icons.chevron_left),
                                 onTap: () async {
                                   final repo = ref.read(repoProvider);
-                                  if (!await repo.isWorkspaceOwner() &&
-                                      !await repo.can('manage_users')) {
+                                  if (!await repo.isWorkspaceOwner()) {
                                     if (!context.mounted) return;
                                     showSnack(
                                       context,
-                                      'تعيين رمز مشرف نقطة البيع متاح للمدير فقط',
+                                      'تعيين رمز مشرف نقطة البيع متاح لمالك المنشأة فقط',
                                       error: true,
                                     );
                                     return;
@@ -891,58 +911,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             ),
                             const SizedBox(height: 12),
                           ],
-                          // مسار الترقية من الوضع المستقل: تفعيل المزامنة وربط أجهزة —
-                          // يفتح معالج إنشاء المجموعة (يصبح هذا الجهاز مضيفاً) دون أي
-                          // فقدان للبيانات المحلية القائمة.
-                          // (قانون 2026-09-19) إنشاء المجموعات لحساب المؤسسة فقط —
-                          // إعدادات الفردي محصورة ولا يظهر له هذا المسار إطلاقاً.
-                          if (wsMode == 'standalone' && !isIndividual) ...[
-                            const SizedBox(height: 18),
-                            _Collapsible(
-                              title: 'المزامنة وربط الأجهزة',
-                              icon: Icons.hub_outlined,
-                              color: const Color(0xFF7C3AED),
-                              children: [
-                                Card(
-                                  child: ListTile(
-                                    leading: const Icon(Icons.sync_alt_rounded,
-                                        color: Color(0xFF7C3AED)),
-                                    title: const Text(
-                                        'تفعيل المزامنة وربط أجهزة أخرى'),
-                                    subtitle: const Text(
-                                      'حوّل هذا الجهاز إلى مضيف مجموعة واربط أجهزة '
-                                      'الكاشير والمحاسبين — كل بياناتك الحالية تبقى '
-                                      'كما هي وتُزامَن للأجهزة الجديدة.',
-                                      style: TextStyle(
-                                          fontSize: 11.5, height: 1.5),
-                                    ),
-                                    trailing: const Icon(Icons.chevron_left),
-                                    onTap: () => Navigator.of(context).push(
-                                      MaterialPageRoute(
-                                        builder: (_) =>
-                                            const GroupManagementScreen(),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
                           // (الزر العائم) أندرويد فقط: فقاعة الاستعلام والبيع
                           // السريع فوق التطبيقات الأخرى + بلاطة الستارة.
                           if (PlatformInfo.isAndroid) ...[
                             const SizedBox(height: 18),
-                            const _Collapsible(
+                            _Collapsible(
                               title: 'الزر العائم للبيع السريع',
                               icon: Icons.picture_in_picture_alt_rounded,
-                              color: AppColors.primary,
-                              children: [_FloatingPosSection()],
+                              color: AppColors.primaryOf(context),
+                              children: const [_FloatingPosSection()],
                             ),
                           ],
-                          // (حساب Google) هوية المؤسسة الدائمة — للمدير/المستقل فقط.
-                          // (قانون 2026-09-19) إعدادات المؤسسة لا تظهر للفردي.
+                          // (حساب Google) هوية المؤسسة الدائمة — للمدير المسجل فقط.
+                          // لا يُعرض لمستخدم الوضع المحلي غير المسجل لمنع تشتت مسارات الدخول.
                           if ((wsOwner || wsMode == 'standalone') &&
-                              !isIndividual) ...[
+                              !isIndividual &&
+                              hasEmailLinked) ...[
                             const SizedBox(height: 18),
                             const _Collapsible(
                               title: 'حساب المؤسسة (Google)',
@@ -953,9 +937,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           ],
                           // (الاشتراك) تفاصيل الاشتراك: للمدير فقط — حالة الترخيص
                           // وتاريخ الانتهاء والوقت المتبقي وزر التجديد/الترقية.
-                          // (قانون 2026-09-19) إعدادات المؤسسة لا تظهر للفردي.
                           if ((wsOwner || wsMode == 'standalone') &&
-                              !isIndividual) ...[
+                              !isIndividual &&
+                              hasEmailLinked) ...[
                             const SizedBox(height: 18),
                             const _Collapsible(
                               title: 'تفاصيل الاشتراك',
@@ -964,12 +948,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               children: [SubscriptionDetailsSection()],
                             ),
                           ],
-                          // (إدارة الموظفين) إدارة الأعضاء وطلبات الخروج — للمدير والوكيل
+                          // (إدارة الموظفين) طلبات الخروج وإشعارات الأجهزة — لمالك المنشأة فقط
                           if (wsMode != 'standalone' &&
-                              (canEditOrg ||
-                                  userRole == UserRole.agent ||
-                                  (ref.watch(canManageGroupProvider).valueOrNull ??
-                                      false))) ...[
+                              wsMode != 'member' &&
+                              wsOwner &&
+                              !isIndividual) ...[
                             const SizedBox(height: 18),
                             _Collapsible(
                               title: 'إدارة الموظفين',
@@ -979,34 +962,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 Card(
                                   child: ListTile(
                                     leading: const Icon(
-                                      Icons.groups_outlined,
-                                      color: Color(0xFF7C3AED),
-                                    ),
-                                    title: const Text('إدارة أعضاء المجموعة والصلاحيات'),
-                                    subtitle: const Text(
-                                      'إدارة الأجهزة، تحديد الأدوار والصلاحيات، الحظر أو الطرد، وربط أعضاء جدد.',
-                                      style: TextStyle(
-                                          fontSize: 11.5, height: 1.5),
-                                    ),
-                                    trailing: const Icon(Icons.chevron_left),
-                                    onTap: () => Navigator.of(context).push(
-                                      MaterialPageRoute(
-                                        builder: (_) =>
-                                            const GroupManagementScreen(),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                                Card(
-                                  child: ListTile(
-                                    leading: const Icon(
                                       Icons.fact_check_outlined,
                                       color: Color(0xFF0284C7),
                                     ),
                                     title: const Text('طلبات خروج الموظفين'),
                                     subtitle: const Text(
-                                      'مراجعة والموافقة على طلبات تسجيل خروج أو مغادرة أعضاء المجموعة.',
+                                      'مراجعة والموافقة على طلبات تسجيل خروج أو مغادرة أعضاء المنشأة.',
                                       style: TextStyle(
                                           fontSize: 11.5, height: 1.5),
                                     ),
@@ -1015,6 +976,35 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                         showLogoutRequestsSheet(ref),
                                   ),
                                 ),
+                                if (wsOwner) ...[
+                                  const SizedBox(height: 8),
+                                  Card(
+                                    child: SwitchListTile(
+                                      secondary: const Icon(
+                                        Icons.notifications_active_outlined,
+                                        color: Color(0xFF059669),
+                                      ),
+                                      title: const Text(
+                                          'إشعارات فورية لكل عمليات الأجهزة'),
+                                      subtitle: const Text(
+                                        'تنبيه خارجي بصوت التطبيق على جهاز المدير عند كل عملية بيع أو سند أو حركة من الأجهزة الأخرى.',
+                                        style: TextStyle(
+                                            fontSize: 11.5, height: 1.5),
+                                      ),
+                                      value: (st['notify.ownerAllPeerOps'] ??
+                                              '1') ==
+                                          '1',
+                                      onChanged: (v) async {
+                                        await ref
+                                            .read(repoProvider)
+                                            .setSetting(
+                                                'notify.ownerAllPeerOps',
+                                                v ? '1' : '0');
+                                        bump(ref);
+                                      },
+                                    ),
+                                  ),
+                                ],
                               ],
                             ),
                           ],
@@ -1245,7 +1235,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     leading: const Icon(
                                         Icons.admin_panel_settings_outlined,
                                         color: Color(0xFFB45309)),
-                                    title: const Text('استرجاع إدارة المجموعة'),
+                                    title: const Text('استرجاع إدارة الأجهزة'),
                                     subtitle: const Text(
                                       'سلّمت الإدارة مؤخراً ولم تُفعَّل على الجهاز '
                                       'الجديد؟ يمكنك استعادتها من هنا خلال 24 ساعة '
@@ -2444,8 +2434,8 @@ class _FloatingPosSectionState extends State<_FloatingPosSection> {
           children: [
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.picture_in_picture_alt_rounded,
-                  color: AppColors.primary),
+              secondary: Icon(Icons.picture_in_picture_alt_rounded,
+                  color: AppColors.primaryOf(context)),
               title: const Text(
                 'تفعيل الزر العائم للبيع السريع فوق التطبيقات',
                 style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
@@ -2456,7 +2446,9 @@ class _FloatingPosSectionState extends State<_FloatingPosSection> {
                     : 'صلاحية «الظهور فوق التطبيقات» غير ممنوحة حالياً.',
                 style: TextStyle(
                   fontSize: 11,
-                  color: _permission ? Colors.black54 : const Color(0xFFB91C1C),
+                  color: _permission
+                      ? AppColors.text2Of(context)
+                      : AppColors.dangerOf(context),
                 ),
               ),
               value: _enabled!,
@@ -2466,7 +2458,7 @@ class _FloatingPosSectionState extends State<_FloatingPosSection> {
               const SizedBox(height: 4),
               FilledButton.icon(
                 style: FilledButton.styleFrom(
-                  backgroundColor: AppColors.primary,
+                  backgroundColor: AppColors.primaryOf(context),
                 ),
                 onPressed: _busy
                     ? null
@@ -2489,13 +2481,13 @@ class _FloatingPosSectionState extends State<_FloatingPosSection> {
               ),
             ],
             const SizedBox(height: 6),
-            const Row(
+            Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Icon(Icons.info_outline_rounded,
-                    size: 15, color: AppColors.primary),
-                SizedBox(width: 6),
-                Expanded(
+                    size: 15, color: AppColors.primaryOf(context)),
+                const SizedBox(width: 6),
+                const Expanded(
                   child: Text(
                     'يمكنك أيضاً تفعيل واستخدام الميزة مباشرة من لوحة '
                     'الإعدادات السريعة (الستارة) أعلى هاتفك عبر بلاطة '

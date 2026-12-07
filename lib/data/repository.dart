@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -282,6 +283,10 @@ class Repo {
       if ((st0['account.type'] ?? '') == 'enterprise') {
         await checkAndAutoPromoteManager();
       }
+    } else if ((st0['account.email'] ?? st0['email'] ?? '').trim().isNotEmpty) {
+      // تعافٍ ذاتي عند الإقلاع: إذا علق جهاز المالك سابقاً في وضع member/agent
+      // مع تطابق بريده المسجّل مالكاً للمنشأة، يستعيد صفة المالك فوراً.
+      await checkAndAutoPromoteManager();
     }
 
     // 🛟 بذرة مستخدم مدير افتراضي في أول تشغيل (إذا كان جدول المستخدمين فارغًا).
@@ -340,15 +345,28 @@ class Repo {
       final authSvc = GoogleAuthService(db);
       final gu = await authSvc.currentUserFromDb();
       if (gu != null && gu.id.isNotEmpty) {
+        final stNow = await settings();
+        final preferredName = [
+          stNow['profile.owner_name'],
+          stNow['account.name'],
+          stNow['sync.deviceName'],
+          gu.displayName,
+        ].map((e) => (e ?? '').trim()).firstWhere(
+              (e) => isCustomDeviceName(e),
+              orElse: () => (gu.displayName ?? '').trim(),
+            );
         await linkWorkspaceToGoogle(
           db,
           workspaceId: _workspaceId!,
           googleId: gu.id,
           email: gu.email,
-          name: gu.displayName ?? '',
+          name: preferredName,
         );
       }
       unawaited(authSvc.restoreSession());
+    } catch (_) {}
+    try {
+      await ensureOrgLogoFileMaterialized();
     } catch (_) {}
   }
 
@@ -592,9 +610,14 @@ class Repo {
               email.contains('@') &&
               (wsOwnerEmail.isEmpty || email.toLowerCase() == wsOwnerEmail)) ||
           (uidStr.isNotEmpty && wsOwnerUid.isNotEmpty && uidStr == wsOwnerUid);
+      final isExplicitRegisteredOwner =
+          (wsOwnerEmail.isNotEmpty &&
+                  email.isNotEmpty &&
+                  email.contains('@') &&
+                  email.toLowerCase() == wsOwnerEmail) ||
+              (wsOwnerUid.isNotEmpty && uidStr.isNotEmpty && uidStr == wsOwnerUid);
 
-      // إذا تم تخفيض هذا الجهاز رسمياً إلى «وكيل» بعد انتقال الإدارة لحساب مختلف:
-      // أما إذا كان الجهاز يحمل حساب المالك الموثق للمنشأة، فيتم مسح قفل التخفيض فوراً.
+      // إذا كان الجهاز يحمل حساب المالك الموثق للمنشأة، يُمسح أي قفل تخفيض قديم فوراً.
       final demotedMeta = await db.query(
         'sync_meta',
         where: "key = 'demotedToAgentBy'",
@@ -604,7 +627,7 @@ class Repo {
           ? '${demotedMeta.first['value'] ?? ''}'.trim()
           : '';
       if (demotedBy.isNotEmpty && demotedBy != ownId) {
-        if (isVerifiedSameOwner) {
+        if (isVerifiedSameOwner || isExplicitRegisteredOwner) {
           await db.delete('sync_meta', where: "key = 'demotedToAgentBy'");
         } else {
           return false;
@@ -645,13 +668,15 @@ class Repo {
       }
 
       // (F9-1: القاعدة السيادية) لا نعتمد على بادئات البريد النصية (cashier@/member@)؛
-      // العضو المنضم (rawMode == 'member') لا يترقى ذاتياً أبداً.
-      if (rawMode == 'member') {
+      // العضو المنضم (rawMode == 'member') لا يترقى ذاتياً أبداً — باستثناء التعافي
+      // الصريح لمالك المنشأة المسجل بـ owner_email / owner_google_id في جدول workspaces.
+      if (rawMode == 'member' && !isExplicitRegisteredOwner) {
         return false;
       }
 
-      final hasAuthenticatedOwnerEmail =
-          email.isNotEmpty && email.contains('@') && rawMode != 'member';
+      final hasAuthenticatedOwnerEmail = email.isNotEmpty &&
+          email.contains('@') &&
+          (rawMode != 'member' || isExplicitRegisteredOwner);
 
       if (!isCreator &&
           !hasAuthenticatedOwnerEmail &&
@@ -661,37 +686,9 @@ class Repo {
       }
 
       if (ownId != null) {
-        // تحويل أي مدير سابق في جدول الأجهزة إلى دور «وكيل» (agent) ليبقى المدير واحداً فقط
-        try {
-          final prevOwners = await db.query(
-            'devices',
-            columns: ['id', 'user_id'],
-            where: 'is_owner = 1 AND id != ?',
-            whereArgs: [ownId],
-          );
-          final agentPermStr = defaultPerms(UserRole.agent)
-              .entries
-              .where((e) => e.value)
-              .map((e) => e.key)
-              .join(',');
-          for (final po in prevOwners) {
-            final pUid = po['user_id'] as int?;
-            if (pUid != null) {
-              await db.update(
-                'users',
-                {
-                  'role': 'agent',
-                  'permissions': agentPermStr,
-                  'active': 1,
-                  'updated_at': now,
-                },
-                where: 'id = ? AND COALESCE(is_me, 0) = 0',
-                whereArgs: [pUid],
-              );
-            }
-          }
-        } catch (_) {}
-
+        // ملاحظة معمارية: يُمنع تحويل أي جهاز أو مستخدم آخر إلى دور «وكيل» تلقائياً؛
+        // نكتفي بضبط صف جهازنا المحلي is_owner = 1 والإبقاء على بقية الصفوف المحلية
+        // بـ is_owner = 0 (مع حفظ الأجهزة الشريكة للمالك في coOwnerDeviceIds).
         await db.update(
           'devices',
           {
@@ -704,7 +701,7 @@ class Repo {
           where: 'id = ?',
           whereArgs: [ownId],
         );
-        // (2026-09-30) حماية سيادية: المدير واحد فقط في المجموعة — لا يجوز لأي جهاز آخر أن يكون مديراً
+        // (2026-09-30) حماية سيادية: صف واحد محلي is_owner = 1 للجهاز النشط فقط.
         await db.update(
           'devices',
           {'is_owner': 0, 'updated_at': now},
@@ -852,26 +849,30 @@ class Repo {
   }
 
   /// هل يحق لهذا الجهاز إدارة المجموعة وأعضائها؟
-  /// نعم للمالك (المدير العام) وللوكيل (UserRole.agent) أو من يملك صلاحية manage_users.
-  Future<bool> canManageGroup() async {
-    if (await isWorkspaceOwner()) return true;
+  /// متاح لمالك المنشأة (المدير العام) فقط — الوكيل محظور من إدارة الأجهزة والدعوات.
+  Future<bool> canManageGroup() async => await isWorkspaceOwner();
+
+  /// قائمة معرفات أجهزة المالك الشريكة المعتمدة لنفس حساب المدير (من `coOwnerDeviceIds`).
+  Future<Set<String>> coOwnerDeviceIds() async {
     try {
-      final me = await currentUser();
-      if (me != null &&
-          me.active &&
-          (me.role == UserRole.agent ||
-              me.role == UserRole.admin ||
-              me.can('manage_users'))) {
-        return true;
-      }
-      final assigned = await deviceAssignedUser();
-      if (assigned != null &&
-          assigned.active &&
-          (assigned.role == UserRole.agent || assigned.can('manage_users'))) {
-        return true;
-      }
-    } catch (_) {}
-    return false;
+      final db = await _db;
+      final rows = await db.query(
+        'sync_meta',
+        columns: ['value'],
+        where: "key = 'coOwnerDeviceIds'",
+        limit: 1,
+      );
+      if (rows.isEmpty) return const <String>{};
+      final raw = '${rows.first['value'] ?? ''}'.trim();
+      if (raw.isEmpty) return const <String>{};
+      return raw
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toSet();
+    } catch (_) {
+      return const <String>{};
+    }
   }
 
   /// الجهاز الذي نحن عليه الآن (سجلنا في جدول devices).
@@ -1372,7 +1373,7 @@ class Repo {
         await txn.delete(
           'settings',
           where:
-              "key IN ('businessName','businessActivity','address','phone','whatsapp','user.phone','account.name','account.email','email','user.email','company.email','account.photoPath','org.icon.b64','sync.workspaceId','creatorDeviceId') OR key LIKE 'pendingJoin.%'",
+              "key IN ('businessName','businessActivity','address','phone','whatsapp','user.phone','account.name','profile.owner_name','account.email','email','user.email','company.email','account.photoPath','org.icon.b64','logo','sync.workspaceId','creatorDeviceId') OR key LIKE 'pendingJoin.%'",
         );
       } catch (_) {}
       if (resetOnboarding) {
@@ -4225,26 +4226,65 @@ class Repo {
     } catch (_) {}
   }
 
-  /// ترقية عضو إلى «وكيل المدير» (Deputy) — أعلى دور يُمنح لعضو، يقوم
-  /// بعمل المدير أثناء غيابه ويعتمد طلبات خروج الموظفين ويدير الأعضاء (المرحلة 5).
+  /// ترقية عضو إلى «وكيل المدير» (Deputy) — يملك الصلاحيات التشغيلية
+  /// والتقارير أثناء غياب المالك، بدون إدارة الأجهزة أو قبول الأعضاء أو الدعوات.
   Future<void> promoteToDeputy(
     String email, {
     int? userId,
     String? deviceId,
   }) async {
+    await _ensureOwnerDeviceForManagement();
     final em = email.trim().toLowerCase();
-    final fullPerms = kPerms.map((p) => p.key).toSet();
-    final full = fullPerms.join(',');
     final db = await _db;
+    final st = await settings();
+    final wsRows = await db.query(
+      'workspaces',
+      columns: ['owner_email'],
+      where: 'id = ?',
+      whereArgs: [requireWorkspaceId],
+      limit: 1,
+    );
+    final ownerEmail = ((wsRows.isNotEmpty ? wsRows.first['owner_email'] : null) ??
+            st['account.email'] ??
+            st['email'] ??
+            '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final coOwners = await coOwnerDeviceIds();
+    final cleanDevId = (deviceId ?? '').trim();
+    if (cleanDevId.isNotEmpty) {
+      if (cleanDevId == _deviceId || coOwners.contains(cleanDevId)) {
+        throw StateError('لا يمكن وضع جهاز المدير أو أي جهاز مرتبط بحساب المدير كوكيل.');
+      }
+      final targetDev = await db.query(
+        'devices',
+        columns: ['is_owner'],
+        where: 'id = ?',
+        whereArgs: [cleanDevId],
+        limit: 1,
+      );
+      if (targetDev.isNotEmpty &&
+          ((targetDev.first['is_owner'] as num?)?.toInt() ?? 0) == 1) {
+        throw StateError('لا يمكن وضع جهاز المالك كوكيل.');
+      }
+    }
+    if (em.isNotEmpty && ownerEmail.isNotEmpty && em == ownerEmail) {
+      throw StateError('لا يمكن وضع حساب المالك كوكيل.');
+    }
+    final fullPerms = defaultPerms(UserRole.agent)
+        .entries
+        .where((e) => e.value)
+        .map((e) => e.key)
+        .toSet();
+    final full = fullPerms.join(',');
 
-    if (deviceId != null && deviceId.trim().isNotEmpty) {
-      try {
-        await setDevicePermissions(
-          deviceId.trim(),
-          UserRole.agent,
-          fullPerms,
-        );
-      } catch (_) {}
+    if (cleanDevId.isNotEmpty) {
+      await setDevicePermissions(
+        cleanDevId,
+        UserRole.agent,
+        fullPerms,
+      );
     }
 
     List<Map<String, Object?>> rows = const [];
@@ -4258,6 +4298,14 @@ class Repo {
     }
     int? resolvedUid = userId;
     if (rows.isNotEmpty) {
+      final isMeRow = ((rows.first['is_me'] as num?)?.toInt() ?? 0) == 1;
+      final roleRow = '${rows.first['role'] ?? ''}'.trim();
+      final rowEmail = '${rows.first['email'] ?? ''}'.trim().toLowerCase();
+      if (isMeRow ||
+          roleRow == UserRole.admin.code ||
+          (rowEmail.isNotEmpty && ownerEmail.isNotEmpty && rowEmail == ownerEmail)) {
+        throw StateError('لا يمكن خفض رتبة المدير العام إلى وكيل.');
+      }
       final uid = rows.first['id'] as int?;
       resolvedUid = uid ?? resolvedUid;
       // (W-1 ذرّية) الترقية وقراءة الرجوع وعملية المزامنة في معاملة
@@ -4315,13 +4363,44 @@ class Repo {
 
   // ==================== سجل النشاط ====================
 
+  Future<String> _resolveActorName(DatabaseExecutor db) async {
+    try {
+      final devId = (_deviceId ?? '').trim();
+      if (devId.isNotEmpty) {
+        final devRows = await db.query(
+          'devices',
+          columns: ['name'],
+          where: 'id = ?',
+          whereArgs: [devId],
+          limit: 1,
+        );
+        if (devRows.isNotEmpty) {
+          final n = '${devRows.first['name'] ?? ''}'.trim();
+          if (n.isNotEmpty && !isPlaceholderDeviceName(n)) return n;
+        }
+      }
+      final uRows = await db.query(
+        'users',
+        columns: ['name'],
+        where: "is_me = 1 AND COALESCE(deleted_at,'') = ''",
+        limit: 1,
+      );
+      if (uRows.isNotEmpty) {
+        final n = '${uRows.first['name'] ?? ''}'.trim();
+        if (n.isNotEmpty) return n;
+      }
+    } catch (_) {}
+    return 'هذا الجهاز';
+  }
+
   Future<void> logActivity(String text, String refType, String refId) async {
     final db = await _db;
+    final actor = await _resolveActorName(db);
     await db.insert('activity', {
       'text': text,
       'ref_type': refType,
       'ref_id': refId,
-      'user_name': 'المدير',
+      'user_name': actor,
       'workspace_id': _workspaceId ?? defaultWorkspaceId,
       'created_at': DateTime.now().toIso8601String(),
     });
@@ -4333,19 +4412,146 @@ class Repo {
     String refType,
     String refId,
   ) async {
+    final actor = await _resolveActorName(txn);
     await txn.insert('activity', {
       'text': text,
       'ref_type': refType,
       'ref_id': refId,
-      'user_name': 'المدير',
+      'user_name': actor,
       'workspace_id': _workspaceId ?? defaultWorkspaceId,
       'created_at': DateTime.now().toIso8601String(),
     });
   }
 
-  Future<List<Map<String, Object?>>> recentActivity({int limit = 50}) async {
+  Future<List<Map<String, Object?>>> recentActivity({int limit = 80}) async {
     final db = await _db;
-    return db.query('activity', orderBy: 'id DESC', limit: limit);
+    final localRows = await db.query(
+      'activity',
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit,
+    );
+    final merged = <Map<String, Object?>>[
+      for (final r in localRows) Map<String, Object?>.from(r),
+    ];
+
+    try {
+      final devRows = await db.query('devices', columns: ['id', 'name']);
+      final devNames = <String, String>{
+        for (final d in devRows)
+          if ('${d['id'] ?? ''}'.trim().isNotEmpty &&
+              '${d['name'] ?? ''}'.trim().isNotEmpty)
+            '${d['id']}'.trim(): '${d['name']}'.trim(),
+      };
+      final userRows = await db.query('users', columns: ['id', 'name']);
+      final userNames = <int, String>{
+        for (final u in userRows)
+          if (u['id'] is num && '${u['name'] ?? ''}'.trim().isNotEmpty)
+            (u['id'] as num).toInt(): '${u['name']}'.trim(),
+      };
+
+      final ourId = (_deviceId ?? '').trim();
+      final localKeys = <String>{
+        for (final r in localRows)
+          '${r['ref_type'] ?? ''}:${r['ref_id'] ?? ''}',
+      };
+
+      final opRows = await db.query(
+        'operations',
+        where:
+            "entity_type IN ('tx','voucher','item','account','user') AND COALESCE(device_id,'') != ''",
+        orderBy: 'timestamp DESC',
+        limit: limit * 2,
+      );
+
+      for (final o in opRows) {
+        final devId = '${o['device_id'] ?? ''}'.trim();
+        final entType = '${o['entity_type'] ?? ''}'.trim();
+        final entId = '${o['entity_id'] ?? ''}'.trim();
+        final opType = '${o['op_type'] ?? 'create'}'.trim();
+        final ts = '${o['timestamp'] ?? o['device_time'] ?? ''}'.trim();
+        if (devId == ourId && localKeys.contains('$entType:$entId')) {
+          continue;
+        }
+
+        Map<String, Object?> payload = const {};
+        try {
+          final dec = jsonDecode('${o['payload'] ?? '{}'}');
+          if (dec is Map) payload = Map<String, Object?>.from(dec);
+        } catch (_) {}
+
+        final uid = (o['user_id'] as num?)?.toInt();
+        var actor = '';
+        for (final k in const ['cashier_name', 'created_by_name', 'device_name', 'user_name']) {
+          final v = '${payload[k] ?? ''}'.trim();
+          if (v.isNotEmpty && !isPlaceholderDeviceName(v)) {
+            actor = v;
+            break;
+          }
+        }
+        if (actor.isEmpty && uid != null && (userNames[uid] ?? '').isNotEmpty) {
+          actor = userNames[uid]!;
+        }
+        if (actor.isEmpty && (devNames[devId] ?? '').isNotEmpty) {
+          actor = devNames[devId]!;
+        }
+        if (actor.isEmpty) {
+          actor = devId == ourId ? 'هذا الجهاز' : 'جهاز عضو';
+        } else if (devNames[devId] != null &&
+            devNames[devId]!.isNotEmpty &&
+            !actor.contains(devNames[devId]!)) {
+          actor = '$actor (${devNames[devId]})';
+        }
+
+        final verb = switch (opType) {
+          'delete_' => 'حذف',
+          'restore' => 'استعادة',
+          'update' => 'تعديل',
+          _ => 'إنشاء',
+        };
+        final summary = switch (entType) {
+          'tx' => () {
+              final amt = (payload['amount'] as num?)?.toDouble() ?? 0.0;
+              final cur = '${payload['currency'] ?? ''}'.trim();
+              final desc = '${payload['description'] ?? ''}'.trim();
+              final amtPart = amt > 0 ? ' ${Fmt.money(amt, 0)} $cur' : '';
+              final descPart = desc.isNotEmpty ? ' · $desc' : '';
+              return '$verb عملية$amtPart$descPart';
+            }(),
+          'voucher' => () {
+              final amt = (payload['amount'] as num?)?.toDouble() ?? 0.0;
+              final cur = '${payload['currency'] ?? ''}'.trim();
+              final note = '${payload['note'] ?? ''}'.trim();
+              return '$verb سند ${Fmt.money(amt, 0)} $cur${note.isNotEmpty ? ' · $note' : ''}';
+            }(),
+          'item' => '$verb صنف: ${payload['name'] ?? entId}',
+          'account' => '$verb حساب: ${payload['name'] ?? entId}',
+          'user' => '$verb صلاحية مستخدم: ${payload['name'] ?? entId}',
+          _ => '$verb $entType #$entId',
+        };
+
+        merged.add({
+          'id': -((o['version'] as num?)?.toInt() ?? merged.length + 1),
+          'text': summary,
+          'ref_type': entType,
+          'ref_id': entId,
+          'user_name': actor,
+          'created_at': ts,
+        });
+      }
+
+      merged.sort((a, b) {
+        final ca = '${a['created_at'] ?? ''}';
+        final cb = '${b['created_at'] ?? ''}';
+        return cb.compareTo(ca);
+      });
+    } catch (e) {
+      debugPrint('recentActivity merge error: $e');
+    }
+
+    if (merged.length > limit) {
+      return merged.sublist(0, limit);
+    }
+    return merged;
   }
 
   // ==================== السندات ====================
@@ -4975,7 +5181,10 @@ class Repo {
             whereArgs: [u.id],
             limit: 1);
 
-        if (u.role != UserRole.admin && otherAdmin.isEmpty) {
+        // على جهاز المالك: لا يجوز أبداً بقاء المستخدم الرئيسي (is_me=1) بدور «وكيل»،
+        // ويُلأم أي دور غير admin تلقائياً عند غياب مدير آخر.
+        if (u.role == UserRole.agent ||
+            (u.role != UserRole.admin && otherAdmin.isEmpty)) {
           final adminPerms = defaultPerms(UserRole.admin).keys.join(',');
           patch['role'] = UserRole.admin.code;
           patch['permissions'] = adminPerms;
@@ -5185,6 +5394,14 @@ class Repo {
     }
   }
 
+  /// يفرض أن الإجراء الإداري/السيادي (الأجهزة، الأدوار، الدعوات) يتم من جهاز المالك فقط.
+  Future<void> _ensureOwnerDeviceForManagement() async {
+    await _ensureCan('manage_users');
+    if (!(await isWorkspaceOwner())) {
+      throw StateError('إدارة الأجهزة والمجموعة متاحة لمالك المنشأة فقط.');
+    }
+  }
+
   /// Failure to verify identity never grants privileges (fail closed).
   Future<bool> can(String perm) async {
     try {
@@ -5232,8 +5449,8 @@ class Repo {
     }
     await _guardSingleAdmin(existing, effective);
 
-    // فحص الصلاحية بعد تحديد المستخدم الفعلي
-    if (!isFirstBootstrap) await _ensureCan('manage_users');
+    // فحص الصلاحية والملكية بعد تحديد المستخدم الفعلي
+    if (!isFirstBootstrap) await _ensureOwnerDeviceForManagement();
 
     // (W-1 ذرّية) صف المستخدم وعملية مزامنته وصف الصلاحيات المطابق في
     // معاملة واحدة — لا يُنشأ مستخدم بلا صلاحيات (أو بلا عملية تُبلّغ
@@ -5300,7 +5517,7 @@ class Repo {
   }
 
   Future<void> deleteUser(int id) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
     final r = await db.query('users', where: 'id = ?', whereArgs: [id]);
     if (r.isNotEmpty) {
@@ -5350,7 +5567,7 @@ class Repo {
 
   /// قائمة الأجهزة المرتبطة بالـ workspace مع اسم المستخدم الموكّل لكل جهاز.
   Future<List<Map<String, Object?>>> devices() async {
-    await _ensureCan('manage_users'); // فقط المدير/من يملك إدارة المستخدمين.
+    await _ensureOwnerDeviceForManagement(); // للمالك فقط.
     final db = await _db;
     final ws = requireWorkspaceId;
     try {
@@ -5379,7 +5596,7 @@ class Repo {
   /// من devices ويحذف مستخدم الظل المرتبط به إن لم يعد أي جهاز آخر
   /// يستعمله (تنظيف الحسابات اليتيمة). للمدير فقط، ولا يُحذف جهاز نشط.
   Future<void> purgeDeviceRecord(String deviceId) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
     final rows = await db.query('devices',
         where: 'id = ?', whereArgs: [deviceId], limit: 1);
@@ -5417,7 +5634,7 @@ class Repo {
 
   /// (دفعة 56) قائمة معرفات الأجهزة المطرودة — لزر «تنظيف المطرودين».
   Future<List<String>> expelledDeviceIds() async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
     final rows = await db.query('devices',
         columns: ['id'],
@@ -5456,8 +5673,24 @@ class Repo {
     UserRole? role,
     Set<String>? perms,
   }) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
+    final cleanDevId = deviceId.trim();
+    final coOwners = await coOwnerDeviceIds();
+    if (cleanDevId == _deviceId || coOwners.contains(cleanDevId)) {
+      throw StateError('لا يمكن تغيير دور جهاز المالك أو الأجهزة المرتبطة بحساب المدير.');
+    }
+    final targetDevRow = await db.query(
+      'devices',
+      columns: ['is_owner'],
+      where: 'id = ?',
+      whereArgs: [cleanDevId],
+      limit: 1,
+    );
+    if (targetDevRow.isNotEmpty &&
+        ((targetDevRow.first['is_owner'] as num?)?.toInt() ?? 0) == 1) {
+      throw StateError('لا يمكن تغيير دور جهاز المالك أو وضعه كوكيل.');
+    }
     // حظر ربط جهاز عضو بحساب مدير النظام الرئيسي
     if (assignUser && userId != null) {
       final u = await db.query('users', where: 'id = ?', whereArgs: [userId], limit: 1);
@@ -5513,6 +5746,12 @@ class Repo {
       limit: 1,
     );
     if (dev.isEmpty) throw StateError('الجهاز غير موجود.');
+    final coOwners = await coOwnerDeviceIds();
+    if (((dev.first['is_owner'] as num?)?.toInt() ?? 0) == 1 ||
+        deviceId == _deviceId ||
+        coOwners.contains(deviceId)) {
+      throw StateError('لا يمكن خفض رتبة جهاز المالك أو وضعه كوكيل.');
+    }
     final devName = (dev.first['name'] as String?)?.trim().isNotEmpty == true
         ? (dev.first['name'] as String)
         : 'جهاز';
@@ -5534,9 +5773,10 @@ class Repo {
     }
 
     final now = DateTime.now().toIso8601String();
-    // المدير يأخذ كل الصلاحيات دائمًا.
-    final effectivePerms =
-        role == UserRole.admin ? kPerms.map((p) => p.key).toSet() : perms;
+    // المدير يأخذ كل الصلاحيات دائمًا؛ الأعضاء (بمن فيهم الوكيل) لا يُمنحون manage_users.
+    final effectivePerms = role == UserRole.admin
+        ? kPerms.map((p) => p.key).toSet()
+        : (Set<String>.from(perms)..remove('manage_users'));
     final permStr = effectivePerms.join(',');
 
     await db.transaction((txn) async {
@@ -5652,24 +5892,50 @@ class Repo {
     if (n.isEmpty) return;
     if (_deviceId == null) await initSyncInfra(); // ضمان تسجيل الجهاز أولاً.
     final db = await _db;
-    final now = DateTime.now().toIso8601String();
+    final devId = requireDeviceId;
+    final nowUtc = DateTime.now().toUtc().toIso8601String();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    try {
+      await db.insert(
+        'sync_meta',
+        {'key': 'selfRenameAtMs:$devId', 'value': '$nowMs'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (_) {}
     await db.update(
       'devices',
-      {'name': n, 'updated_at': now},
+      {'name': n, 'updated_at': nowUtc},
       where: 'id = ?',
-      whereArgs: [requireDeviceId],
+      whereArgs: [devId],
     );
     // نحفظه أيضاً في الإعدادات ليبقى الاسم بعد إعادة التسجيل الذاتي.
     await setSetting('sync.deviceName', n);
 
-    // (3.98.39 / الملاحظة 1) مزامنة اسم المالك/المدير مع هوية المنشأة:
-    // الاسم المخصّص لم يكن يُرفع سحابياً عند تعديله من أيقونة ✎ في الدرج
-    // (كان يُرفع من ملف التعريف فقط)، فيعود «المدير 🫡» من ميتاداتا
-    // المنشأة عند أول مزامنة. الآن: حفظ محلي + طابور مزامنة + رفع فوري.
     final isOwnerDevice = await _isOwnerDevice(db);
     try {
-      await setSyncedSetting('profile.owner_name', n);
-      await setSyncedSetting('account.name', n);
+      if (isOwnerDevice) {
+        await setSyncedSetting('profile.owner_name', n);
+        try {
+          await db.update(
+            'workspaces',
+            {'owner_name': n, 'updated_at': nowUtc},
+            where: 'id = ?',
+            whereArgs: [requireWorkspaceId],
+          );
+        } catch (_) {}
+        try {
+          await db.update(
+            'google_auth',
+            {'display_name': n, 'updated_at': nowUtc},
+            where: 'id = 1',
+          );
+        } catch (_) {}
+      }
+      await setSetting('account.name', n);
+    } catch (_) {}
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(FirebaseAuthRest.prefsUserNameKey, n);
     } catch (_) {}
 
     // تحديث اسم المستخدم الفعلي في جدول users
@@ -5677,7 +5943,7 @@ class Repo {
     if (myUser != null && myUser.id != null) {
       await db.update('users', {
         'name': n,
-        'updated_at': now,
+        'updated_at': nowUtc,
       }, where: 'id = ?', whereArgs: [myUser.id]);
       final urow = await db.query('users',
           where: 'id = ?', whereArgs: [myUser.id], limit: 1);
@@ -5697,25 +5963,59 @@ class Repo {
       final cUrl = effectiveBackendUrl(stCloud['cloudBackendUrl']);
       final cWs = requireWorkspaceId;
       if (cUrl.isNotEmpty && cWs.isNotEmpty && cWs != 'default') {
-        if (isOwnerDevice) {
-          // رفع ميتاداتا المنشأة (owner_name) فوراً — وإلا بقيت النسخة
-          // السحابية القديمة تُعيد الاسم السابق عند أي استرجاع/مزامنة.
-          unawaited(() async {
+        unawaited(() async {
+          try {
+            await CloudJoin.pushDeviceNameIndex(
+              backendUrl: cUrl,
+              workspaceId: cWs,
+              deviceId: devId,
+              name: n,
+              includeSubscription: isOwnerDevice,
+            );
+          } catch (_) {}
+          try {
+            final savedUid = (await FirebaseAuthRest.savedUid(this)).trim();
+            if (savedUid.isNotEmpty && !savedUid.startsWith('email:')) {
+              final tok = await FirebaseAuthRest.cloudIdToken();
+              final root = cUrl.replaceAll(RegExp(r'/+$'), '');
+              final encWs = Uri.encodeComponent(cWs);
+              final encUid = Uri.encodeComponent(savedUid);
+              final uri = Uri.parse(
+                tok != null && tok.isNotEmpty
+                    ? '$root/workspaces/$encWs/members/$encUid.json?auth=${Uri.encodeComponent(tok)}'
+                    : '$root/workspaces/$encWs/members/$encUid.json',
+              );
+              await http
+                  .patch(
+                    uri,
+                    headers: const {'Content-Type': 'application/json'},
+                    body: jsonEncode({
+                      'name': n,
+                      'device_id': devId,
+                      'updated_at': nowUtc,
+                    }),
+                  )
+                  .timeout(const Duration(seconds: 8));
+            }
+          } catch (_) {}
+          if (isOwnerDevice) {
             try {
               await AccountWorkspace.syncWorkspaceMetaToCloud(this,
                   backendUrl: cUrl);
             } catch (_) {}
-          }());
-        }
-        unawaited(
-            CloudJoin.syncRoster(this, db, backendUrl: cUrl, workspaceId: cWs));
+          }
+          try {
+            await CloudJoin.syncRoster(this, db,
+                backendUrl: cUrl, workspaceId: cWs);
+          } catch (_) {}
+        }());
       }
     } catch (_) {}
   }
 
   /// تحديث اسم عضو/جهاز موحّد في جدولَي devices وusers ومزامنته.
   Future<void> renameDevice(String deviceId, String name) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final n = name.trim();
     if (n.isEmpty) return;
     if (_deviceId != null && deviceId == _deviceId) {
@@ -5771,7 +6071,7 @@ class Repo {
 
   /// إلغاء اقتران/حظر جهاز — يمنعه من المزامنة حتى يُعاد اقترانه.
   Future<void> revokeDevice(String deviceId) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
     final now = DateTime.now().toIso8601String();
     int? userId;
@@ -5840,7 +6140,7 @@ class Repo {
 
   /// إعادة السماح لجهاز سبق إلغاؤه.
   Future<void> restoreDevice(String deviceId) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
     final now = DateTime.now().toIso8601String();
     final protectedSecret = await SecretStore.protect(generateDeviceSecret());
@@ -5948,7 +6248,7 @@ class Repo {
 
   /// المدير يطرد جهازًا من المجموعة يدويًا.
   Future<void> expelDevice(String deviceId) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
     final now = DateTime.now().toIso8601String();
     var name = '';
@@ -6103,7 +6403,7 @@ class Repo {
     String? newUserRoleForMe,
     bool handback = false,
   }) async {
-    await _ensureCan('manage_users');
+    await _ensureOwnerDeviceForManagement();
     final db = await _db;
     if (_deviceId == null) {
       throw StateError('جهازك غير مُعرَّف — أعد تشغيل التطبيق.');
@@ -6806,7 +7106,7 @@ class Repo {
 
   /// يرسل رسالة في دردشة المجموعة ويزامنها فورياً لكل الأجهزة.
   /// متاحة لكل جهاز مقترن حتى بلا صلاحيات — قناة تواصل العضو مع المدير.
-  Future<int> sendGroupMessage(String body) async {
+  Future<int> sendGroupMessage(String body, {String payload = ''}) async {
     final db = await _db;
     await groupConversation();
     final now = DateTime.now().toIso8601String();
@@ -6818,7 +7118,7 @@ class Repo {
       'sender': requireDeviceId, // هوية الجهاز المرسل (تُعرض باسمه)
       'body': body.trim(),
       'kind': 'text',
-      'payload': '',
+      'payload': payload,
       'created_at': now,
     };
     // (W-1 ذرّية) الرسالة وعملية مزامنتها في معاملة واحدة — لا رسالة
@@ -6836,6 +7136,116 @@ class Repo {
       );
     });
     return id;
+  }
+
+  /// البحث السريع في العمليات والحسابات والأصناف والسندات للإشارة إليها داخل دردشة الفريق.
+  Future<List<Map<String, String>>> searchChatReferences(String query) async {
+    final db = await _db;
+    final q = query.trim();
+    final like = '%$q%';
+    final out = <Map<String, String>>[];
+
+    try {
+      final txRows = await db.rawQuery(
+        '''
+        SELECT t.id, t.type, t.amount, t.currency, t.description, t.date,
+               COALESCE(a.name, '') AS acc_name
+        FROM transactions t
+        LEFT JOIN accounts a ON a.id = t.account_id
+        WHERE COALESCE(t.deleted_at,'') = ''
+          ${q.isEmpty ? '' : "AND (t.description LIKE ? OR a.name LIKE ? OR CAST(t.id AS TEXT) LIKE ? OR CAST(t.amount AS TEXT) LIKE ?)"}
+        ORDER BY t.date DESC, t.id DESC
+        LIMIT 8
+        ''',
+        q.isEmpty ? const [] : [like, like, like, like],
+      );
+      for (final r in txRows) {
+        final opType = OpType.fromCode('${r['type'] ?? ''}');
+        final amt = (r['amount'] as num?)?.toDouble() ?? 0.0;
+        final cur = '${r['currency'] ?? ''}';
+        final acc = '${r['acc_name'] ?? ''}'.trim();
+        final desc = '${r['description'] ?? ''}'.trim();
+        out.add({
+          'ref_type': 'tx',
+          'ref_id': '${r['id']}',
+          'ref_title': '${opType.label}${acc.isNotEmpty ? ' — $acc' : ''}',
+          'ref_subtitle':
+              '${Fmt.money(amt, 0)} $cur${desc.isNotEmpty ? ' · $desc' : ''}',
+        });
+      }
+
+      final accRows = await db.query(
+        'accounts',
+        columns: ['id', 'name', 'kind', 'phone'],
+        where: q.isEmpty
+            ? "COALESCE(deleted_at,'') = ''"
+            : "COALESCE(deleted_at,'') = '' AND (name LIKE ? OR phone LIKE ?)",
+        whereArgs: q.isEmpty ? null : [like, like],
+        orderBy: 'updated_at DESC, id DESC',
+        limit: 8,
+      );
+      for (final r in accRows) {
+        final kind = AccountKind.fromCode('${r['kind'] ?? 'customer'}');
+        final phone = '${r['phone'] ?? ''}'.trim();
+        out.add({
+          'ref_type': 'account',
+          'ref_id': '${r['id']}',
+          'ref_title': '${r['name'] ?? ''}',
+          'ref_subtitle':
+              '${kind.label}${phone.isNotEmpty ? ' · $phone' : ''}',
+        });
+      }
+
+      final itemRows = await db.query(
+        'items',
+        columns: ['id', 'name', 'sku', 'quantity', 'sell_price', 'unit'],
+        where: q.isEmpty
+            ? "COALESCE(is_deleted,0) = 0 AND COALESCE(deleted_at,'') = ''"
+            : "COALESCE(is_deleted,0) = 0 AND COALESCE(deleted_at,'') = '' AND (name LIKE ? OR sku LIKE ?)",
+        whereArgs: q.isEmpty ? null : [like, like],
+        orderBy: 'updated_at DESC, id DESC',
+        limit: 8,
+      );
+      for (final r in itemRows) {
+        final qty = (r['quantity'] as num?)?.toDouble() ?? 0.0;
+        final price = (r['sell_price'] as num?)?.toDouble() ?? 0.0;
+        final unit = '${r['unit'] ?? ''}'.trim();
+        out.add({
+          'ref_type': 'item',
+          'ref_id': '${r['id']}',
+          'ref_title': '${r['name'] ?? ''}',
+          'ref_subtitle':
+              'الرصيد: ${Fmt.qty(qty)}${unit.isNotEmpty ? ' $unit' : ''} · السعر: ${Fmt.money(price, 0)}',
+        });
+      }
+
+      final vRows = await db.query(
+        'vouchers',
+        columns: ['id', 'kind', 'amount', 'currency', 'note'],
+        where: q.isEmpty
+            ? "COALESCE(deleted_at,'') = ''"
+            : "COALESCE(deleted_at,'') = '' AND (note LIKE ? OR CAST(id AS TEXT) LIKE ?)",
+        whereArgs: q.isEmpty ? null : [like, like],
+        orderBy: 'id DESC',
+        limit: 6,
+      );
+      for (final r in vRows) {
+        final kind = VoucherKind.fromCode('${r['kind'] ?? 'receipt'}');
+        final amt = (r['amount'] as num?)?.toDouble() ?? 0.0;
+        final cur = '${r['currency'] ?? ''}';
+        final note = '${r['note'] ?? ''}'.trim();
+        out.add({
+          'ref_type': 'voucher',
+          'ref_id': '${r['id']}',
+          'ref_title': '${kind.label} #${r['id']}',
+          'ref_subtitle':
+              '${Fmt.money(amt, 0)} $cur${note.isNotEmpty ? ' · $note' : ''}',
+        });
+      }
+    } catch (e) {
+      debugPrint('searchChatReferences error: $e');
+    }
+    return out;
   }
 
   /// يرسل مرفقاً (صورة/فيديو/ملف/تسجيل صوتي) في دردشة المجموعة.
@@ -7972,13 +8382,40 @@ class Repo {
       try {
         final rows = await db.query(t);
         if (t == 'settings') {
-          // منع تضمين الصور المرمزة base64 في النسخة الاحتياطية حفاظاً على حجم البيانات والسحابة
-          data[t] = rows
-              .where((r) =>
-                  r['key'] != 'org.icon.b64' &&
-                  r['key'] != 'logoBase64' &&
-                  r['key'] != 'logo')
-              .toList();
+          // تضمين شعار المنشأة المضغوط والآمن (org.icon.b64) مع استبعاد المسارات المحلية والكتل الضخمة
+          final exportedSettings = <Map<String, Object?>>[];
+          var hasOrgIcon = false;
+          var fallbackLogoPath = '';
+          for (final r in rows) {
+            final k = '${r['key'] ?? ''}';
+            final v = '${r['value'] ?? ''}'.trim();
+            if (k == 'logo') {
+              fallbackLogoPath = v;
+              continue;
+            }
+            if (k == 'logoBase64') continue;
+            if (k == 'org.icon.b64') {
+              hasOrgIcon = v.isNotEmpty;
+              if (v.isEmpty) continue;
+              final compact = await MediaPaths.compactOrgLogoBase64String(v);
+              exportedSettings.add({'key': 'org.icon.b64', 'value': compact});
+              continue;
+            }
+            exportedSettings.add(r);
+          }
+          if (!hasOrgIcon && fallbackLogoPath.isNotEmpty) {
+            try {
+              final f = File(MediaPaths.toAbsolute(fallbackLogoPath));
+              if (f.existsSync()) {
+                final bytes = await f.readAsBytes();
+                final compact = await MediaPaths.encodeCompactOrgLogoBase64(bytes);
+                if (compact.isNotEmpty) {
+                  exportedSettings.add({'key': 'org.icon.b64', 'value': compact});
+                }
+              }
+            } catch (_) {}
+          }
+          data[t] = exportedSettings;
         } else {
           data[t] = rows;
         }
@@ -8235,6 +8672,10 @@ class Repo {
       throw BackupImportException(
         'فشلت الاستعادة بالكامل ولم تُطبّق أي تغييرات: $e',
       );
+    } finally {
+      try {
+        await ensureOrgLogoFileMaterialized();
+      } catch (_) {}
     }
   }
 
@@ -8296,43 +8737,125 @@ class Repo {
     return queued;
   }
 
-  /// عند تفعيل خيار «السماح بمزامنة الصور والوسائط على السحابة» (allow_cloud_media_sync)
-  /// لمنشأة قائمة، نعيد جدولة شعار المنشأة (org.icon.b64) والمصغّرات (thumb_b64)
-  /// للأصناف التي تملك صوراً محلية حتى تظهر فوراً لدى جميع أجهزة المنشأة.
-  Future<int> backfillCloudMediaIfNeeded() async {
+  /// إعادة إنشاء/تحديث ملف شعار المنشأة المحلي في المسار المعتمد تلقائياً من
+  /// `org.icon.b64` (أو ترميزه إن كان ملفاً محلياً فقط) وضبط مفتاح `settings['logo']`.
+  Future<String> ensureOrgLogoFileMaterialized() async {
+    try {
+      final st = await settings();
+      final rawB64 = (st['org.icon.b64'] ?? '').trim();
+      final currentLogo = (st['logo'] ?? '').trim();
+      if (rawB64.isNotEmpty) {
+        final compactB64 = await MediaPaths.compactOrgLogoBase64String(rawB64);
+        if (compactB64.isNotEmpty && compactB64 != rawB64) {
+          await setSetting('org.icon.b64', compactB64);
+        }
+        final relPath = await MediaPaths.materializeOrgLogoBase64(
+          compactB64.isNotEmpty ? compactB64 : rawB64,
+        );
+        if (relPath.isNotEmpty) {
+          if (relPath != currentLogo) {
+            await setSetting('logo', relPath);
+          }
+          return relPath;
+        }
+      } else if (currentLogo.isNotEmpty) {
+        final abs = MediaPaths.toAbsolute(currentLogo);
+        final f = File(abs);
+        if (f.existsSync()) {
+          final bytes = await f.readAsBytes();
+          if (bytes.isNotEmpty) {
+            final compact = await MediaPaths.encodeCompactOrgLogoBase64(bytes);
+            if (compact.isNotEmpty) {
+              await setSetting('org.icon.b64', compact);
+              final relPath = await MediaPaths.materializeOrgLogoBase64(compact);
+              if (relPath.isNotEmpty && relPath != currentLogo) {
+                await setSetting('logo', relPath);
+                return relPath;
+              }
+            }
+          }
+          return currentLogo;
+        } else {
+          await setSetting('logo', '');
+        }
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  /// إعادة جدولة شعار المنشأة (`org.icon.b64` دائماً لجميع المنشآت) وصور الأصناف
+  /// غير المضغوطة (حصرياً للمنشآت المفعّل فيها `allow_cloud_media_sync`).
+  Future<int> backfillCloudMediaIfNeeded({bool forceItems = false}) async {
     try {
       final mode = await workspaceMode();
       if (mode == 'standalone') return 0;
-      final allowMediaSync =
-          (await getSetting('allow_cloud_media_sync')) == '1' ||
-              SubscriptionGuard.lastState.features.allowCloudMediaSync;
-      if (!allowMediaSync) return 0;
+      await ensureOrgLogoFileMaterialized();
 
       final db = await _db;
       final wsId = (_workspaceId ?? '').trim().isEmpty
           ? 'default'
           : _workspaceId!.trim();
-      final metaKey = 'media_backfilled_v1:$wsId';
-      final doneRows = await db.query(
-        'sync_meta',
-        columns: ['value'],
-        where: 'key = ?',
-        whereArgs: [metaKey],
-        limit: 1,
-      );
-      if (doneRows.isNotEmpty && '${doneRows.first['value'] ?? ''}' == '1') {
-        return 0;
-      }
-
       var count = 0;
-      // 1) إعادة بث شعار المنشأة إن وجد محلياً
-      final orgIconB64 = ((await getSetting('org.icon.b64')) ?? '').trim();
-      if (orgIconB64.isNotEmpty) {
-        await setSyncedSetting('org.icon.b64', orgIconB64);
-        count++;
+
+      // 1) شعار المنشأة (org.icon.b64): يتزامن ويُستعاد لجميع المنشآت دائماً
+      final rawOrgIcon = ((await getSetting('org.icon.b64')) ?? '').trim();
+      if (rawOrgIcon.isNotEmpty) {
+        final compactLogo =
+            await MediaPaths.compactOrgLogoBase64String(rawOrgIcon);
+        if (compactLogo.isNotEmpty) {
+          final logoHash =
+              sha256.convert(utf8.encode(compactLogo)).toString();
+          final logoMetaKey = 'logo_backfilled_hash:$wsId';
+          final prevRows = await db.query(
+            'sync_meta',
+            columns: ['value'],
+            where: 'key = ?',
+            whereArgs: [logoMetaKey],
+            limit: 1,
+          );
+          final prevHash =
+              prevRows.isEmpty ? '' : '${prevRows.first['value'] ?? ''}'.trim();
+          if (prevHash != logoHash) {
+            await setSyncedSetting('org.icon.b64', compactLogo);
+            await db.insert(
+              'sync_meta',
+              {'key': logoMetaKey, 'value': logoHash},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+            count++;
+          }
+        }
       }
 
-      // 2) إعادة بث مصغرات الأصناف التي تملك صوراً محلية صالحة
+      // 2) صور الأصناف: تتزامن بدون ضغط فقط للمنشآت المسموح لها بمزامنة الصور
+      final allowMediaSync =
+          (await getSetting('allow_cloud_media_sync')) == '1' ||
+              SubscriptionGuard.lastState.features.allowCloudMediaSync;
+      if (!allowMediaSync) return count;
+
+      final syncedKey = 'media_backfilled_items_v2:$wsId';
+      final syncedMap = <String, String>{};
+      try {
+        final prevItemRows = await db.query(
+          'sync_meta',
+          columns: ['value'],
+          where: 'key = ?',
+          whereArgs: [syncedKey],
+          limit: 1,
+        );
+        if (prevItemRows.isNotEmpty) {
+          final rawJson = '${prevItemRows.first['value'] ?? ''}'.trim();
+          if (rawJson.isNotEmpty) {
+            final dec = jsonDecode(rawJson);
+            if (dec is Map) {
+              for (final e in dec.entries) {
+                syncedMap['${e.key}'] = '${e.value}';
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
       final itemRows = await db.query(
         'items',
         where:
@@ -8340,13 +8863,18 @@ class Repo {
       );
       if (itemRows.isNotEmpty) {
         final thumbsById = <int, String>{};
+        final hashesById = <int, String>{};
         for (final row in itemRows) {
           final id = (row['id'] as num?)?.toInt();
           final img = '${row['image'] ?? ''}'.trim();
           if (id == null || img.isEmpty) continue;
-          final b64 = await MediaPaths.encodeThumbBase64(img);
+          final fHash = await MediaPaths.fileHash(img);
+          if (fHash.isEmpty) continue;
+          if (!forceItems && syncedMap['$id'] == fHash) continue;
+          final b64 = await MediaPaths.encodeRawItemImageBase64(img);
           if (b64.isNotEmpty) {
             thumbsById[id] = b64;
+            hashesById[id] = fHash;
           }
         }
         if (thumbsById.isNotEmpty) {
@@ -8366,17 +8894,18 @@ class Repo {
                 opType: OpKind.update,
                 payload: payload,
               );
+              final h = hashesById[id];
+              if (h != null) syncedMap['$id'] = h;
               count++;
             }
           });
+          await db.insert(
+            'sync_meta',
+            {'key': syncedKey, 'value': jsonEncode(syncedMap)},
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
         }
       }
-
-      await db.insert(
-        'sync_meta',
-        {'key': metaKey, 'value': '1'},
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
       return count;
     } catch (e) {
       debugPrint('Repo.backfillCloudMediaIfNeeded error: $e');
@@ -9526,7 +10055,7 @@ class Repo {
             SubscriptionGuard.lastState.features.allowCloudMediaSync;
     final thumbB64 =
         (allowMediaSync && itemToSave.image.trim().isNotEmpty)
-            ? await MediaPaths.encodeThumbBase64(itemToSave.image)
+            ? await MediaPaths.encodeRawItemImageBase64(itemToSave.image)
             : '';
     // (W-1 ذرّية) الحفظ وعملية المزامنة وحركة التسوية في معاملة واحدة:
     // لا يبقى صنف محفوظ بلا عملية مزامنة (فيظل شبحاً محلياً) والعكس.
@@ -10032,10 +10561,8 @@ class Repo {
                 );
               }
               recordedInMoves = q;
-            } else if (k == 'purchase' || k == 'return' || k == 'returnIn') {
-              recordedInMoves += q;
-            } else if (k == 'sale') {
-              recordedInMoves -= q;
+            } else {
+              recordedInMoves += StockKind.signForCode(k) * q;
             }
           }
         } catch (e) {
@@ -10214,16 +10741,223 @@ class Repo {
     );
   }
 
-  Future<List<StockMove>> stockMoves({int? itemId, int limit = 200}) async {
+  Future<List<StockMove>> stockMoves({
+    int? itemId,
+    int limit = 200,
+    bool includeDeleted = false,
+  }) async {
     final db = await _db;
+    final whereParts = <String>[];
+    final args = <Object?>[];
+    if (!includeDeleted) {
+      whereParts.add("(deleted_at IS NULL OR deleted_at = '')");
+    }
+    if (itemId != null) {
+      whereParts.add('item_id = ?');
+      args.add(itemId);
+    }
     final rows = await db.query(
       'stock_moves',
-      where: itemId == null ? null : 'item_id = ?',
-      whereArgs: itemId == null ? null : [itemId],
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
       orderBy: 'date DESC, id DESC',
       limit: limit,
     );
     return rows.map(StockMove.fromMap).toList();
+  }
+
+  /// سجل حركات الصنف كاملاً (للعرض في صفحة «تتبع حركات الصنف»):
+  /// يبدأ من الكمية الافتتاحية عند إنشاء الصنف، ثم يطوي كل حركة زمنياً
+  /// من الأقدم إلى الأحدث، ويُحسِب الرصيد التراكمي بعد كل حركة، ويقرن
+  /// كل حركة باسم الجهاز/المستخدم الذي نفّذها.
+  ///
+  /// الكمية الافتتاحية تُستمد من حمولة عملية الإنشاء (`op_type='create'`
+  /// لـ `entity_type='item'`)، وتُحسب التسوية على المقدار المطلق (كما في
+  /// [_applyStockMoveInTxn]) لتبقى متسقة تماماً مع منطق احتساب الرصيد.
+  Future<List<StockHistoryEntry>> stockMoveHistory(int itemId) async {
+    final db = await _db;
+    // (تصحيح #3) لا تُحتسب الحركات المحذوفة (soft-deleted) في الرصيد
+    // التراكمي: حذف حركة مخزون يُعيد أثرها على الكمية الحالية للصنف
+    // (يُعكس الـ delta) فلا ينبغي أن تظهر في سجل الحركات وتُشوّه الرصيد.
+    final moves = await db.query(
+      'stock_moves',
+      where: "item_id = ? AND (deleted_at IS NULL OR deleted_at = '')",
+      whereArgs: [itemId],
+      orderBy: 'date ASC, created_at ASC, id ASC',
+    );
+
+    // 1. الكمية الافتتاحية عند إنشاء الصنف (من عملية create أو الرفيق الأول أو جدول items).
+    double? openingQtyResolved;
+    DateTime openingDate = DateTime.fromMillisecondsSinceEpoch(0);
+    try {
+      final itemOps = await db.query(
+        'operations',
+        columns: ['op_type', 'payload', 'timestamp'],
+        where: "entity_type = 'item' AND entity_id = ?",
+        whereArgs: ['$itemId'],
+        orderBy: 'version ASC, timestamp ASC',
+      );
+      for (final row in itemOps) {
+        final opType = '${row['op_type'] ?? ''}';
+        final raw = '${row['payload'] ?? ''}';
+        if (raw.isEmpty) continue;
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map && decoded['quantity'] is num) {
+            final q = (decoded['quantity'] as num).toDouble();
+            if (opType == 'create') {
+              openingQtyResolved = q;
+              final ts = safeParseNullableDateTime('${row['timestamp'] ?? ''}');
+              if (ts != null) openingDate = ts;
+              break;
+            } else if (openingQtyResolved == null &&
+                (decoded['__from_stock_move'] != null ||
+                    decoded['__from_stock_move_delete'] != null) &&
+                decoded['__stock_move_delta'] is num) {
+              openingQtyResolved =
+                  q - (decoded['__stock_move_delta'] as num).toDouble();
+            }
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    if (openingQtyResolved == null ||
+        openingDate.millisecondsSinceEpoch < 1) {
+      try {
+        final itemRows = await db.query(
+          'items',
+          columns: ['quantity', 'created_at'],
+          where: 'id = ?',
+          whereArgs: [itemId],
+          limit: 1,
+        );
+        if (itemRows.isNotEmpty) {
+          final itemRow = itemRows.first;
+          if (openingDate.millisecondsSinceEpoch < 1) {
+            final createdDt =
+                safeParseNullableDateTime('${itemRow['created_at'] ?? ''}');
+            if (createdDt != null) openingDate = createdDt;
+          }
+          if (openingQtyResolved == null) {
+            final currentItemQty =
+                (itemRow['quantity'] as num?)?.toDouble() ?? 0.0;
+            final hasAdjust =
+                moves.any((m) => '${m['kind'] ?? ''}'.trim() == 'adjust');
+            if (moves.isEmpty) {
+              openingQtyResolved = currentItemQty;
+            } else if (!hasAdjust) {
+              var nonAdjustSum = 0.0;
+              for (final row in moves) {
+                final m = StockMove.fromMap(row);
+                nonAdjustSum += m.kind.qtySign * m.quantity;
+              }
+              openingQtyResolved = currentItemQty - nonAdjustSum;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    final double openingQty = openingQtyResolved ?? 0.0;
+
+    // (تصحيح #2) فهرس عمليات stockMove لتعيين device_id و device_name
+    // لكل حركة. يُقرأ device_name مباشرةً من حمولة العملية أولاً (كما في
+    // _resolveItemCreatorName)، ثم يُستعاض عنه بالبحث في جدول devices.
+    final deviceByMove = <String, Map<String, String>>{};
+    final moveIds =
+        moves.map((m) => '${m['id'] ?? ''}').where((v) => v.isNotEmpty).toSet();
+    if (moveIds.isNotEmpty) {
+      final placeholders = moveIds.map((_) => '?').join(',');
+      try {
+        final opRows = await db.rawQuery(
+          "SELECT entity_id, device_id, payload FROM operations "
+          "WHERE entity_type = 'stockMove' AND entity_id IN ($placeholders)",
+          moveIds.toList(),
+        );
+        for (final r in opRows) {
+          final eid = '${r['entity_id'] ?? ''}';
+          final devId = '${r['device_id'] ?? ''}';
+          String devName = '';
+          try {
+            final raw = '${r['payload'] ?? ''}';
+            if (raw.isNotEmpty) {
+              final dec = jsonDecode(raw);
+              if (dec is Map) {
+                for (final k in const ['device_name', 'created_by_name', 'user_name']) {
+                  final v = '${dec[k] ?? ''}'.trim();
+                  if (v.isNotEmpty && !isPlaceholderDeviceName(v)) {
+                    devName = v;
+                    break;
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+          deviceByMove[eid] = {'device_id': devId, 'device_name': devName};
+        }
+      } catch (_) {}
+    }
+
+    // 3. فهرس أسماء الأجهزة (id → name) لتسمية كل حركة (استثناء لما لم
+    // يرد اسمه في الحمولة مباشرةً).
+    final deviceNameById = <String, String>{};
+    final devIds = deviceByMove.values
+        .map((v) => v['device_id'] ?? '')
+        .where((v) => v.isNotEmpty)
+        .toSet();
+    if (devIds.isNotEmpty) {
+      final placeholders = devIds.map((_) => '?').join(',');
+      try {
+        final devRows = await db.rawQuery(
+          "SELECT id, name FROM devices WHERE id IN ($placeholders)",
+          devIds.toList(),
+        );
+        for (final r in devRows) {
+          deviceNameById['${r['id'] ?? ''}'] = '${r['name'] ?? ''}';
+        }
+      } catch (_) {}
+    }
+
+    // 4. طيّ الحركات من الأقدم إلى الأحدث مع احتساب الرصيد التراكمي.
+    final result = <StockHistoryEntry>[];
+
+    // (تصحيح #1) الكمية الافتتاحية تُدرج كأول إدخال في الجدول.
+    result.add(StockHistoryEntry(
+      kind: StockKind.adjust,
+      quantity: openingQty,
+      date: openingDate,
+      runningQty: openingQty,
+      isOpening: true,
+    ));
+
+    var running = openingQty;
+    for (final row in moves) {
+      final m = StockMove.fromMap(row);
+      final delta = m.kind == StockKind.adjust
+          ? m.quantity - running
+          : m.kind.qtySign * m.quantity;
+      running = running + delta;
+      final entry = deviceByMove['${m.id ?? ''}'];
+      String deviceName = entry?['device_name'] ?? '';
+      final devId = entry?['device_id'] ?? '';
+      if (deviceName.isEmpty && devId.isNotEmpty) {
+        deviceName = deviceNameById[devId] ?? devId;
+        if (isPlaceholderDeviceName(deviceName)) {
+          deviceName = devId;
+        }
+      }
+      result.add(StockHistoryEntry(
+        kind: m.kind,
+        quantity: m.quantity,
+        unitPrice: m.unitPrice,
+        notes: m.notes,
+        date: m.date,
+        deviceName: deviceName,
+        runningQty: running,
+        delta: delta,
+      ));
+    }
+    return result;
   }
 
   /// ينفّذ حركة مخزون واحدة داخل معاملة قاعدة بيانات نشطة [txn]،
@@ -10266,11 +11000,29 @@ class Repo {
         where: 'id = ?',
         whereArgs: [m.itemId],
       );
+      // (تصحيح #2) حمولة stockMove تضم اسم الجهاز المنفذ ليظهر في سجل
+      // الحركات دون الاعتماد على جدول devices المحلي فقط — يُقرأ مباشرةً عبر
+      // [txn] نفسها لتجنّب تعليق قفل المعاملة في sqflite عند استدعاء [_db].
+      String moveDevName = kDefaultMemberName;
+      try {
+        final devNameRows = await txn.query(
+          'settings',
+          columns: ['value'],
+          where: "key = 'sync.deviceName'",
+          limit: 1,
+        );
+        if (devNameRows.isNotEmpty) {
+          final v = '${devNameRows.first['value'] ?? ''}'.trim();
+          if (v.isNotEmpty) moveDevName = v;
+        }
+      } catch (_) {}
       await rec.record(
         entityType: EntityKind.stockMove,
         entityId: '$id',
         opType: OpKind.create,
-        payload: m.toMap()..['id'] = id,
+        payload: m.toMap()
+          ..['id'] = id
+          ..['device_name'] = moveDevName,
       );
       final updatedItemRows = await txn.query(
         'items',
@@ -10477,7 +11229,10 @@ class Repo {
     final rows = await db.rawQuery(
       "SELECT s.quantity AS q, s.unit_price AS p, i.buy_price AS b "
       "FROM stock_moves s JOIN items i ON i.id = s.item_id "
-      "WHERE s.kind = 'sale'",
+      "WHERE s.kind = 'sale' "
+      "AND (s.deleted_at IS NULL OR s.deleted_at = '') "
+      "AND (i.is_deleted = 0 OR i.is_deleted IS NULL) "
+      "AND (i.deleted_at IS NULL OR TRIM(i.deleted_at) = '' OR TRIM(i.deleted_at) = 'null')",
     );
     var realised = 0.0, sales = 0.0;
     for (final r in rows) {
@@ -10500,8 +11255,8 @@ class Repo {
 
   // ==================== الإشعارات الداخلية ====================
 
-  /// أقصى مدة للاحتفاظ بالإشعارات: 6 ساعات فقط
-  static const Duration kNotificationRetention = Duration(hours: 6);
+  /// أقصى مدة للاحتفاظ بالإشعارات داخل أيقونة الجرس: 10 أيام
+  static const Duration kNotificationRetention = Duration(days: 10);
 
   /// وقت بدء استخدام التطبيق للمستخدم/الجهاز (ISO8601).
   /// يضمن عدم ظهور أي إشعارات قديمة سابقة لأول استخدام للتطبيق للمستخدمين الجدد.
@@ -10536,7 +11291,7 @@ class Repo {
     return nowIso;
   }
 
-  /// تنظيف تلقائي فوري للإشعارات الأقدم من 6 ساعات لمنع بقائها أو تراكمها
+  /// تنظيف تلقائي للإشعارات الأقدم من 10 أيام لمنع تراكمها
   Future<void> purgeOldNotifications() async {
     try {
       final db = await _db;
@@ -10597,15 +11352,15 @@ class Repo {
   }
 
   /// آخر الإشعارات الداخلية (الأحدث أولًا).
-  /// تطبق سياسة عدم الحفظ لأكثر من 6 ساعات، وتمنع ظهور الإشعارات القديمة للمستخدم الجديد.
-  Future<List<Map<String, Object?>>> notifications({int limit = 50}) async {
+  /// تطبق سياسة الاحتفاظ لمدة 10 أيام، وتمنع ظهور الإشعارات القديمة للمستخدم الجديد.
+  Future<List<Map<String, Object?>>> notifications({int limit = 200}) async {
     await purgeOldNotifications();
     final db = await _db;
-    final cutoff6h =
+    final cutoff10d =
         DateTime.now().subtract(kNotificationRetention).toIso8601String();
     final firstUse = await ensureFirstUseAt();
     final effectiveCutoff =
-        (firstUse.compareTo(cutoff6h) > 0) ? firstUse : cutoff6h;
+        (firstUse.compareTo(cutoff10d) > 0) ? firstUse : cutoff10d;
 
     return db.query(
       'notifications',
@@ -10618,14 +11373,14 @@ class Repo {
   }
 
   /// عدد الإشعارات غير المقروءة.
-  /// تحترم مهلة الـ 6 ساعات وتحجب إشعارات ما قبل أول استخدام للمستخدمين الجدد.
+  /// تحترم مهلة الـ 10 أيام وتحجب إشعارات ما قبل أول استخدام للمستخدمين الجدد.
   Future<int> unreadNotifications() async {
     final db = await _db;
-    final cutoff6h =
+    final cutoff10d =
         DateTime.now().subtract(kNotificationRetention).toIso8601String();
     final firstUse = await ensureFirstUseAt();
     final effectiveCutoff =
-        (firstUse.compareTo(cutoff6h) > 0) ? firstUse : cutoff6h;
+        (firstUse.compareTo(cutoff10d) > 0) ? firstUse : cutoff10d;
 
     return Sqflite.firstIntValue(
           await db.rawQuery(
@@ -10640,11 +11395,11 @@ class Repo {
   /// تعليم كل الإشعارات كمقروءة.
   Future<void> markAllNotificationsSeen() async {
     final db = await _db;
-    final cutoff6h =
+    final cutoff10d =
         DateTime.now().subtract(kNotificationRetention).toIso8601String();
     final firstUse = await ensureFirstUseAt();
     final effectiveCutoff =
-        (firstUse.compareTo(cutoff6h) > 0) ? firstUse : cutoff6h;
+        (firstUse.compareTo(cutoff10d) > 0) ? firstUse : cutoff10d;
 
     await db.update('notifications', {'seen': 1},
         where:
@@ -10741,29 +11496,8 @@ class Repo {
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
 
-      // تحويل أي جهاز مدير سابق إلى دور «وكيل» (agent) ليبقى المدير واحداً فقط
-      final agentPermStr = defaultPerms(UserRole.agent)
-          .entries
-          .where((e) => e.value)
-          .map((e) => e.key)
-          .join(',');
-      for (final po in prevOwnerRows) {
-        final pUid = po['user_id'] as int?;
-        if (pUid != null) {
-          await txn.update(
-            'users',
-            {
-              'role': 'agent',
-              'permissions': agentPermStr,
-              'active': 1,
-              'updated_at': now,
-            },
-            where: 'id = ? AND COALESCE(is_me, 0) = 0',
-            whereArgs: [pUid],
-          );
-        }
-      }
-
+      // يُمنع تماماً تحويل أي جهاز أو مستخدم إلى دور «وكيل» تلقائياً؛
+      // كل أجهزة المدير تبقى مدراء شريكة دون تخفيض رتبة أي طرف.
       await txn.update(
         'devices',
         {
@@ -10776,7 +11510,7 @@ class Repo {
         where: 'id = ?',
         whereArgs: [ownId],
       );
-      // (2026-09-30) المدير واحد فقط في المجموعة: لا يجوز لأي جهاز آخر أن يكون مديراً
+      // (2026-09-30) صف واحد محلي is_owner = 1 للجهاز النشط فقط.
       await txn.update(
         'devices',
         {'is_owner': 0, 'updated_at': now},
@@ -10826,77 +11560,6 @@ class Repo {
           final prevOwnerId = prevOwnerRows.isNotEmpty
               ? '${prevOwnerRows.first['id'] ?? ''}'
               : '';
-          if (prevOwnerId.isNotEmpty && prevOwnerId != ownId) {
-            final ownerEmail =
-                (stAfter['account.email'] ?? stAfter['account.lastOwnerEmail'] ?? '')
-                    .trim()
-                    .toLowerCase();
-            final ownerUid =
-                (stAfter['account.uid'] ?? stAfter['account.lastOwnerUid'] ?? '')
-                    .trim();
-            final wsRows = await db.query(
-              'workspaces',
-              columns: ['owner_email', 'owner_google_id'],
-              where: 'id = ?',
-              whereArgs: [ws],
-              limit: 1,
-            );
-            final wsOwnerEmail = wsRows.isNotEmpty
-                ? '${wsRows.first['owner_email'] ?? ''}'.trim().toLowerCase()
-                : '';
-            final wsOwnerUid = wsRows.isNotEmpty
-                ? '${wsRows.first['owner_google_id'] ?? ''}'.trim()
-                : '';
-            final isSameRegisteredOwner = (ownerUid.isNotEmpty &&
-                    wsOwnerUid.isNotEmpty &&
-                    ownerUid == wsOwnerUid) ||
-                (ownerEmail.isNotEmpty &&
-                    wsOwnerEmail.isNotEmpty &&
-                    ownerEmail == wsOwnerEmail);
-            if (!isSameRegisteredOwner) {
-              final sigPayload =
-                  '$ws|$ownId|$prevOwnerId|$ownerEmail|$ownerUid';
-              final sigKey = utf8.encode(
-                  'nexora-sovereign-takeover-v1:$ws:$ownerEmail:$ownerUid');
-              final takeoverSig = Hmac(sha256, sigKey)
-                  .convert(utf8.encode(sigPayload))
-                  .toString();
-              // (دفعة التدقيق) توكن المصادقة الحقيقي: المستقبِلات المحصّنة
-              // لا تقبل email_takeover إلا عبر تحقق Firebase الفعلي
-              // (accounts:lookup). بقي takeover_signature للتوافق مع
-              // الأجهزة التي لم تُحدَّث بعد فقط.
-              String takeoverToken = '';
-              try {
-                takeoverToken = await FirebaseAuthRest.cloudIdToken() ?? '';
-              } catch (_) {}
-              await queueOperation(
-                entityType: EntityKind.setting,
-                entityId: 'ownershipTransfer',
-                opType: OpKind.settings,
-                payload: {
-                  'key': 'ownershipTransfer',
-                  'value': jsonEncode({
-                    'owner_device_id': ownId,
-                    'owner_user_id': _currentUserId,
-                    'previous_owner_device_id': prevOwnerId,
-                    'email_takeover': true,
-                    'owner_email': ownerEmail,
-                    'owner_uid': ownerUid,
-                    'takeover_signature': takeoverSig,
-                    'verified_claim': takeoverToken,
-                    'demote_previous_to': 'agent',
-                    'at': now,
-                  }),
-                },
-              );
-              await CloudJoin.demotePreviousOwnersInCloud(
-                this,
-                backendUrl: url,
-                workspaceId: ws,
-                currentOwnerDeviceId: ownId,
-              ).timeout(const Duration(seconds: 6));
-            }
-          }
           await CloudJoin.registerCreatorIfAbsent(
             this,
             backendUrl: url,
@@ -10923,43 +11586,91 @@ class Repo {
     final root =
         '${url.replaceAll(RegExp(r'/+$'), '')}/workspaces/${Uri.encodeComponent(ws)}';
 
+    Map<String, Object?>? extractSnapData(Map<String, Object?>? rec) {
+      if (rec == null) return null;
+      if (rec['payload'] is Map && (rec['payload'] as Map)['data'] is Map) {
+        return Map<String, Object?>.from((rec['payload'] as Map)['data'] as Map);
+      }
+      if (rec['data'] is Map) {
+        return Map<String, Object?>.from(rec['data'] as Map);
+      }
+      if (rec['accounts'] != null ||
+          rec['items'] != null ||
+          rec['transactions'] != null) {
+        return Map<String, Object?>.from(rec);
+      }
+      return null;
+    }
+
+    bool snapHasContent(Map<String, Object?>? data) =>
+        data != null &&
+        ((data['accounts'] is List && (data['accounts'] as List).isNotEmpty) ||
+            (data['items'] is List && (data['items'] as List).isNotEmpty) ||
+            (data['transactions'] is List &&
+                (data['transactions'] as List).isNotEmpty) ||
+            (data['currencies'] is List &&
+                (data['currencies'] as List).isNotEmpty) ||
+            (data['workspaces'] is List &&
+                (data['workspaces'] as List).isNotEmpty));
+
+    int snapFreshnessMs(Map<String, Object?>? rec) {
+      if (rec == null) return 0;
+      final wm = CloudJoin.extractSnapshotWatermarkMs(rec);
+      if (wm > 0) return wm;
+      return CloudJoin.parseSyncMs(rec['createdAt']);
+    }
+
+    Map<String, Object?>? joinRec;
+    Map<String, Object?>? liveRec;
+    try {
+      joinRec = await CloudJoin.getJson('$root/joinSnapshot.json');
+    } catch (_) {}
+    try {
+      liveRec = await CloudJoin.getJson('$root/snapshot.json');
+    } catch (_) {}
+
+    final joinData = extractSnapData(joinRec);
+    final liveData = extractSnapData(liveRec);
+    final joinValid = snapHasContent(joinData);
+    final liveValid = snapHasContent(liveData);
+
+    Map<String, Object?>? snapRec;
     Map<String, Object?>? snap;
+    if (joinValid && liveValid) {
+      final joinTs = snapFreshnessMs(joinRec);
+      final liveTs = snapFreshnessMs(liveRec);
+      if (liveTs > joinTs) {
+        snapRec = liveRec;
+        snap = liveData;
+      } else {
+        snapRec = joinRec;
+        snap = joinData;
+      }
+    } else if (joinValid) {
+      snapRec = joinRec;
+      snap = joinData;
+    } else if (liveValid) {
+      snapRec = liveRec;
+      snap = liveData;
+    }
+
     var snapshotCompactedTs = 0;
     var snapChecksum = '';
     Map<String, int>? snapCounts;
-    try {
-      var snapRec = await CloudJoin.getJson('$root/joinSnapshot.json');
-      snapRec ??= await CloudJoin.getJson('$root/snapshot.json');
-      if (snapRec != null) {
-        snapshotCompactedTs = CloudJoin.extractSnapshotWatermarkMs(snapRec);
-        snapChecksum = '${snapRec['checksum'] ?? ''}'.trim();
-        if (snapRec['counts'] is Map) {
-          snapCounts = {
-            for (final e in (snapRec['counts'] as Map).entries)
-              if (e.value is num) '${e.key}': (e.value as num).toInt(),
-          };
-        }
-        if (snapRec['data'] is Map) {
-          snap = Map<String, Object?>.from(snapRec['data'] as Map);
-        } else if (snapRec['accounts'] != null ||
-            snapRec['items'] != null ||
-            snapRec['transactions'] != null) {
-          snap = Map<String, Object?>.from(snapRec);
-        }
+    if (snapRec != null && snap != null) {
+      snapshotCompactedTs = snapFreshnessMs(snapRec);
+      snapChecksum = '${snapRec['checksum'] ?? ''}'.trim();
+      if (snapRec['counts'] is Map) {
+        snapCounts = {
+          for (final e in (snapRec['counts'] as Map).entries)
+            if (e.value is num) '${e.key}': (e.value as num).toInt(),
+        };
       }
-    } catch (_) {}
+    }
 
-    final hasValidContent = snap != null &&
-        ((snap['accounts'] is List && (snap['accounts'] as List).isNotEmpty) ||
-            (snap['items'] is List && (snap['items'] as List).isNotEmpty) ||
-            (snap['transactions'] is List &&
-                (snap['transactions'] as List).isNotEmpty) ||
-            (snap['currencies'] is List &&
-                (snap['currencies'] as List).isNotEmpty) ||
-            (snap['workspaces'] is List &&
-                (snap['workspaces'] as List).isNotEmpty));
+    final hasValidContent = snapHasContent(snap);
 
-    if (!hasValidContent) {
+    if (!hasValidContent || snap == null) {
       // حظر صارم: لا نمسح أي جدول محلي إذا فشل التنزيل أو كانت اللقطة السحابية فارغة.
       throw StateError(
         'تعذر تنزيل نسخة المنشأة السحابية (joinSnapshot) أو أنها غير متوفرة حالياً. لم يتم مسح أي بيانات محلية حفاظاً على سلامة سجلاتك.',
@@ -10987,20 +11698,32 @@ class Repo {
     if (amIOwnerBefore) {
       await restoreManagerOwnership();
     }
+    await ensureOrgLogoFileMaterialized();
 
     db = await _db;
     await db.delete('sync_queue');
-    // حظر مسح جدول operations لمنع إعادة تطبيق السجل التاريخي السابق للّقطة.
+    // حظر مسح جدول operations لمنع إعادة تطبيق السجل التاريخي السابق للّقطة،
+    // مع وسْمها كـ is_pre_snapshot = 1 لعزلها عن مرجعية المخزون والتعارضات اللاحقة.
+    await AppDatabase.ensureOperationsPreSnapshotColumn(db);
     try {
       await db.update(
         'operations',
-        {'synced': 1, 'is_synced': 1},
-        where: 'synced = 0 OR is_synced = 0',
+        {'synced': 1, 'is_synced': 1, 'is_pre_snapshot': 1},
+        where:
+            'synced = 0 OR is_synced = 0 OR COALESCE(is_pre_snapshot, 0) = 0',
       );
     } catch (_) {
       try {
-        await db.update('operations', {'synced': 1}, where: 'synced = 0');
-      } catch (_) {}
+        await db.update(
+          'operations',
+          {'synced': 1, 'is_pre_snapshot': 1},
+          where: 'synced = 0 OR COALESCE(is_pre_snapshot, 0) = 0',
+        );
+      } catch (_) {
+        try {
+          await db.update('operations', {'synced': 1}, where: 'synced = 0');
+        } catch (_) {}
+      }
     }
 
     var existingBarrierMs = 0;
@@ -11058,6 +11781,14 @@ class Repo {
         'sync_meta',
         {
           'key': 'atomic_sync_barrier:$ws',
+          'value': '$effectiveBarrierMs',
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await db.insert(
+        'sync_meta',
+        {
+          'key': 'healedCompactedTs:$ws',
           'value': '$effectiveBarrierMs',
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
@@ -11192,8 +11923,12 @@ class Repo {
     }
   }
 
-  /// استرجاع ملخص مختصر للأصناف المرتبطة بمجموعة عمليات (أول صنفين + «+N» للباقي).
-  Future<Map<int, String>> batchTxItemsSummary(Iterable<int> txIds) async {
+  /// استرجاع ملخص مختصر للأصناف المرتبطة بمجموعة عمليات.
+  Future<Map<int, String>> batchTxItemsSummary(
+    Iterable<int> txIds, {
+    int maxItems = 2,
+    bool withQty = false,
+  }) async {
     final ids = txIds.where((id) => id > 0).toSet().toList();
     if (ids.isEmpty) return const {};
     final result = <int, String>{};
@@ -11201,7 +11936,7 @@ class Repo {
       final db = await _db;
       final placeholders = List.filled(ids.length, '?').join(',');
       final rows = await db.rawQuery(
-        'SELECT tx_id, name FROM transaction_items '
+        'SELECT tx_id, name, quantity FROM transaction_items '
         'WHERE tx_id IN ($placeholders) ORDER BY id ASC',
         ids,
       );
@@ -11210,16 +11945,20 @@ class Repo {
         final txId = (r['tx_id'] as num?)?.toInt();
         final name = '${r['name'] ?? ''}'.trim();
         if (txId == null || name.isEmpty) continue;
-        grouped.putIfAbsent(txId, () => <String>[]).add(name);
+        final qty = (r['quantity'] as num?)?.toDouble() ?? 0.0;
+        final label = (withQty && qty > 0 && qty != 1)
+            ? '$name (×${Fmt.qty(qty)})'
+            : name;
+        grouped.putIfAbsent(txId, () => <String>[]).add(label);
       }
       for (final entry in grouped.entries) {
         final names = entry.value;
         if (names.isEmpty) continue;
-        if (names.length <= 2) {
+        if (names.length <= maxItems) {
           result[entry.key] = names.join('، ');
         } else {
-          final rest = names.length - 2;
-          result[entry.key] = '${names.take(2).join('، ')} +$rest';
+          final rest = names.length - maxItems;
+          result[entry.key] = '${names.take(maxItems).join('، ')} +$rest';
         }
       }
     } catch (e) {

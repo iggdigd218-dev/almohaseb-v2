@@ -872,9 +872,11 @@ Map<String, bool> defaultPerms(UserRole role) {
   switch (role) {
     case UserRole.admin:
       return {for (final p in kPerms) p.key: true};
-    // الوكيل يقوم بعمل المدير أثناء غيابه: كل الصلاحيات افتراضياً.
+    // الوكيل يملك الصلاحيات التشغيلية والتقارير، دون صلاحية إدارة الأجهزة والمستخدمين (محصورة بالمالك).
     case UserRole.agent:
-      return {for (final p in kPerms) p.key: true};
+      return {
+        for (final p in kPerms) p.key: p.key != 'manage_users',
+      };
     case UserRole.accountant:
       return {
         'add_tx': true,
@@ -970,9 +972,22 @@ class AppUser {
   bool get isManagerOrAgent =>
       role == UserRole.admin || role == UserRole.agent;
 
-  /// المدير والوكيل لهما كل شيء دائمًا — وحذف العمليات محصور بهما فقط.
+  /// المدير له كل الصلاحيات دائمًا — أما الوكيل فصلاحياته منضبطة ويُحظر عليه manage_users.
   bool can(String perm) {
-    if (role == UserRole.admin || role == UserRole.agent) return true;
+    if (role == UserRole.admin) return true;
+    if (role == UserRole.agent) {
+      if (perm == 'manage_users') return false;
+      if (perm == 'can_discount') {
+        return canApplyDiscount ||
+            (permissions['can_discount'] ??
+                defaultPerms(role)['can_discount'] ??
+                false);
+      }
+      if (permissions.isEmpty) {
+        return defaultPerms(role)[perm] ?? false;
+      }
+      return permissions[perm] ?? defaultPerms(role)[perm] ?? false;
+    }
     if (perm == 'delete_tx' || perm == 'can_delete_tx') return false;
     if (perm == 'can_discount') {
       return canApplyDiscount || (permissions['can_discount'] ?? false);
@@ -1123,10 +1138,14 @@ enum StockKind {
   final String label;
   const StockKind(this.code, this.label);
 
-  static StockKind fromCode(String c) => StockKind.values.firstWhere(
-        (e) => e.code == c,
-        orElse: () => StockKind.purchase,
-      );
+  static StockKind fromCode(String c) {
+    final normalized = c.trim();
+    if (normalized == 'returnIn') return StockKind.ret;
+    return StockKind.values.firstWhere(
+      (e) => e.code == normalized,
+      orElse: () => StockKind.purchase,
+    );
+  }
 
   /// إشارة تأثير الحركة على الكمية المتبقية.
   int get qtySign => switch (this) {
@@ -1135,6 +1154,19 @@ enum StockKind {
         StockKind.sale => -1,
         StockKind.adjust => 1,
       };
+
+  /// إشارة الحركة الكمية من رمزها النصي في قاعدة البيانات والمزامنة (مصدر موحد):
+  /// purchase / return / returnIn => +1، وما عداها (sale أو غير معروف) => -1.
+  /// ملاحظة: حركة adjust (الجرد المطلق) تُفحص صراحةً قبل استدعاء هذه الدالة.
+  static int signForCode(String code) {
+    final normalized = code.trim();
+    if (normalized == purchase.code ||
+        normalized == ret.code ||
+        normalized == 'returnIn') {
+      return 1;
+    }
+    return -1;
+  }
 }
 
 /// فئة/قسم أصناف داخل المخزون.
@@ -1643,6 +1675,70 @@ class StockMove {
       createdAt: safeParseDateTime(m['created_at'], fallback: d),
     );
   }
+}
+
+/// إدخال واحد في سجل حركات الصنف (للعرض في صفحة «تتبع حركات الصنف»).
+/// يُحسَب الرصيد التراكمي من الكمية الافتتاحية عبر طيّ الحركات زمنياً
+/// (من الأقدم إلى الأحدث)، ويُعرَّض اسم الجهاز الذي نفّذ كل حركة.
+class StockHistoryEntry {
+  /// نوع الحركة (شراء/بيع/تسوية/مرتجع).
+  final StockKind kind;
+
+  /// مقدار الحركة (كمية الشراء/البيع/التسوية/الإرجاع).
+  final double quantity;
+
+  /// السعر الوحدوي عند توفر الحركة (للحركات ذات سعر).
+  final double unitPrice;
+
+  /// ملاحظات الحركة إن وُجدت.
+  final String notes;
+
+  /// تاريخ تنفيذ الحركة.
+  final DateTime date;
+
+  /// اسم الجهاز (أو المستخدم) الذي نفّذ الحركة.
+  final String deviceName;
+
+  /// الرصيد التراكمي بعد هذه الحركة (الكمية المتبقية بعد طيّ الحركة).
+  final double runningQty;
+
+  /// [true] إذا كان هذا الإدخال هو «الكمية الافتتاحية» (الصفر الافتراضي
+  /// قبل أول حركة) — يُعرض كأول سطر في الجدول دون نوع حركة ولا تغيير.
+  final bool isOpening;
+
+  /// التغيير الفعلي المحتسب في الرصيد (يفيد خاصةً حركات الجرد `adjust`
+  /// حيث تمثل `quantity` الرصيد الجديد بينما التغيير هو `quantity - الرصيد السابق`).
+  final double? _delta;
+
+  const StockHistoryEntry({
+    required this.kind,
+    required this.quantity,
+    required this.date,
+    required this.runningQty,
+    this.unitPrice = 0,
+    this.notes = '',
+    this.deviceName = '',
+    this.isOpening = false,
+    double? delta,
+  }) : _delta = delta;
+
+  /// التغيير الفعلي على الرصيد (للتسوية: الفارق المحسوب إن وُجد).
+  double get delta => isOpening
+      ? 0
+      : (_delta ??
+          (kind == StockKind.adjust ? quantity : kind.qtySign * quantity));
+
+  Map<String, Object?> toMap() => {
+        'kind': kind.code,
+        'quantity': quantity,
+        'unit_price': unitPrice,
+        'notes': notes,
+        'date': date.toIso8601String(),
+        'device_name': deviceName,
+        'running_qty': runningQty,
+        'is_opening': isOpening,
+        'delta': delta,
+      };
 }
 
 /// تنبيه/تذكير يدوي (مرتبط بحساب عميل/مورد أو عام).

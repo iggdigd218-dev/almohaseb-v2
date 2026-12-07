@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/accounting.dart';
+import '../core/desktop.dart';
 import '../core/format.dart';
 import '../core/l10n.dart';
 import '../core/models.dart';
@@ -167,12 +168,17 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   bool _editMode = false;
   List<String>? _localOverrideIds;
+  final ScrollController _cardsScrollCtrl = ScrollController();
+
+  @override
+  void dispose() {
+    _cardsScrollCtrl.dispose();
+    super.dispose();
+  }
 
   bool _isScreenAllowed(AppScreen s) {
     final user = ref.read(currentUserProvider).valueOrNull;
     final devRole = ref.read(deviceRoleProvider).valueOrNull?.role;
-    final canManageGroup =
-        ref.read(canManageGroupProvider).valueOrNull ?? false;
     final wsMode = ref.read(workspaceModeProvider).valueOrNull ?? 'standalone';
     final isOwnerAsync = ref.read(isOwnerProvider).valueOrNull;
     final isOwner = (wsMode == 'member') ? false : (isOwnerAsync ?? true);
@@ -182,9 +188,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         (wsMode == 'standalone' && !googleLinked) ||
             (st['account.type'] ?? '') == 'individual';
 
-    final isDeputy = user?.role == UserRole.agent ||
-        devRole == UserRole.agent ||
-        canManageGroup;
+    final isDeputy = !isOwner &&
+        (user?.role == UserRole.agent || devRole == UserRole.agent);
     final isAdmin = isDeputy ||
         ((wsMode == 'member')
             ? false
@@ -218,7 +223,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           return true;
         }(),
       AppScreen.chat => !isLocalStandalone,
-      AppScreen.activity => can('view_reports') || can('delete_tx'),
+      AppScreen.activity => isAdmin,
       AppScreen.settings => isAdmin,
       _ => false,
     };
@@ -393,6 +398,279 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
+  Widget _buildQuickCardsSection(
+    BuildContext context, {
+    required List<_Tile> activeTiles,
+    required int pendingReminders,
+    bool compact = false,
+  }) {
+    final totalItems = activeTiles.length + 1;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = constraints.maxWidth.isFinite && constraints.maxWidth > 0
+            ? constraints.maxWidth
+            : 340.0;
+        final visibleCols = maxW >= 700 ? 4 : 3;
+        final firstPageCap = visibleCols * 2;
+        final needsScroll = totalItems > firstPageCap;
+        const spacing = 12.0;
+        final peek = needsScroll ? 18.0 : 0.0;
+        final tileW =
+            ((maxW - spacing * (visibleCols - 1) - peek) / visibleCols)
+                .clamp(86.0, 152.0);
+        final tileH =
+            (tileW / (compact ? 1.08 : 0.88)).clamp(compact ? 104.0 : 112.0, 138.0);
+        final rowCount = totalItems <= visibleCols ? 1 : 2;
+        final colCount = needsScroll
+            ? visibleCols + ((totalItems - firstPageCap + 1) ~/ 2)
+            : (totalItems <= visibleCols ? totalItems : visibleCols);
+
+        Widget slotWidget(int slotIndex) {
+          if (slotIndex >= totalItems) {
+            return SizedBox(width: tileW, height: tileH);
+          }
+          if (slotIndex == activeTiles.length) {
+            return SizedBox(
+              width: tileW,
+              height: tileH,
+              child: _AddCardTile(
+                compact: compact,
+                onTap: () => _openAddTileSheet(activeTiles),
+              ),
+            );
+          }
+          final t = activeTiles[slotIndex];
+          final badgeCount = t.id == 'reminders' ? pendingReminders : 0;
+          final card = _FeatureTile(
+            tile: t,
+            big: !compact,
+            badgeCount: badgeCount,
+            editMode: _editMode,
+            onTap: () {
+              if (_editMode) return;
+              widget.onOpen?.call(t.target);
+            },
+            onLongPress: () {
+              Sfx.tap();
+              setState(() => _editMode = true);
+            },
+            onRemove: _editMode
+                ? () {
+                    Sfx.tap();
+                    final next = activeTiles
+                        .where((x) => x.id != t.id)
+                        .map((x) => x.id)
+                        .toList();
+                    _persistLayout(next);
+                  }
+                : null,
+          );
+
+          final Widget interactiveCard;
+          if (!_editMode) {
+            interactiveCard = card;
+          } else {
+            interactiveCard = DragTarget<String>(
+              onWillAcceptWithDetails: (d) => d.data != t.id,
+              onAcceptWithDetails: (d) {
+                final ids = activeTiles.map((x) => x.id).toList();
+                final fromIdx = ids.indexOf(d.data);
+                final toIdx = ids.indexOf(t.id);
+                if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return;
+                final moved = ids.removeAt(fromIdx);
+                ids.insert(toIdx, moved);
+                Sfx.tap();
+                _persistLayout(ids);
+              },
+              builder: (ctx, candidates, _) {
+                final hovered = candidates.isNotEmpty;
+                return AnimatedContainer(
+                  duration: const Duration(milliseconds: 140),
+                  decoration: hovered
+                      ? BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: AppColors.primaryOf(ctx),
+                            width: 2,
+                          ),
+                        )
+                      : null,
+                  child: Draggable<String>(
+                    data: t.id,
+                    feedback: SizedBox(
+                      width: tileW,
+                      height: tileH,
+                      child: Material(
+                        color: Colors.transparent,
+                        elevation: 8,
+                        borderRadius: BorderRadius.circular(18),
+                        child: Opacity(opacity: 0.9, child: card),
+                      ),
+                    ),
+                    childWhenDragging: Opacity(
+                      opacity: 0.3,
+                      child: card,
+                    ),
+                    child: card,
+                  ),
+                );
+              },
+            );
+          }
+
+          return SizedBox(
+            width: tileW,
+            height: tileH,
+            child: interactiveCard,
+          );
+        }
+
+        final columns = <Widget>[];
+        for (var col = 0; col < colCount; col++) {
+          final topIndex = col < visibleCols
+              ? col
+              : firstPageCap + (col - visibleCols) * 2;
+          final bottomIndex = col < visibleCols
+              ? col + visibleCols
+              : firstPageCap + (col - visibleCols) * 2 + 1;
+          columns.add(
+            Padding(
+              padding: EdgeInsetsDirectional.only(
+                end: col == colCount - 1 ? 0 : spacing,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  slotWidget(topIndex),
+                  if (rowCount == 2) ...[
+                    const SizedBox(height: spacing),
+                    slotWidget(bottomIndex),
+                  ],
+                ],
+              ),
+            ),
+          );
+        }
+
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SingleChildScrollView(
+              controller: _cardsScrollCtrl,
+              scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.none,
+              padding: const EdgeInsets.only(top: 6, bottom: 2),
+              physics: needsScroll
+                  ? const BouncingScrollPhysics()
+                  : const NeverScrollableScrollPhysics(),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: columns,
+              ),
+            ),
+            if (needsScroll) ...[
+              const SizedBox(height: 8),
+              Center(
+                child: AnimatedBuilder(
+                  animation: _cardsScrollCtrl,
+                  builder: (ctx, _) {
+                    double progress = 0;
+                    if (_cardsScrollCtrl.hasClients &&
+                        _cardsScrollCtrl.positions.length == 1 &&
+                        _cardsScrollCtrl.position.hasContentDimensions) {
+                      final maxExtent =
+                          _cardsScrollCtrl.position.maxScrollExtent;
+                      if (maxExtent > 0) {
+                        progress =
+                            (_cardsScrollCtrl.offset / maxExtent).clamp(0.0, 1.0);
+                      }
+                    }
+                    const trackW = 54.0;
+                    const thumbW = 22.0;
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: trackW,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: AppColors.borderOf(ctx),
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                          child: Align(
+                            alignment: AlignmentDirectional(
+                              -1.0 + (2.0 * progress),
+                              0,
+                            ),
+                            child: Container(
+                              width: thumbW,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: AppColors.primaryOf(ctx),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildEditBanner(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Card(
+        margin: EdgeInsets.zero,
+        color: AppColors.primarySoftOf(context),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 6,
+          ),
+          child: Row(
+            children: [
+              Icon(
+                Icons.drag_indicator_rounded,
+                size: 18,
+                color: AppColors.primaryOf(context),
+              ),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'اسحب البطاقات لتغيير مواقعها أو اضغط × للإزالة',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: _resetToDefaults,
+                child: const Text('افتراضي'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () => setState(() => _editMode = false),
+                child: const Text('تم'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final summary = ref.watch(summaryProvider);
@@ -401,6 +679,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final settings = ref.watch(settingsProvider).valueOrNull ?? const {};
     final pendingReminders =
         ref.watch(pendingRemindersCountProvider).valueOrNull ?? 0;
+    final alerts = ref.watch(alertsProvider).valueOrNull ?? const [];
 
     // إعادة مزامنة الصلاحيات عند التغيير
     ref.watch(currentUserProvider);
@@ -408,50 +687,56 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     ref.watch(workspaceModeProvider);
 
     final activeTiles = _resolveActiveTiles(settings);
+    final isDesktop = isDesktopLayout(context);
 
     return RefreshIndicator(
       onRefresh: () async => bump(ref),
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(14, 4, 14, 96),
-        children: [
-          summary.when(
-            skipLoadingOnReload: true,
-            skipLoadingOnRefresh: true,
-            loading: () => const Padding(
-              padding: EdgeInsets.symmetric(vertical: 90),
-              child: Center(child: CircularProgressIndicator()),
-            ),
-            error: (e, _) => Padding(
-              padding: const EdgeInsets.symmetric(vertical: 40),
-              child: Column(
-                children: [
-                  EmptyState(
-                    icon: Icons.error_outline,
-                    title: 'تعذّر تحميل الملخّص',
-                    message:
-                        '${e.toString().length > 200 ? '${e.toString().substring(0, 200)}…' : e}',
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final twoColDesktop = isDesktop && constraints.maxWidth >= 860;
+          final compactDesktop = isDesktop && constraints.maxWidth >= 640;
+
+          final content = ListView(
+            padding: isDesktop
+                ? const EdgeInsets.fromLTRB(22, 16, 22, 36)
+                : const EdgeInsets.fromLTRB(14, 4, 14, 96),
+            children: [
+              summary.when(
+                skipLoadingOnReload: true,
+                skipLoadingOnRefresh: true,
+                loading: () => const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 90),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+                error: (e, _) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 40),
+                  child: Column(
+                    children: [
+                      EmptyState(
+                        icon: Icons.error_outline,
+                        title: 'تعذّر تحميل الملخّص',
+                        message:
+                            '${e.toString().length > 200 ? '${e.toString().substring(0, 200)}…' : e}',
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton.icon(
+                        onPressed: () => bump(ref),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 12),
-                  FilledButton.icon(
-                    onPressed: () => bump(ref),
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('إعادة المحاولة'),
-                  ),
-                ],
-              ),
-            ),
-            data: (s) {
-              final curs = currencies.valueOrNull ?? kDefaultCurrencies;
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _CurrencyCard(
+                ),
+                data: (s) {
+                  final curs = currencies.valueOrNull ?? kDefaultCurrencies;
+                  final currencyCard = _CurrencyCard(
                     currencies: curs,
                     net: s.net,
                     owedToUs: s.owedToUs,
                     owedByUs: s.owedByUs,
                     salesByCurrency: s.salesByCurrency,
                     hidden: hidden,
+                    desktopMode: isDesktop,
                     onToggleHidden: () async {
                       final next = !hidden;
                       ref.read(hideBalancesProvider.notifier).state = next;
@@ -461,159 +746,188 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                             .setSetting('hideBalances', next ? '1' : '0');
                       } catch (_) {}
                     },
-                  ),
-                  const SizedBox(height: 14),
-                  if (_editMode)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Card(
-                        margin: EdgeInsets.zero,
-                        color: AppColors.primarySoftOf(context),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
+                  );
+
+                  final tilesGrid = _buildQuickCardsSection(
+                    context,
+                    activeTiles: activeTiles,
+                    pendingReminders: pendingReminders,
+                    compact: compactDesktop,
+                  );
+
+                  if (twoColDesktop) {
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 400,
+                          child: DesktopPanel(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(
+                                      Icons.account_balance_wallet_outlined,
+                                      size: 18,
+                                      color: AppColors.primaryOf(context),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      context.tr('ملخّص الأرصدة والعملات'),
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                                currencyCard,
+                              ],
+                            ),
                           ),
-                          child: Row(
+                        ),
+                        const SizedBox(width: 18),
+                        Expanded(
+                          child: DesktopPanel(
+                            padding: const EdgeInsets.all(16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(
+                                      Icons.grid_view_rounded,
+                                      size: 18,
+                                      color: AppColors.primaryOf(context),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        context.tr('الأقسام والاختصارات السريعة'),
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                    if (!_editMode)
+                                      TextButton.icon(
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                        ),
+                                        onPressed: () {
+                                          Sfx.tap();
+                                          setState(() => _editMode = true);
+                                        },
+                                        icon: const Icon(
+                                          Icons.tune_rounded,
+                                          size: 16,
+                                        ),
+                                        label: const Text('تخصيص'),
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                if (_editMode) _buildEditBanner(context),
+                                tilesGrid,
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  }
+
+                  if (compactDesktop) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        DesktopPanel(
+                          padding: const EdgeInsets.all(14),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 520),
+                            child: currencyCard,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        DesktopPanel(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Icon(
-                                Icons.drag_indicator_rounded,
-                                size: 18,
-                                color: AppColors.primaryOf(context),
-                              ),
-                              const SizedBox(width: 6),
-                              const Expanded(
-                                child: Text(
-                                  'اسحب البطاقات لتغيير مواقعها أو اضغط × للإزالة',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
-                              TextButton(
-                                onPressed: _resetToDefaults,
-                                child: const Text('افتراضي'),
-                              ),
-                              FilledButton(
-                                style: FilledButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                onPressed: () =>
-                                    setState(() => _editMode = false),
-                                child: const Text('تم'),
-                              ),
+                              if (_editMode) _buildEditBanner(context),
+                              tilesGrid,
                             ],
                           ),
                         ),
+                      ],
+                    );
+                  }
+
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      currencyCard,
+                      const SizedBox(height: 14),
+                      if (_editMode) _buildEditBanner(context),
+                      tilesGrid,
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 18),
+              if (twoColDesktop && alerts.isNotEmpty)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      flex: 5,
+                      child: DesktopPanel(
+                        padding: const EdgeInsets.all(14),
+                        child: _Alerts(onOpen: widget.onOpen),
                       ),
                     ),
-                  GridView.builder(
-                    itemCount: activeTiles.length + 1,
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 12,
-                      crossAxisSpacing: 12,
-                      childAspectRatio: 0.88,
+                    const SizedBox(width: 18),
+                    Expanded(
+                      flex: 7,
+                      child: DesktopPanel(
+                        padding: const EdgeInsets.all(14),
+                        child: _Recent(onOpen: widget.onOpen),
+                      ),
                     ),
-                    itemBuilder: (ctx, i) {
-                      if (i == activeTiles.length) {
-                        return _AddCardTile(
-                          onTap: () => _openAddTileSheet(activeTiles),
-                        );
-                      }
-                      final t = activeTiles[i];
-                      final badgeCount =
-                          t.id == 'reminders' ? pendingReminders : 0;
-
-                      final card = _FeatureTile(
-                        tile: t,
-                        big: true,
-                        badgeCount: badgeCount,
-                        editMode: _editMode,
-                        onTap: () {
-                          if (_editMode) return;
-                          widget.onOpen?.call(t.target);
-                        },
-                        onLongPress: () {
-                          Sfx.tap();
-                          setState(() => _editMode = true);
-                        },
-                        onRemove: _editMode
-                            ? () {
-                                Sfx.tap();
-                                final next = activeTiles
-                                    .where((x) => x.id != t.id)
-                                    .map((x) => x.id)
-                                    .toList();
-                                _persistLayout(next);
-                              }
-                            : null,
-                      );
-
-                      if (!_editMode) return card;
-
-                      return DragTarget<String>(
-                        onWillAcceptWithDetails: (d) => d.data != t.id,
-                        onAcceptWithDetails: (d) {
-                          final ids = activeTiles.map((x) => x.id).toList();
-                          final fromIdx = ids.indexOf(d.data);
-                          final toIdx = ids.indexOf(t.id);
-                          if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) {
-                            return;
-                          }
-                          final moved = ids.removeAt(fromIdx);
-                          ids.insert(toIdx, moved);
-                          Sfx.tap();
-                          _persistLayout(ids);
-                        },
-                        builder: (ctx, candidates, _) {
-                          final hovered = candidates.isNotEmpty;
-                          return AnimatedContainer(
-                            duration: const Duration(milliseconds: 140),
-                            decoration: hovered
-                                ? BoxDecoration(
-                                    borderRadius: BorderRadius.circular(18),
-                                    border: Border.all(
-                                      color: AppColors.primaryOf(ctx),
-                                      width: 2,
-                                    ),
-                                  )
-                                : null,
-                            child: Draggable<String>(
-                              data: t.id,
-                              feedback: SizedBox(
-                                width: 108,
-                                height: 120,
-                                child: Material(
-                                  color: Colors.transparent,
-                                  elevation: 8,
-                                  borderRadius: BorderRadius.circular(18),
-                                  child: Opacity(opacity: 0.9, child: card),
-                                ),
-                              ),
-                              childWhenDragging: Opacity(
-                                opacity: 0.3,
-                                child: card,
-                              ),
-                              child: card,
-                            ),
-                          );
-                        },
-                      );
-                    },
+                  ],
+                )
+              else if (isDesktop) ...[
+                if (alerts.isNotEmpty) ...[
+                  DesktopPanel(
+                    padding: const EdgeInsets.all(14),
+                    child: _Alerts(onOpen: widget.onOpen),
                   ),
+                  const SizedBox(height: 14),
                 ],
-              );
-            },
-          ),
-          const SizedBox(height: 18),
-          _Alerts(onOpen: widget.onOpen),
-          const SizedBox(height: 8),
-          _Recent(onOpen: widget.onOpen),
-        ],
+                DesktopPanel(
+                  padding: const EdgeInsets.all(14),
+                  child: _Recent(onOpen: widget.onOpen),
+                ),
+              ] else ...[
+                _Alerts(onOpen: widget.onOpen),
+                const SizedBox(height: 8),
+                _Recent(onOpen: widget.onOpen),
+              ],
+            ],
+          );
+
+          if (!isDesktop) return content;
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1320),
+              child: content,
+            ),
+          );
+        },
       ),
     );
   }
@@ -630,6 +944,7 @@ class _CurrencyCard extends StatefulWidget {
   final Map<String, double> owedByUs; // مستحق علينا (له)
   final Map<String, double> salesByCurrency; // إجمالي المبيعات لكل عملة
   final bool hidden;
+  final bool desktopMode;
   final VoidCallback? onToggleHidden;
   const _CurrencyCard({
     required this.currencies,
@@ -638,6 +953,7 @@ class _CurrencyCard extends StatefulWidget {
     required this.owedByUs,
     this.salesByCurrency = const {},
     required this.hidden,
+    this.desktopMode = false,
     this.onToggleHidden,
   });
 
@@ -836,6 +1152,19 @@ class _CurrencyCardState extends State<_CurrencyCard> {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
+            if (widget.desktopMode && curs.length > 1)
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                iconSize: 18,
+                tooltip: context.tr('العملة السابقة'),
+                onPressed: _page > 0
+                    ? () => _controller.previousPage(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOut,
+                        )
+                    : null,
+                icon: const Icon(Icons.chevron_left_rounded),
+              ),
             for (var i = 0; i < curs.length; i++)
               AnimatedContainer(
                 duration: const Duration(milliseconds: 250),
@@ -849,11 +1178,26 @@ class _CurrencyCardState extends State<_CurrencyCard> {
                   borderRadius: BorderRadius.circular(99),
                 ),
               ),
+            if (widget.desktopMode && curs.length > 1)
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                iconSize: 18,
+                tooltip: context.tr('العملة التالية'),
+                onPressed: _page < curs.length - 1
+                    ? () => _controller.nextPage(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOut,
+                        )
+                    : null,
+                icon: const Icon(Icons.chevron_right_rounded),
+              ),
           ],
         ),
         const SizedBox(height: 2),
         Text(
-          context.tr('اسحب البطاقة يميناً أو يساراً للتنقل بين العملات'),
+          widget.desktopMode
+              ? context.tr('تنقّل بين العملات بالأسهم أو السحب')
+              : context.tr('اسحب البطاقة يميناً أو يساراً للتنقل بين العملات'),
           style: TextStyle(fontSize: 11, color: AppColors.text3Of(context)),
         ),
       ],
@@ -1016,20 +1360,20 @@ class _FeatureTile extends StatelessWidget {
                       isLabelVisible: badgeCount > 0 && !editMode,
                       label: Text('$badgeCount'),
                       child: Container(
-                        width: big ? 54 : 46,
-                        height: big ? 54 : 46,
+                        width: big ? 48 : 42,
+                        height: big ? 48 : 42,
                         decoration: BoxDecoration(
                           gradient: LinearGradient(
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
                             colors: [tile.g1, tile.g2],
                           ),
-                          borderRadius: BorderRadius.circular(16),
+                          borderRadius: BorderRadius.circular(15),
                           boxShadow: [
                             BoxShadow(
                               color: tile.g2.withValues(alpha: .28),
-                              blurRadius: 12,
-                              offset: const Offset(0, 5),
+                              blurRadius: 10,
+                              offset: const Offset(0, 4),
                             ),
                           ],
                         ),
@@ -1037,18 +1381,19 @@ class _FeatureTile extends StatelessWidget {
                         child: Icon(
                           tile.icon,
                           color: Colors.white,
-                          size: big ? 26 : 22,
+                          size: big ? 24 : 20,
                         ),
                       ),
                     ),
-                    const SizedBox(height: 7),
+                    const SizedBox(height: 6),
                     Text(
                       context.tr(tile.label),
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
                       style: TextStyle(
-                        fontSize: big ? 12.5 : 12,
+                        fontSize: big ? 11.5 : 11,
+                        height: 1.15,
                         fontWeight: FontWeight.w800,
                         color: AppColors.textOf(context),
                       ),
@@ -1092,11 +1437,13 @@ class _FeatureTile extends StatelessWidget {
 
 class _AddCardTile extends StatelessWidget {
   final VoidCallback onTap;
-  const _AddCardTile({required this.onTap});
+  final bool compact;
+  const _AddCardTile({required this.onTap, this.compact = false});
 
   @override
   Widget build(BuildContext context) {
     final primary = AppColors.primaryOf(context);
+    final boxSize = compact ? 44.0 : 50.0;
     return Material(
       color: AppColors.surface2Of(context),
       borderRadius: BorderRadius.circular(18),
@@ -1116,14 +1463,18 @@ class _AddCardTile extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Container(
-                width: 50,
-                height: 50,
+                width: boxSize,
+                height: boxSize,
                 decoration: BoxDecoration(
                   color: primary.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(16),
                 ),
                 alignment: Alignment.center,
-                child: Icon(Icons.add_rounded, color: primary, size: 30),
+                child: Icon(
+                  Icons.add_rounded,
+                  color: primary,
+                  size: compact ? 24 : 30,
+                ),
               ),
               const SizedBox(height: 7),
               Text(
@@ -1131,7 +1482,7 @@ class _AddCardTile extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 12.5,
+                  fontSize: compact ? 12 : 12.5,
                   fontWeight: FontWeight.w800,
                   color: primary,
                 ),

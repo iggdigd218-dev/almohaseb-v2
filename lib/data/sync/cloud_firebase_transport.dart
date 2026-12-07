@@ -326,24 +326,11 @@ class CloudFirebaseTransport implements SyncTransport {
     } on DatabaseException catch (_) {}
 
     final uri = Uri.parse(_opPath(op.id));
-    // 2. التحقق من صلاحية مزامنة الصور والوسائط على السحابة (مغلقة افتراضياً false إلا بتفعيل الأدمن).
+    // 2. التحقق من صلاحية مزامنة صور الأصناف والوسائط على السحابة (مغلقة افتراضياً false إلا بتفعيل الأدمن).
+    // شعار المنشأة (`org.icon.b64`) مستثنى دائماً ويستمر في المزامنة والاستعادة حتى مع تعطيل صور الأصناف.
     final allowMediaSync =
         (await repo.getSetting('allow_cloud_media_sync')) == '1' ||
             SubscriptionGuard.lastState.features.allowCloudMediaSync;
-    if (!allowMediaSync &&
-        op.entityType == EntityKind.setting &&
-        op.entityId == 'org.icon.b64') {
-      // لا نرفع صورة الشعار للسحابة طالما مزامنة الوسائط مغلقة، ونكتفي بوسم العملية محلياً.
-      try {
-        await db.update(
-          'operations',
-          {'synced': 1, 'is_synced': 1},
-          where: 'id = ?',
-          whereArgs: [op.id],
-        );
-      } catch (_) {}
-      return;
-    }
     final cloudPayload = Map<String, Object?>.from(
       sanitizeOperationPayload(
         op.payload,
@@ -352,6 +339,16 @@ class CloudFirebaseTransport implements SyncTransport {
         preserveChatAttachment: allowMediaSync,
       ),
     );
+    if (op.entityType == EntityKind.setting &&
+        (op.entityId == 'org.icon.b64' || op.entityId == 'org_icon_b64')) {
+      final rawLogo = '${op.payload['value'] ?? ''}'.trim();
+      if (rawLogo.isNotEmpty) {
+        final compactLogo = await MediaPaths.compactOrgLogoBase64String(rawLogo);
+        if (compactLogo.isNotEmpty) {
+          cloudPayload['value'] = compactLogo;
+        }
+      }
+    }
     if (!allowMediaSync) {
       final tb = cloudPayload['thumb_b64'];
       if (tb is String && tb.trim().isNotEmpty) {
@@ -364,7 +361,7 @@ class CloudFirebaseTransport implements SyncTransport {
       final imgPath = '${op.payload['image'] ?? ''}'.trim();
       if (imgPath.isNotEmpty) {
         try {
-          final b64 = await MediaPaths.encodeThumbBase64(imgPath);
+          final b64 = await MediaPaths.encodeRawItemImageBase64(imgPath);
           if (b64.isNotEmpty) {
             cloudPayload['thumb_b64'] = b64;
           }
@@ -541,7 +538,8 @@ class CloudFirebaseTransport implements SyncTransport {
     int currentCursorMs = lastCursorMs;
     int currentPageLimit = kPullPageSize;
     String indexField = 'server_time';
-    while (hasMore) {
+    try {
+      while (hasMore) {
       // حصر الاستعلام بالاستئناف فقط: .orderByChild('server_time').startAfter(last_synced_cursor)
       final params = buildCursorQueryParams(
         lastSyncedCursor: currentCursorMs,
@@ -738,6 +736,7 @@ class CloudFirebaseTransport implements SyncTransport {
               : entries.length;
           final chunk = entries.sublist(i, end);
           ItemConflictHooks.beginTransactionScope();
+          ChatHooks.beginRemoteNoticeScope();
           try {
             await db.transaction((txn) async {
             for (final entry in chunk) {
@@ -830,8 +829,10 @@ class CloudFirebaseTransport implements SyncTransport {
             }
             });
             ItemConflictHooks.commitTransactionScope();
+            ChatHooks.commitRemoteNoticeScope();
           } catch (_) {
             ItemConflictHooks.discardTransactionScope();
+            ChatHooks.discardRemoteNoticeScope();
             rethrow;
           }
           if (end < entries.length) {
@@ -1026,14 +1027,13 @@ class CloudFirebaseTransport implements SyncTransport {
               ChatHooks.onMemberNotice?.call(
                 '👑 عادت إليك الإدارة',
                 'لقد تم استلام صلاحية المدير وعادت إليك — أنت الآن مالك '
-                    'المجموعة بكل الصلاحيات، وظهرت لديك إدارة المجموعة '
-                    'والأجهزة فوراً.',
+                    'المنشأة بكل الصلاحيات، وظهرت لديك إدارة الأجهزة فوراً.',
               );
             } else {
               ChatHooks.onMemberNotice?.call(
-                '👑 أنت الآن مدير المجموعة',
-                'سلّمك المدير السابق الإدارة — أصبحت مالك المجموعة بكل '
-                    'الصلاحيات، وظهرت لديك إدارة المجموعة والأجهزة فوراً.',
+                '👑 أنت الآن مدير المنشأة',
+                'سلّمك المدير السابق الإدارة — أصبحت مالك المنشأة بكل '
+                    'الصلاحيات، وظهرت لديك إدارة الأجهزة فوراً.',
               );
             }
           } else {
@@ -1046,8 +1046,8 @@ class CloudFirebaseTransport implements SyncTransport {
                 ? '${rows.first['name'] ?? 'جهاز آخر'}'
                 : 'جهاز آخر';
             ChatHooks.onMemberNotice?.call(
-              'تغيّر مدير المجموعة',
-              'انتقلت إدارة المجموعة إلى «$name».',
+              'تغيّر مدير المنشأة',
+              'انتقلت إدارة الأجهزة إلى «$name».',
             );
           }
         } catch (_) {}
@@ -1096,6 +1096,9 @@ class CloudFirebaseTransport implements SyncTransport {
           await repo.setSetting('sync.droppedOtherWsSample', droppedSample);
         } catch (_) {}
       }
+      }
+    } finally {
+      ApplyRemoteOp.clearSnapshotAppliedMoveIds(workspaceId);
     }
 
     if (maxTsMs > lastCursorMs ||
@@ -1178,7 +1181,6 @@ class CloudFirebaseTransport implements SyncTransport {
         lastCursorMs == 0) {
       try {
         await ApplyRemoteOp.healCorruptedItemCatalog(db);
-        await ApplyRemoteOp.reconcileInventoryQuantities(db);
       } catch (_) {}
     }
 

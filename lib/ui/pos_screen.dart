@@ -84,6 +84,13 @@ class _PosScreenState extends ConsumerState<PosScreen>
       (ref.read(settingsProvider).valueOrNull ?? const {})['allowNegativeStock'] ==
       '1';
 
+  /// نشاط «مطعم / كافيه» — يُفعّل عرض الكمية الحالية لكل صنف بوضوح في الفاتورة المفتوحة.
+  bool get _isRestaurantActivity {
+    final act = (ref.read(settingsProvider).valueOrNull ?? const {})['businessActivity'];
+    final a = (act ?? '').toString();
+    return a.contains('مطعم') || a.contains('كافيه');
+  }
+
   // السلة الحية تعيش في Riverpod (pos_cart.dart) — التنقل لا يفقدها.
   PosDraft get _draft => ref.read(posDraftProvider);
   PosDraftNotifier get _cartCtl => ref.read(posDraftProvider.notifier);
@@ -3138,6 +3145,15 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
+                                if (_isRestaurantActivity)
+                                  Text(
+                                    'الكمية الحالية: ${Fmt.money(entry.quantity)} ${entry.item.unit}',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.primaryOf(context),
+                                    ),
+                                  ),
                                 InkWell(
                                   onTap: () async {
                                     await _editUnitPrice(entry);
@@ -3478,16 +3494,15 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                               .requestCreditReactivation(
                                                 selectedAccount.id!,
                                               );
-                                          if (mounted) {
+                                          if (ctx.mounted) {
                                             showSnack(
-                                              context,
+                                              ctx,
                                               'تم إرسال طلب إعادة التفعيل لمدير المنشأة ✅',
                                             );
                                           }
                                         } catch (e) {
-                                          if (mounted) {
-                                            showSnack(context, '$e',
-                                                error: true);
+                                          if (ctx.mounted) {
+                                            showSnack(ctx, '$e', error: true);
                                           }
                                         }
                                       },
@@ -4260,7 +4275,9 @@ class _PosScreenState extends ConsumerState<PosScreen>
       final stamp = await featureNeedsStamp(ref, Feature.reportsExport);
       final st = await repo.settings();
       final orgName = (st['businessName'] ?? 'المتجر').trim();
-      final orgPhone = (st['phone'] ?? '').trim();
+      final orgPhone = (st['phone'] ?? '').trim().isNotEmpty
+          ? st['phone']!.trim()
+          : (st['whatsapp'] ?? '').trim();
       final orgAddress =
           (st['address'] ?? st['businessAddress'] ?? st['orgAddress'] ?? '')
               .trim();
@@ -4283,18 +4300,25 @@ class _PosScreenState extends ConsumerState<PosScreen>
       final logoBase64 =
           (st['org.icon.b64'] ?? st['logoBase64'] ?? '').trim();
 
+      final orgActivity = (st['businessActivity'] ?? '').trim();
+      bool isPaid = false;
+      try {
+        isPaid = (await ref.read(subscriptionProvider.future)).isSubscribed;
+      } catch (_) {}
       final bytes = await buildThermalInvoicePdf(
         tx: tx,
         account: acc,
         lines: lines,
         orgName: orgName,
         orgPhone: orgPhone,
+        orgActivity: orgActivity,
         footer: footer,
         orgAddress: orgAddress,
         sellerOrDevice: sellerOrDevice,
         logoPath: logoPath,
         logoBase64: logoBase64,
         stamp: stamp,
+        isPaidSubscription: isPaid,
       );
 
       try {
@@ -4490,7 +4514,9 @@ class _PosScreenState extends ConsumerState<PosScreen>
     final repo = ref.read(repoProvider);
     final st = await repo.settings();
     final orgName = (st['businessName'] ?? 'المتجر').trim();
-    final orgPhone = (st['phone'] ?? '').trim();
+    final orgPhone = (st['phone'] ?? '').trim().isNotEmpty
+        ? st['phone']!.trim()
+        : (st['whatsapp'] ?? '').trim();
     final orgAddress =
         (st['address'] ?? st['businessAddress'] ?? st['orgAddress'] ?? '')
             .trim();
@@ -4516,18 +4542,25 @@ class _PosScreenState extends ConsumerState<PosScreen>
     // (2026-09-24) بناء الفاتورة انتقل إلى thermal_invoice_doc.dart: المستند
     // صار يحمل الخط العربي المدمج (AppNaskh) واتجاه RTL، بدل مستند بلا ثيم
     // الذي كان يُخرج الحروف العربية مربعات «▯» في المعاينة والطباعة.
+    final orgActivity = (st['businessActivity'] ?? '').trim();
+    bool isPaid = false;
+    try {
+      isPaid = (await ref.read(subscriptionProvider.future)).isSubscribed;
+    } catch (_) {}
     final bytes = await buildThermalInvoicePdf(
       tx: tx,
       account: account,
       lines: lines,
       orgName: orgName,
       orgPhone: orgPhone,
+      orgActivity: orgActivity,
       footer: footer,
       orgAddress: orgAddress,
       sellerOrDevice: sellerOrDevice,
       logoPath: logoPath,
       logoBase64: logoBase64,
       stamp: stamp,
+      isPaidSubscription: isPaid,
     );
 
     await Printing.layoutPdf(

@@ -12,6 +12,7 @@ import '../../core/database.dart';
 import '../../core/media_paths.dart';
 import '../../core/secret_store.dart';
 import 'apply_remote.dart';
+import 'subscription_guard.dart';
 import 'sync_quarantine.dart';
 
 enum SnapshotApplyMode { memberJoin, ownerRestore }
@@ -214,6 +215,22 @@ class SnapshotApply {
       final knownSecrets = {
         for (final d in knownDevices) d['id']: d['auth_secret']
       };
+      var localAllowMedia = false;
+      try {
+        final amRows = await txn.query(
+          'settings',
+          columns: ['value'],
+          where: "key = 'allow_cloud_media_sync'",
+          limit: 1,
+        );
+        localAllowMedia =
+            amRows.isNotEmpty && '${amRows.first['value'] ?? ''}'.trim() == '1';
+      } catch (_) {}
+      final snapAllowRaw = snap['allow_cloud_media_sync'];
+      final allowMediaSync = localAllowMedia ||
+          SubscriptionGuard.lastState.features.allowCloudMediaSync ||
+          snapAllowRaw == true ||
+          '${snapAllowRaw ?? ''}'.trim() == '1';
       // 1) مسح جداول الكيانات المحلية (مع حظر مسح جدول operations نهائياً لمنع إعادة تشغيل التاريخ).
       // نُبقي أيضاً devices/workspaces/sync_meta جزئياً.
       const clearTables = [
@@ -275,22 +292,32 @@ class SnapshotApply {
       for (final t in clearTables) {
         await txn.delete(t);
       }
-      // وسم أي عمليات سابقة في operations كمُزامَنة بدلاً من مسحها،
-      // لحماية عدم تكرار التطبيق السحابي ومنع إعادة الرفع فوق اللقطة النظيفة.
+      // وسم أي عمليات سابقة في operations كمُزامَنة ومفصولة ما قبل اللقطة (is_pre_snapshot = 1)
+      // بدلاً من مسحها: لحماية عدم تكرار التطبيق السحابي ومنع إعادة الرفع فوق اللقطة النظيفة،
+      // وعزلها تماماً عن مرجعية reconcileInventoryQuantities وحسم التعارضات بعد اللقطة.
+      await AppDatabase.ensureOperationsPreSnapshotColumn(txn);
       try {
         await txn.update(
           'operations',
-          {'synced': 1, 'is_synced': 1},
-          where: 'synced = 0 OR is_synced = 0',
+          {'synced': 1, 'is_synced': 1, 'is_pre_snapshot': 1},
+          where: 'synced = 0 OR is_synced = 0 OR COALESCE(is_pre_snapshot, 0) = 0',
         );
       } catch (_) {
         try {
           await txn.update(
             'operations',
-            {'synced': 1},
-            where: 'synced = 0',
+            {'synced': 1, 'is_pre_snapshot': 1},
+            where: 'synced = 0 OR COALESCE(is_pre_snapshot, 0) = 0',
           );
-        } catch (_) {}
+        } catch (_) {
+          try {
+            await txn.update(
+              'operations',
+              {'synced': 1},
+              where: 'synced = 0',
+            );
+          } catch (_) {}
+        }
       }
       try {
         await SyncQuarantineStore.ensureTable(txn);
@@ -401,12 +428,16 @@ class SnapshotApply {
                 map['section_id'] = null;
               }
               final thumbB64 = map.remove('thumb_b64');
-              if (thumbB64 is String && thumbB64.trim().isNotEmpty) {
+              if (allowMediaSync &&
+                  thumbB64 is String &&
+                  thumbB64.trim().isNotEmpty) {
                 final localImg =
                     await MediaPaths.materializeThumbBase64(thumbB64);
                 if (localImg.isNotEmpty) {
                   map['image'] = localImg;
                 }
+              } else if (!allowMediaSync) {
+                map['image'] = '';
               }
             }
             if (table == 'accounts') {
@@ -645,8 +676,11 @@ class SnapshotApply {
       );
       Future<void> applyOrgSetting(String rawKey, Object? v) async {
         final k = rawKey == 'org_icon_b64' ? 'org.icon.b64' : rawKey;
-        final val = '${v ?? ''}'.trim();
+        var val = '${v ?? ''}'.trim();
         if (k == 'logo' || !orgKeys.contains(k) || val.isEmpty) return;
+        if (k == 'org.icon.b64') {
+          val = await MediaPaths.compactOrgLogoBase64String(val);
+        }
         await txn.insert(
           'settings',
           {'key': k, 'value': val},
@@ -682,7 +716,30 @@ class SnapshotApply {
         await applyOrgSetting('defaultCurrency', meta['defaultCurrency']);
         await applyOrgSetting('managerName',
             meta['owner_name'] ?? meta['clientName']);
+        await applyOrgSetting(
+            'org.icon.b64', meta['org_icon_b64'] ?? meta['org.icon.b64']);
       }
+      // إعادة إنشاء ملف شعار المنشأة محلياً من org.icon.b64 وتحديث مرجع logo تلقائياً دائماً.
+      try {
+        final iconRows = await txn.query(
+          'settings',
+          columns: ['value'],
+          where: "key = 'org.icon.b64'",
+          limit: 1,
+        );
+        final iconVal =
+            iconRows.isNotEmpty ? '${iconRows.first['value'] ?? ''}'.trim() : '';
+        if (iconVal.isNotEmpty) {
+          final logoPath = await MediaPaths.materializeOrgLogoBase64(iconVal);
+          if (logoPath.isNotEmpty) {
+            await txn.insert(
+              'settings',
+              {'key': 'logo', 'value': logoPath},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+        }
+      } catch (_) {}
       // 2ج) تحديث تاريخ أول استخدام للمستخدم/الجهاز المنضم لمنع ظهور أي إشعارات قديمة سابقة
       await txn.insert(
         'settings',
