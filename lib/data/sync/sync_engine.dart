@@ -6,7 +6,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:flutter/material.dart' show MaterialPageRoute;
 import 'package:http/http.dart' as http;
 import 'package:sqflite/sqflite.dart';
@@ -258,7 +258,9 @@ class SyncEngine {
       try {
         onSyncDanger?.call(msg);
       } catch (_) {}
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('SyncEngine._checkDangerState error: $e');
+    }
   }
 
   /// للاختبارات: تشغيل فحص الخطر مباشرة بلا انتظار المؤقّت الدوري.
@@ -485,8 +487,13 @@ class SyncEngine {
     _timer ??= Timer.periodic(
       const Duration(seconds: 12),
       (_) async {
-        await processQueue();
-        await _checkDangerState();
+        if (!_started || generation != _generation) return;
+        try {
+          await processQueue();
+          await _checkDangerState();
+        } catch (_) {
+          if (_started && generation == _generation) rethrow;
+        }
       },
     );
 
@@ -494,12 +501,19 @@ class SyncEngine {
       if (!_started || generation != _generation) return;
       try {
         await _ensureCloudTransport();
+        if (!_started || generation != _generation) return;
         if (_cloudTransport != null) {
           await _periodicCloudPull();
         }
       } catch (_) {}
-      await _checkExpulsionAndAutoPurge();
-      await processQueue();
+      if (!_started || generation != _generation) return;
+      try {
+        await _checkExpulsionAndAutoPurge();
+        if (!_started || generation != _generation) return;
+        await processQueue();
+      } catch (_) {
+        if (_started && generation == _generation) rethrow;
+      }
     });
     // تفقد دوري كل 6 ساعات: هل طرأ طرد لنا، أو هناك أجهزة خاملة لنطرَدها تلقائياً.
     _maintenanceTimer ??= Timer.periodic(
@@ -953,7 +967,9 @@ class SyncEngine {
             WHERE status IN ('pending', 'syncing')
           )
       ''', [cutoff]);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('SyncEngine._pruneOperationPayloads(messages) error: $e');
+    }
     // (3) تقليم عام (Compaction): العمليات المتجاوَزة — synced، مسلَّمة لكل
     // الأقران النشطين، أقدم من 14 يوماً، وليست أحدث نسخة لكيانها.
     // الإبقاء على أحدث نسخة لكل كيان يحفظ اتساق تسلسل الإصدارات
@@ -961,29 +977,55 @@ class SyncEngine {
     // تطبيق نسخ قديمة تصل من سحب سحابي كامل.
     try {
       await db.transaction((txn) async {
-        await txn.rawDelete('''
-          DELETE FROM operations
-          WHERE synced = 1 AND timestamp < ?
-            AND entity_type <> 'message'
-            AND EXISTS (
-              SELECT 1 FROM operations n
-              WHERE n.entity_type = operations.entity_type
-                AND n.entity_id = operations.entity_id
-                AND n.version > operations.version
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM sync_queue q
-              WHERE q.operation_id = operations.id
-                AND q.status IN ('pending', 'syncing')
-            )
-        ''', [cutoff]);
+        try {
+          await txn.rawDelete('''
+            DELETE FROM operations
+            WHERE synced = 1 AND timestamp < ?
+              AND entity_type <> 'message'
+              AND EXISTS (
+                SELECT 1 FROM operations n
+                WHERE n.entity_type = operations.entity_type
+                  AND n.entity_id = operations.entity_id
+                  AND COALESCE(n.is_pre_snapshot, 0) = COALESCE(operations.is_pre_snapshot, 0)
+                  AND n.version > operations.version
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM sync_queue q
+                WHERE q.operation_id = operations.id
+                  AND q.status IN ('pending', 'syncing')
+              )
+          ''', [cutoff]);
+        } on DatabaseException catch (e) {
+          if ('$e'.contains('is_pre_snapshot')) {
+            await txn.rawDelete('''
+              DELETE FROM operations
+              WHERE synced = 1 AND timestamp < ?
+                AND entity_type <> 'message'
+                AND EXISTS (
+                  SELECT 1 FROM operations n
+                  WHERE n.entity_type = operations.entity_type
+                    AND n.entity_id = operations.entity_id
+                    AND n.version > operations.version
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM sync_queue q
+                  WHERE q.operation_id = operations.id
+                    AND q.status IN ('pending', 'syncing')
+                )
+            ''', [cutoff]);
+          } else {
+            rethrow;
+          }
+        }
         // صفوف الطابور التاريخية (synced) الأقدم من فترة الاحتفاظ.
         await txn.rawDelete(
           "DELETE FROM sync_queue WHERE status = 'synced' AND updated_at < ?",
           [cutoff],
         );
       });
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('SyncEngine._pruneOperationPayloads(compaction) error: $e');
+    }
   }
 
   Future<void> _checkExpulsionAndAutoPurge() async {
@@ -1234,7 +1276,7 @@ class SyncEngine {
   Future<void> broadcastEviction(String targetDeviceId,
       {String reason = 'revoked_by_manager'}) async {
     try {
-      if (!await repo.canManageGroup()) return;
+      if (!await repo.isWorkspaceOwner()) return;
       final st = await repo.settings();
       final url = effectiveBackendUrl(st['cloudBackendUrl']);
       if (url.isEmpty) return;

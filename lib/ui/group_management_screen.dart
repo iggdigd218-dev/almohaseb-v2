@@ -16,13 +16,13 @@ import '../core/models.dart';
 import '../core/theme.dart';
 import '../core/sfx.dart';
 import '../data/providers.dart';
-import '../data/sync/account_workspace.dart';
 import '../data/sync/cloud_join.dart';
 import '../data/sync/firebase_auth_service.dart';
 import '../data/sync/google_auth_service.dart';
 import 'cloud_sync_section.dart';
 import 'devices_screen.dart' show DeviceCard, showDevicePermissionsDialog;
-import 'trial_ui.dart' show SeatUsageBadge;
+import 'onboarding_screen.dart' show OnboardingScreen;
+import 'trial_ui.dart' show SeatUsageBadge, ensureFeatureUnlocked;
 import 'widgets.dart';
 import '../core/cloud_config.dart';
 
@@ -47,7 +47,7 @@ class _State extends ConsumerState<GroupManagementScreen> {
   Future<void> _reconcileRoster() async {
     try {
       final repo = ref.read(repoProvider);
-      if (!await repo.canManageGroup()) return;
+      if (!await repo.isWorkspaceOwner()) return;
       final st = await repo.settings();
       final url = effectiveBackendUrl(st['cloudBackendUrl']);
       if (url.isEmpty) return;
@@ -70,18 +70,16 @@ class _State extends ConsumerState<GroupManagementScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // حارس صلاحيات: المدير أو الوكيل.
+    // حارس صلاحيات: مالك المنشأة فقط (الأعضاء والوكلاء محظورون من إدارة الأجهزة والدعوات).
     final isOwnerAsync = ref.watch(isOwnerProvider);
-    final canManageAsync = ref.watch(canManageGroupProvider);
-    final user = ref.watch(currentUserProvider).valueOrNull;
-    final devRole = ref.watch(deviceRoleProvider).valueOrNull?.role;
+    final wsMode = ref.watch(workspaceModeProvider).valueOrNull ?? 'standalone';
     return isOwnerAsync.when(
       loading: () =>
           const Scaffold(body: Center(child: CircularProgressIndicator())),
       error: (e, _) => Scaffold(
         appBar: widget.embedded
             ? null
-            : AppBar(title: Text(context.tr('إدارة المجموعة'))),
+            : AppBar(title: Text(context.tr('إدارة الأجهزة'))),
         body: EmptyState(
           icon: Icons.error_outline,
           title: context.tr('خطأ'),
@@ -89,25 +87,17 @@ class _State extends ConsumerState<GroupManagementScreen> {
         ),
       ),
       data: (isOwner) {
-        final canManage = isOwner ||
-            (canManageAsync.valueOrNull ?? false) ||
-            user?.role == UserRole.agent ||
-            devRole == UserRole.agent;
-        if (!canManage) {
-          if (canManageAsync.isLoading) {
-            return const Scaffold(
-              body: Center(child: CircularProgressIndicator()),
-            );
-          }
+        final allowed = isOwner && wsMode != 'member';
+        if (!allowed) {
           return Scaffold(
             appBar: widget.embedded
                 ? null
-                : AppBar(title: Text(context.tr('إدارة المجموعة'))),
+                : AppBar(title: Text(context.tr('إدارة الأجهزة'))),
             body: EmptyState(
               icon: Icons.block,
               title: context.tr('غير مصرّح'),
               message: context.tr(
-                'هذه الشاشة للمدير (مالك المجموعة) أو وكيل المدير فقط.\nاطلب من المدير منحك صلاحية إدارة المستخدمين.',
+                'هذه الشاشة متاحة لمالك المنشأة فقط — لا يمكن للوكيل أو الأعضاء إدارة الأجهزة أو إنشاء رموز الدعوة.',
               ),
             ),
           );
@@ -118,7 +108,18 @@ class _State extends ConsumerState<GroupManagementScreen> {
             tooltip: context.tr('ربط جهاز جديد'),
             icon: const Icon(Icons.qr_code_2),
             onPressed: () async {
-              if (await _ensureGoogleLinked(context) && context.mounted) {
+              if (!(await _ensureGoogleLinked(context)) || !context.mounted) {
+                return;
+              }
+              final ok = await ensureFeatureUnlocked(
+                context,
+                ref,
+                featureKey: 'multi_device',
+                featureName: 'تعدد الأجهزة وربط الموظفين',
+                description:
+                    'التجربة المجانية تشمل جهازاً واحداً فقط ضمن المنشأة. فعّل الاشتراك المدفوع لربط أجهزة إضافية وإدارة الموظفين.',
+              );
+              if (ok && context.mounted) {
                 _showPairHub(context);
               }
             },
@@ -180,9 +181,15 @@ class _State extends ConsumerState<GroupManagementScreen> {
   Future<bool> _ensureGoogleLinked(BuildContext context) async {
     try {
       final repo = ref.read(repoProvider);
-      if (await repo.workspaceMode() == 'member' &&
-          await repo.canManageGroup()) {
-        return true;
+      if (!await repo.isWorkspaceOwner()) {
+        if (context.mounted) {
+          showSnack(
+            context,
+            'إنشاء رموز الدعوة وإدارة الأجهزة متاح لمالك المنشأة فقط',
+            error: true,
+          );
+        }
+        return false;
       }
       final db = await repo.database;
       final r = await db.query('google_auth', where: 'id = 1', limit: 1);
@@ -216,14 +223,13 @@ class _State extends ConsumerState<GroupManagementScreen> {
       }
     } catch (_) {}
     if (!context.mounted) return false;
-    final signIn = await showDialog<bool>(
+    final goLogin = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('بوابة الأمان — حساب Google مطلوب'),
+        title: const Text('تسجيل الدخول مطلوب'),
         content: const Text(
-          'لحماية مجموعتك، إنشاء رموز الدعوة (QR/PIN) وربط الأجهزة متاح '
-          'فقط بعد توثيق حساب Google للمنشأة.\n\n'
-          'سجّل الدخول بحساب Google الآن للمتابعة.',
+          'إدارة الأجهزة وإنشاء رموز الدعوة (QR/PIN) متاحة فقط للمنشآت المسجلة بالبريد الإلكتروني.\n\n'
+          'انتقل إلى شاشة تسجيل الدخول الرئيسية لتسجيل الدخول بحساب Google أو البريد.',
           style: TextStyle(height: 1.7),
         ),
         actions: [
@@ -234,57 +240,17 @@ class _State extends ConsumerState<GroupManagementScreen> {
           FilledButton.icon(
             onPressed: () => Navigator.pop(ctx, true),
             icon: const Icon(Icons.login_rounded, size: 18),
-            label: const Text('تسجيل الدخول بـ Google'),
+            label: const Text('صفحة تسجيل الدخول'),
           ),
         ],
       ),
     );
-    if (signIn != true || !context.mounted) return false;
-    try {
-      final repo = ref.read(repoProvider);
-      final db = await repo.database;
-      final res = await GoogleAuthService(db).signIn();
-      final gu = res.user;
-      if (gu == null) {
-        if (context.mounted) {
-          showSnack(context, res.error ?? 'تعذّر تسجيل الدخول', error: true);
-        }
-        return false;
-      }
-      // البريد الإلكتروني هو هوية المدير الوحيدة؛ الأعضاء لا يدخلون
-      // بالبريد، بل عبر QR/PIN. استخدم نفس مسار الربط المركزي هنا أيضاً.
-      final tok = gu.idToken ?? '';
-      FirebaseAccount? account;
-      if (tok.isNotEmpty) {
-        account = await FirebaseAuthRest.signInWithGoogleIdToken(tok);
-      }
-      account ??= FirebaseAccount(
-        uid: gu.id,
-        email: gu.email,
-        displayName: gu.displayName ?? '',
+    if (goLogin == true && context.mounted) {
+      await Navigator.of(context, rootNavigator: true).push(
+        MaterialPageRoute<void>(builder: (_) => const OnboardingScreen()),
       );
-      final st = await repo.settings();
-      final backendUrl = effectiveBackendUrl(st['cloudBackendUrl']);
-      final outcome = await AccountWorkspace.linkAccountOnly(
-        repo,
-        backendUrl: backendUrl,
-        account: account,
-      );
-      if (outcome == AccountLinkOutcome.failed ||
-          outcome == AccountLinkOutcome.memberUntouched) {
-        if (context.mounted) {
-          showSnack(context, 'تعذّر اعتماد حساب المدير لهذه المنشأة', error: true);
-        }
-        return false;
-      }
-      if (context.mounted) bump(ref);
-      return true;
-    } catch (e) {
-      if (context.mounted) {
-        showSnack(context, 'تعذّر توثيق الحساب: $e', error: true);
-      }
-      return false;
     }
+    return false;
   }
 
   void _showPairHub(BuildContext context) {
@@ -317,9 +283,9 @@ class _DevicesTabState extends ConsumerState<_DevicesTab> {
   Widget build(BuildContext context) {
     final devicesAsync = ref.watch(devicesProvider);
     final usersAsync = ref.watch(usersProvider);
-    final canManageAsync = ref.watch(canManageGroupProvider);
-    final currentUser = ref.watch(currentUserProvider).valueOrNull;
-    final devRole = ref.watch(deviceRoleProvider).valueOrNull?.role;
+    final isCurrentOwner = ref.watch(isOwnerProvider).valueOrNull ?? true;
+    final coOwnerIds =
+        ref.watch(coOwnerDeviceIdsProvider).valueOrNull ?? const <String>{};
     // (3.98.39 / الملاحظة 1) الاسم المخصّص للمالك من هوية المنشأة —
     // يظهر في بطاقة المالك ولا يرتد إلى «المدير 🫡».
     final ownerNameAsync = ref.watch(ownerDisplayNameProvider);
@@ -360,16 +326,26 @@ class _DevicesTabState extends ConsumerState<_DevicesTab> {
           builder: (ctx) {
             final own = initialOwn;
             final ownId = (own?['id'] as String?) ?? myDevId ?? hostId;
-            final amITheOwner =
-                own != null && ((own['is_owner'] ?? 0) as int) == 1;
-            final canManageMembers = amITheOwner ||
-                (canManageAsync.valueOrNull ?? false) ||
-                currentUser?.role == UserRole.agent ||
-                devRole == UserRole.agent;
+            final amITheOwner = isCurrentOwner ||
+                (own != null && ((own['is_owner'] ?? 0) as int) == 1) ||
+                (ownId != null && coOwnerIds.contains(ownId));
+            final canManageMembers = amITheOwner;
+            bool isOwnerEntry(Map<String, Object?> d) {
+              final dId = '${d['id'] ?? ''}'.trim();
+              return ((d['is_owner'] ?? 0) as int) == 1 ||
+                  coOwnerIds.contains(dId);
+            }
+
+            final coOwnerDevices = list
+                .where((d) =>
+                    d['id'] != ownId &&
+                    isOwnerEntry(d) &&
+                    '${d['expelled_at'] ?? ''}'.trim().isEmpty)
+                .toList();
             final memberDevices = list
                 .where((d) =>
                     d['id'] != ownId &&
-                    ((d['is_owner'] ?? 0) as int) != 1 &&
+                    !isOwnerEntry(d) &&
                     '${d['expelled_at'] ?? ''}'.trim().isEmpty)
                 .toList();
 
@@ -506,6 +482,70 @@ class _DevicesTabState extends ConsumerState<_DevicesTab> {
                   ),
                   const SizedBox(height: 14),
 
+                  if (coOwnerDevices.isNotEmpty) ...[
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            context.tr(
+                              'أجهزة المدير المرتبطة (${coOwnerDevices.length})',
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    for (final d in coOwnerDevices)
+                      DeviceCard(
+                        data: d,
+                        users: (usersAsync.valueOrNull ?? const <AppUser>[])
+                            .cast<AppUser>(),
+                        isSelf: d['id'] == ownId,
+                        isOwnerDevice: true,
+                        canManageMembers: canManageMembers,
+                        onAssign: (_) async {},
+                        onRevoke: () {},
+                        onRestore: () {},
+                        onExpel: () {},
+                        onRename: () async {
+                          final currentUnified = resolveMemberUnifiedName(
+                            deviceName: d['name'] as String?,
+                            userName: d['user_name'] as String?,
+                            isOwner: true,
+                            fallback: '',
+                          );
+                          final name = await promptDialog(
+                            context,
+                            title: 'تعديل اسم الجهاز',
+                            initial: currentUnified,
+                            label: 'اسم الجهاز',
+                          );
+                          if (name == null || name.trim().isEmpty) return;
+                          try {
+                            final trimmed = name.trim();
+                            await repo.renameDevice(
+                                d['id'] as String, trimmed);
+                            await engine.broadcastRosterChange();
+                            await engine.pushMemberDeviceName(
+                                d['id'] as String, trimmed);
+                            Sfx.success();
+                            safeBump();
+                          } catch (e) {
+                            debugPrint('renameCoOwner error: $e');
+                            Sfx.error();
+                          }
+                        },
+                      ),
+                    const SizedBox(height: 14),
+                  ],
+
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
@@ -543,7 +583,7 @@ class _DevicesTabState extends ConsumerState<_DevicesTab> {
                         child: Column(
                           children: [
                             Icon(Icons.devices_other,
-                                size: 44, color: Colors.grey.shade400),
+                                size: 44, color: AppColors.text3Of(context)),
                             const SizedBox(height: 10),
                             Text(
                               context.tr('لا توجد أجهزة أعضاء مرتبطة بعد'),
@@ -557,7 +597,9 @@ class _DevicesTabState extends ConsumerState<_DevicesTab> {
                               ),
                               textAlign: TextAlign.center,
                               style: TextStyle(
-                                  fontSize: 12, color: Colors.grey.shade600),
+                                fontSize: 12,
+                                color: AppColors.text2Of(context),
+                              ),
                             ),
                           ],
                         ),
@@ -875,7 +917,7 @@ class _PairHubSheetState extends ConsumerState<_PairHubSheet> {
                 width: 44,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: Colors.black26,
+                  color: AppColors.borderOf(context),
                   borderRadius: BorderRadius.circular(3),
                 ),
               ),
@@ -959,16 +1001,16 @@ class _HubTile extends StatelessWidget {
                       const SizedBox(height: 4),
                       Text(
                         subtitle,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11.5,
-                          color: Colors.black54,
+                          color: AppColors.text2Of(context),
                           height: 1.5,
                         ),
                       ),
                     ],
                   ),
                 ),
-                const Icon(Icons.chevron_left, color: Colors.black38),
+                Icon(Icons.chevron_left, color: AppColors.text3Of(context)),
               ],
             ),
           ),

@@ -376,11 +376,28 @@ class CloudJoin {
   /// كان أي فشل شبكة أثناء قراءة subscription/roster يعيد سماحاً فورياً،
   /// فيتجاوز الحد. وأيضاً موافقتان متزامنتان على جهازين مختلفين كانتا
   /// تقرآن نفس العدد وتقبلان معاً متجاوزتين الحد.
+  /// التحقق من توفر مقعد فعّال للجهاز (مالك أو عضو) قبل الانضمام أو تسجيل جهاز جديد للمالك.
+  static Future<void> ensureSeatAvailableForDevice(
+    Repo repo, {
+    required String backendUrl,
+    required String workspaceId,
+    String? joiningDeviceId,
+    String? joiningFingerprint,
+  }) =>
+      _ensureSeatAvailable(
+        repo,
+        backendUrl: backendUrl,
+        workspaceId: workspaceId,
+        joiningDeviceId: joiningDeviceId ?? '__new__',
+        joiningFingerprint: joiningFingerprint,
+      );
+
   static Future<void> _ensureSeatAvailable(
     Repo repo, {
     required String backendUrl,
     required String workspaceId,
     required String joiningDeviceId,
+    String? joiningFingerprint,
   }) async {
     int? maxDevices;
     Map<String, dynamic>? rosterCloud;
@@ -388,61 +405,71 @@ class CloudJoin {
     try {
       final rec = await _getJson(
           '${_root(backendUrl, workspaceId)}/subscription.json');
-      if (rec == null) return; // لا عقدة اشتراك بعد — لا حد مفروضاً.
+      if (rec == null) return; // لا عقدة اشتراك بعد — يحفظ توافق الاختبارات السابقة.
       subscriptionRead = true;
-      final v = rec['max_devices'];
-      maxDevices = v is num ? v.toInt() : 0;
-      if (maxDevices <= 0) return; // غير محدد = بلا حد.
+      final v = rec['max_devices'] ?? rec['max_seats'];
+      maxDevices = v is num ? v.toInt() : int.tryParse('${v ?? ''}') ?? 0;
+      if (maxDevices <= 0) {
+        final planType = '${rec['plan_type'] ?? ''}'.trim().toLowerCase();
+        maxDevices =
+            planType == 'enterprise' ? kDefaultEnterpriseSeats : 1;
+      }
       // (احتساب ذري) roster السحابي هو المصدر المشترك اللحظي بين كل
-      // الأجهزة — الجدول المحلي قد يتخلف عن موافقات جرت على جهاز آخر
-      // للتو، فكان يرفض/يقبل خطأً. نقرأه في نفس لحظة القرار.
+      // الأجهزة — يشمل أجهزة المالك والأعضاء كافة ضمن حد الباقة الموحّد.
       try {
         final r =
             await _getJson('${_root(backendUrl, workspaceId)}/roster.json');
         if (r != null) rosterCloud = Map<String, dynamic>.from(r);
       } catch (_) {
-        // فشل قراءة roster — لا نلغي الفحص، نكمل بالعدد المحلي فقط.
         rosterCloud = null;
       }
     } catch (_) {
-      if (!subscriptionRead) return; // لا نعرف الحد — fail-open مقبول فقط هنا
-      // عرفنا أن هناك حداً لكن الشبكة سقطت أثناء قراءة roster — نطبق
-      // الحد على العدد المحلي على الأقل بدل السماح المفتوح.
+      if (!subscriptionRead) return;
     }
     if (maxDevices == null) return;
-    // إعادة انضمام جهاز قائم (له مقعد في roster أو محلياً) لا تستهلك
-    // مقعداً جديداً — تجديد لسجله القديم.
+
     bool activeRow(Map d) =>
         '${d['revoked_at'] ?? ''}'.isEmpty &&
-        '${d['expelled_at'] ?? ''}'.isEmpty;
+        '${d['expelled_at'] ?? ''}'.isEmpty &&
+        '${d['status'] ?? ''}' != 'expelled' &&
+        !_isUnpairedValue(d['is_paired']);
+
+    final cleanJoinId = joiningDeviceId.trim();
+    final cleanFp = (joiningFingerprint ?? '').trim().toLowerCase();
+
+    // إعادة انضمام نفس الجهاز المادي (بنفس المعرّف أو نفس البصمة العتادية) تجدّد مقعده ولا تستهلك مقعداً جديداً.
     if (rosterCloud != null) {
-      final mine = rosterCloud[joiningDeviceId];
-      if (mine is Map && activeRow(mine)) return;
+      if (cleanJoinId.isNotEmpty && cleanJoinId != '__new__') {
+        final mine = rosterCloud[cleanJoinId];
+        if (mine is Map && activeRow(mine)) return;
+      }
+      if (cleanFp.isNotEmpty) {
+        for (final entry in rosterCloud.values) {
+          if (entry is! Map || !activeRow(entry)) continue;
+          final rFp =
+              '${entry['fingerprint'] ?? entry['hw_fingerprint'] ?? ''}'
+                  .trim()
+                  .toLowerCase();
+          if (rFp.isNotEmpty && rFp == cleanFp) return;
+        }
+      }
     }
-    final db = await repo.database;
-    final existing = await db.query('devices',
-        where: "id = ? AND is_paired = 1 AND COALESCE(revoked_at,'') = '' "
-            "AND COALESCE(expelled_at,'') = ''",
-        whereArgs: [joiningDeviceId],
-        limit: 1);
-    if (existing.isNotEmpty) return;
-    // ══ (2026-09-22 — قانون العدّ الصادق) ══
-    // السجل السحابي (roster) هو المصدر الوحيد للأجهزة **المرتبطة
-    // فعلياً**. الجدول المحلي قد يمتلئ بأشباح: أعضاء غادروا، أو طُردوا
-    // من السحابة، أو بقايا ربط قديم على جهاز أُعيد تثبيته — فكان العدد
-    // يبلغ الحد (5/5) ويُرفض أي ربط جديد بينما لا يوجد في الحقيقة أي
-    // جهاز مرتبط. القاعدة الآن: إن قُرئ roster فالعدد = عدده وحده
-    // (لا اتحاداً مع المحلي)، وإن تعذّرت قراءته نعود للعدد المحلي
-    // كاحتياط مُرشَّح. كذلك الأعضاء المطرودون/المفصولون لا يُحسبون.
+    if (cleanJoinId.isNotEmpty && cleanJoinId != '__new__') {
+      final db = await repo.database;
+      final existing = await db.query('devices',
+          where: "id = ? AND is_paired = 1 AND COALESCE(revoked_at,'') = '' "
+              "AND COALESCE(expelled_at,'') = ''",
+          whereArgs: [cleanJoinId],
+          limit: 1);
+      if (existing.isNotEmpty) return;
+    }
+
     int current;
     if (rosterCloud != null) {
       current = rosterCloud.values.whereType<Map>().where(activeRow).length;
     } else {
       current = await connectedDevicesCount(repo);
     }
-    // (سباق دعوتين) عند إنشاء دعوة جديدة joiningDeviceId='__new__'،
-    // نعدّ الدعوات الحية أيضاً كمقاعد محجوزة مؤقتاً — وإلا دعوتان
-    // متزامنتان تتجاوزان الحد.
     if (joiningDeviceId == '__new__') {
       try {
         final invites =
@@ -1198,11 +1225,13 @@ class CloudJoin {
     if (n.isEmpty) return;
     final root = _root(backendUrl, workspaceId);
     final enc = Uri.encodeComponent(deviceId);
+    final nowUtc = DateTime.now().toUtc().toIso8601String();
     try {
       await _patchJson('$root/devices/$enc.json', {
         'name': n,
         'device_name': n,
         'deviceName': n,
+        'updated_at': nowUtc,
       });
     } catch (_) {}
     if (includeSubscription) {
@@ -1211,6 +1240,7 @@ class CloudJoin {
           'name': n,
           'device_name': n,
           'deviceName': n,
+          'updated_at': nowUtc,
         });
       } catch (_) {}
     }
@@ -1509,7 +1539,7 @@ class CloudJoin {
           if (allowMediaSync && includeMediaThumbs) {
             final imgPath = (row['image'] as String?)?.trim() ?? '';
             if (imgPath.isNotEmpty) {
-              final b64 = await MediaPaths.encodeThumbBase64(imgPath);
+              final b64 = await MediaPaths.encodeRawItemImageBase64(imgPath);
               if (b64.isNotEmpty) {
                 row['thumb_b64'] = b64;
               }
@@ -1524,19 +1554,45 @@ class CloudJoin {
     }
     snapshot['workspaceMode'] = 'member';
     snapshot['hostDeviceId'] = hostDevId;
+    snapshot['allow_cloud_media_sync'] = allowMediaSync;
     try {
-      // في لقطة الانضمام السريعة (includeMediaThumbs == false) يتزامن الشعار في الخلفية
-      // عبر backfillCloudMediaIfNeeded؛ وعند تضمينه يُحفظ بمفتاح آمن لـ Firebase RTDB
-      // (`org_icon_b64` بدون نقطة `.`) لأن RTDB يرفض المفاتيح المحتوية على `.` بـ HTTP 400.
-      final orgKeys = (allowMediaSync && includeMediaThumbs)
-          ? "('businessName','businessNameEn','businessActivity','org.icon.b64','address','phone','whatsapp','managerName','voucherFooter','defaultVoucherNotes')"
-          : "('businessName','businessNameEn','businessActivity','address','phone','whatsapp','managerName','voucherFooter','defaultVoucherNotes')";
+      // شعار المنشأة (`org.icon.b64`) يُضمَّن دائماً في اللقطات بشكل مضغوط وآمن حتى عند إغلاق
+      // مزامنة صور الأصناف، ويُحفظ بمفتاح آمن لـ Firebase RTDB (`org_icon_b64` بدون نقطة `.`).
+      const orgKeys =
+          "('businessName','businessNameEn','businessActivity','org.icon.b64','logo','address','phone','whatsapp','managerName','voucherFooter','defaultVoucherNotes')";
       final orgRows = await db.query('settings', where: 'key IN $orgKeys');
-      snapshot['orgSettings'] = {
-        for (final r in orgRows)
-          ('${r['key']}' == 'org.icon.b64' ? 'org_icon_b64' : '${r['key']}'):
-              r['value']
-      };
+      final orgMap = <String, Object?>{};
+      var localLogoPath = '';
+      for (final r in orgRows) {
+        final k = '${r['key']}';
+        final v = '${r['value'] ?? ''}'.trim();
+        if (k == 'logo') {
+          localLogoPath = v;
+          continue;
+        }
+        if (k == 'org.icon.b64') {
+          if (v.isNotEmpty) {
+            orgMap['org_icon_b64'] =
+                await MediaPaths.compactOrgLogoBase64String(v);
+          }
+        } else {
+          orgMap[k] = r['value'];
+        }
+      }
+      if ('${orgMap['org_icon_b64'] ?? ''}'.trim().isEmpty &&
+          localLogoPath.isNotEmpty) {
+        try {
+          final f = File(MediaPaths.toAbsolute(localLogoPath));
+          if (f.existsSync()) {
+            final bytes = await f.readAsBytes();
+            final compact = await MediaPaths.encodeCompactOrgLogoBase64(bytes);
+            if (compact.isNotEmpty) {
+              orgMap['org_icon_b64'] = compact;
+            }
+          }
+        } catch (_) {}
+      }
+      snapshot['orgSettings'] = orgMap;
     } catch (_) {}
     return snapshot;
   }
@@ -1546,12 +1602,11 @@ class CloudJoin {
   /// ينشئ رمز دعوة صالح 15 دقيقة ويكتب الفهارس السريعة فوراً (< 1.5 ثانية)
   /// دون رفع اللقطة أو إعادة رفع الروستر في مسار التوليد.
   static Future<CloudInviteInfo> createInvite(Repo repo) async {
-    // الملكية الفعلية (is_owner) أو وكالة المدير (canManageGroup) هي الحكم.
+    // إنشاء الدعوات محصور بجهاز مالك المنشأة فقط — الوكيل محظور من إدارة الأجهزة والدعوات.
     final owner = await repo.isWorkspaceOwner();
-    final canManage = owner || await repo.canManageGroup();
-    if (!canManage) {
+    if (!owner) {
       throw const CloudJoinException(
-          'إنشاء دعوة سحابية متاح لجهاز المدير أو وكيله فقط.');
+          'إنشاء دعوة سحابية متاح لجهاز مالك المنشأة فقط.');
     }
     // 🔒 (التجربة) انتهاء الفترة يمنع ربط أجهزة جديدة.
     await _ensureSubscriptionAllows(repo);
@@ -2503,8 +2558,9 @@ class CloudJoin {
     final joinedAtMs =
         int.tryParse((stSync['sync.joinedAtMs'] ?? '').trim()) ?? 0;
     final isOwner = await repo.isWorkspaceOwner();
-    final canManage = isOwner || await repo.canManageGroup();
+    final canManage = isOwner;
     var changed = false;
+    final coOwnerIds = <String>{};
 
     Future<void> syncUserFromRoster(
       Map<String, Object?> r, {
@@ -2565,11 +2621,15 @@ class CloudJoin {
           // بالكتابة العكسية فوق جدول users لدى المدير وإلغاء تعديلاته قبل رفعها.
           final curRole = '${existing.first['role'] ?? ''}';
           final curUpd = '${existing.first['updated_at'] ?? ''}';
+          final curUpdMs = parseSyncMs(curUpd);
+          final updMs = parseSyncMs(upd);
           final curName = '${existing.first['name'] ?? ''}'.trim();
           final shouldSyncName = isCustomDeviceName(devName) &&
               (isPlaceholderDeviceName(curName) ||
-                  upd.compareTo(curUpd) >= 0);
-          if (upd.compareTo(curUpd) > 0 ||
+                  (updMs > 0 && curUpdMs > 0
+                      ? updMs >= curUpdMs
+                      : upd.compareTo(curUpd) >= 0));
+          if ((updMs > curUpdMs) ||
               curRole != role.code ||
               '${existing.first['permissions'] ?? ''}' != permStr ||
               shouldSyncName) {
@@ -2592,11 +2652,15 @@ class CloudJoin {
         } else if (isOwner && !isSelf) {
           // المدير يستقبل اسم العضو الموحد المحدّث دون المساس بدوره أو صلاحياته.
           final curUpd = '${existing.first['updated_at'] ?? ''}';
+          final curUpdMs = parseSyncMs(curUpd);
+          final updMs = parseSyncMs(upd);
           final curName = '${existing.first['name'] ?? ''}'.trim();
           if (isCustomDeviceName(devName) &&
               devName != curName &&
               (isPlaceholderDeviceName(curName) ||
-                  upd.compareTo(curUpd) >= 0)) {
+                  (updMs > 0 && curUpdMs > 0
+                      ? updMs >= curUpdMs
+                      : upd.compareTo(curUpd) >= 0))) {
             await db.update(
               'users',
               {'name': devName, 'updated_at': upd},
@@ -2636,10 +2700,123 @@ class CloudJoin {
       } catch (_) {}
     }
 
-    // 1) الدمج من السحابة.
+    Future<Map<String, dynamic>?> fetchMergedCloudRoster() async {
+      final results = await Future.wait<Map<String, dynamic>?>([
+        _getJson('$root/roster.json').catchError((_) => null),
+        _getJson('$root/devices.json').catchError((_) => null),
+        _getJson('$root/members.json').catchError((_) => null),
+      ]);
+      final rosterMap = results[0];
+      final devicesMap = results[1];
+      final membersMap = results[2];
+      if ((rosterMap == null || rosterMap.isEmpty) &&
+          (devicesMap == null || devicesMap.isEmpty)) {
+        return rosterMap;
+      }
+      final merged = <String, dynamic>{
+        if (rosterMap != null) ...rosterMap,
+      };
+      final memberByDev = <String, Map<String, dynamic>>{};
+      if (membersMap != null) {
+        for (final me in membersMap.entries) {
+          final mv = me.value;
+          if (mv is! Map) continue;
+          final mDev = '${mv['deviceId'] ?? mv['device_id'] ?? ''}'.trim();
+          if (mDev.isNotEmpty) {
+            memberByDev[mDev] = Map<String, dynamic>.from(mv);
+          }
+        }
+      }
+      if (devicesMap != null) {
+        for (final de in devicesMap.entries) {
+          final dv = de.value;
+          if (dv is! Map) continue;
+          final devId =
+              '${dv['device_id'] ?? dv['deviceId'] ?? dv['id'] ?? Uri.decodeComponent(de.key)}'
+                  .trim();
+          if (devId.isEmpty) continue;
+          final dMap = Map<String, dynamic>.from(dv);
+          final mInfo = memberByDev[devId];
+          final existingRaw = merged[devId] ?? merged[de.key];
+          if (existingRaw is Map) {
+            final ex = Map<String, dynamic>.from(existingRaw);
+            final exExpelled =
+                '${ex['revoked_at'] ?? ''}'.trim().isNotEmpty ||
+                    '${ex['expelled_at'] ?? ''}'.trim().isNotEmpty ||
+                    _isUnpairedValue(ex['is_paired']) ||
+                    '${ex['status'] ?? ''}' == 'expelled';
+            if (!exExpelled && mInfo != null) {
+              if ('${ex['user_role'] ?? ''}'.trim().isEmpty &&
+                  '${mInfo['role'] ?? ''}'.trim().isNotEmpty) {
+                ex['user_role'] = mInfo['role'];
+              }
+            }
+            merged[devId] = ex;
+            continue;
+          }
+          final remExp = '${dMap['revoked_at'] ?? ''}'.trim().isNotEmpty ||
+              '${dMap['expelled_at'] ?? ''}'.trim().isNotEmpty ||
+              _isUnpairedValue(dMap['is_paired']) ||
+              '${dMap['status'] ?? ''}' == 'expelled';
+          if (remExp) continue;
+          final resolvedName =
+              '${dMap['name'] ?? dMap['deviceName'] ?? dMap['device_name'] ?? mInfo?['name'] ?? 'جهاز عضو'}'
+                  .trim();
+          final roleStr =
+              '${dMap['user_role'] ?? dMap['role'] ?? mInfo?['role'] ?? ''}'
+                  .trim();
+          final isDevOwner = dMap['is_owner'] == 1 ||
+              dMap['is_owner'] == true ||
+              '${dMap['is_owner'] ?? 0}' == '1' ||
+              roleStr == 'owner';
+          merged[devId] = <String, Object?>{
+            'id': devId,
+            'device_id': devId,
+            'name': resolvedName.isEmpty ? 'جهاز عضو' : resolvedName,
+            'is_paired': 1,
+            'is_owner': isDevOwner ? 1 : 0,
+            if (isDevOwner) 'role': 'owner',
+            if (roleStr.isNotEmpty)
+              'user_role': roleStr == 'owner' ? 'admin' : roleStr,
+            if ('${dMap['email'] ?? ''}'.trim().isNotEmpty)
+              'email': dMap['email'],
+            if ('${dMap['owner_email'] ?? ''}'.trim().isNotEmpty)
+              'owner_email': dMap['owner_email'],
+            if ('${dMap['owner_uid'] ?? ''}'.trim().isNotEmpty)
+              'owner_uid': dMap['owner_uid'],
+            if ('${dMap['phone'] ?? ''}'.trim().isNotEmpty)
+              'phone': dMap['phone'],
+            if (dMap['user_id'] != null) 'user_id': dMap['user_id'],
+            if ('${dMap['user_permissions'] ?? ''}'.trim().isNotEmpty)
+              'user_permissions': dMap['user_permissions'],
+            'revoked_at': '',
+            'expelled_at': '',
+            if (dMap['last_seen'] != null) 'last_seen': dMap['last_seen'],
+            if (dMap['last_seen_at'] != null || dMap['lastSeenAt'] != null)
+              'last_seen_at': dMap['last_seen_at'] ?? dMap['lastSeenAt'],
+            if (dMap['last_synced_time'] != null)
+              'last_synced_time': dMap['last_synced_time'],
+            if (dMap['last_sync_at'] != null)
+              'last_sync_at': dMap['last_sync_at'],
+            'created_at': dMap['created_at'] ??
+                dMap['linked_at'] ??
+                dMap['linkedAt'] ??
+                DateTime.now().toIso8601String(),
+            'updated_at': dMap['updated_at'] ??
+                dMap['last_seen_at'] ??
+                dMap['lastSeenAt'] ??
+                dMap['linked_at'] ??
+                DateTime.now().toIso8601String(),
+          };
+        }
+      }
+      return merged;
+    }
+
+    // 1) الدمج من السحابة (/roster + /devices + /members لضمان ظهور كافة الأجهزة المعتمدة حتى بعد مسح البيانات).
     Map<String, dynamic>? remote;
     try {
-      remote = await _getJson('$root/roster.json');
+      remote = await fetchMergedCloudRoster();
     } catch (_) {
       remote = null;
     }
@@ -2648,6 +2825,31 @@ class CloudJoin {
           ? workspaceId
           : await repo.activeWorkspaceId();
       await AppDatabase.ensureWorkspaceRow(db, localWs);
+      final wsOwnerRows = await db.query(
+        'workspaces',
+        columns: ['owner_email', 'owner_google_id'],
+        where: 'id = ?',
+        whereArgs: [localWs],
+        limit: 1,
+      );
+      final trustedOwnerEmail = ((wsOwnerRows.isNotEmpty
+                  ? wsOwnerRows.first['owner_email']
+                  : null) ??
+              stSync['account.email'] ??
+              stSync['email'] ??
+              stSync['account.lastOwnerEmail'] ??
+              '')
+          .toString()
+          .trim()
+          .toLowerCase();
+      final trustedOwnerUid = ((wsOwnerRows.isNotEmpty
+                  ? wsOwnerRows.first['owner_google_id']
+                  : null) ??
+              stSync['account.uid'] ??
+              stSync['account.lastOwnerUid'] ??
+              '')
+          .toString()
+          .trim();
       final localRows = await db.query('devices');
       final localById = {
         for (final r in localRows) '${r['id']}': Map<String, Object?>.from(r)
@@ -2697,11 +2899,29 @@ class CloudJoin {
               fallbackUpd: remoteUpd,
             );
           }
+          final remoteUpdMs = parseSyncMs(remoteUpd);
+          final localUpdMs = parseSyncMs(localUpd);
+          var selfRenameAtMs = 0;
+          try {
+            final rrRows = await db.query(
+              'sync_meta',
+              columns: ['value'],
+              where: 'key = ?',
+              whereArgs: ['selfRenameAtMs:$ourId'],
+              limit: 1,
+            );
+            if (rrRows.isNotEmpty) {
+              selfRenameAtMs =
+                  int.tryParse('${rrRows.first['value'] ?? ''}'.trim()) ?? 0;
+            }
+          } catch (_) {}
+          final effLocalMs =
+              localUpdMs > selfRenameAtMs ? localUpdMs : selfRenameAtMs;
           if (!(!isOwner && remoteRevokedOrExpelled) &&
-              remoteUpd.compareTo(localUpd) <= 0) {
+              remoteUpdMs <= effLocalMs) {
             continue;
           }
-          final nowIso = DateTime.now().toIso8601String();
+          final nowIso = DateTime.now().toUtc().toIso8601String();
           final patch = <String, Object?>{
             'revoked_at': '${r['revoked_at'] ?? ''}'.trim().isNotEmpty
                 ? '${r['revoked_at']}'
@@ -2720,11 +2940,11 @@ class CloudJoin {
             final remoteName = '${r['name'] ?? ''}'.trim();
             final hasCustomLocalName = isCustomDeviceName(localName);
             final isValidRemoteName = isCustomDeviceName(remoteName);
-            // (قبول إعادة التسمية من المدير) مصدر الحقيقة لاسم الجهاز هو
-            // الروستر الذي يكتبه المدير، فنقبل الاسم السحابي عند تساوي
-            // الطابع الزمني أيضًا — كان الشرط `>` فقط فيسقط الاسم حين
-            // يكتبه المدير في نفس الميلي ثانية.
-            if (isValidRemoteName && remoteUpd.compareTo(localUpd) >= 0) {
+            final recentlySelfRenamed = selfRenameAtMs > 0 &&
+                DateTime.now().millisecondsSinceEpoch - selfRenameAtMs < 60000;
+            if (isValidRemoteName &&
+                !recentlySelfRenamed &&
+                (remoteUpdMs > effLocalMs || !hasCustomLocalName)) {
               patch['name'] = remoteName;
               await repo.setSetting('sync.deviceName', remoteName);
             } else if (hasCustomLocalName) {
@@ -2806,6 +3026,27 @@ class CloudJoin {
             '${r['revoked_at'] ?? ''}'.trim().isNotEmpty ||
             _isUnpairedValue(r['is_paired']) ||
             '${r['status'] ?? ''}' == 'expelled';
+        // رصد أجهزة المالك الشريكة المعتمدة (نفس owner_uid أو owner_email الخاص بالمالك)
+        final remoteClaimsOwner = r['is_owner'] == 1 ||
+            r['is_owner'] == true ||
+            '${r['is_owner'] ?? 0}' == '1' ||
+            '${r['role'] ?? ''}' == 'owner';
+        if (!remoteExpelled && remoteClaimsOwner) {
+          final remOwnerEmail =
+              '${r['owner_email'] ?? r['email'] ?? ''}'.trim().toLowerCase();
+          final remOwnerUid = '${r['owner_uid'] ?? r['uid'] ?? ''}'.trim();
+          final uidMatch = trustedOwnerUid.isNotEmpty &&
+              !trustedOwnerUid.startsWith('email:') &&
+              remOwnerUid.isNotEmpty &&
+              remOwnerUid == trustedOwnerUid;
+          final emailMatch = trustedOwnerEmail.isNotEmpty &&
+              trustedOwnerEmail.contains('@') &&
+              remOwnerEmail.isNotEmpty &&
+              remOwnerEmail == trustedOwnerEmail;
+          if (uidMatch || emailMatch) {
+            coOwnerIds.add(id);
+          }
+        }
         // حماية حاسمة ضد عودة العضو المطرود محلياً (Ghost Re-entry Guard):
         // إذا كان المدير قد طرد هذا الجهاز وسجّل `deviceExpelled:$id` في الإعدادات المحلية،
         // لا نسمح لنسخة سحابية قديمة في `/roster` بإعادة إدراجه في جدول `devices` المحلي
@@ -2855,6 +3096,11 @@ class CloudJoin {
           );
           row['id'] = id;
           row['workspace_id'] = localWs;
+          // نحافظ محلياً على صف is_owner = 1 لجهازنا المالك فقط (قاعدة EMAIL-03) بينما يُحفظ coOwnerDeviceIds في sync_meta
+          if (isOwner) row['is_owner'] = 0;
+          row['is_paired'] = remoteExpelled ? 0 : 1;
+          row['revoked_at'] = '${r['revoked_at'] ?? ''}';
+          row['expelled_at'] = '${r['expelled_at'] ?? ''}';
           row['name'] = '${row['name'] ?? r['name'] ?? 'مستخدم جديد'}';
           row['created_at'] =
               '${r['created_at'] ?? DateTime.now().toIso8601String()}';
@@ -2930,6 +3176,7 @@ class CloudJoin {
           // لا نلمس سرّ المصادقة المحلي (قد يكون تعلّمه عبر اقتران سابق).
           row.remove('auth_secret');
           row['workspace_id'] = localWs;
+          if (isOwner) row['is_owner'] = 0;
           row['revoked_at'] = '${r['revoked_at'] ?? ''}';
           row['expelled_at'] = '${r['expelled_at'] ?? ''}';
           try {
@@ -2950,6 +3197,15 @@ class CloudJoin {
           } catch (_) {}
         }
       }
+      // حفظ قائمة أجهزة المالك الشريكة المعتمدة ليقبلها SovereignAuthorityGuard
+      try {
+        final sortedCo = coOwnerIds.toList()..sort();
+        await db.insert(
+          'sync_meta',
+          {'key': 'coOwnerDeviceIds', 'value': sortedCo.join(',')},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      } catch (_) {}
       // مدير مستقل انضم إليه أول عضو عن بُعد → المساحة أصبحت مُدارة.
       if (isOwner && sawNewPeer) {
         final mode = await repo.workspaceMode();
@@ -2996,8 +3252,9 @@ class CloudJoin {
       for (final d in rows) {
         final devIdStr = '${d['id'] ?? ''}';
         final isTargetOwner = ((d['is_owner'] as int?) ?? 0) == 1;
-        // الوكيل لا يكتب فوق عقدة جهاز المالك الأساسي في السحابة.
+        // أي جهاز غير المالك لا يكتب فوق عقدة مالك؛ وأي جهاز مالك لا يكتب فوق عقدة جهاز مالك شريك آخر.
         if (!isOwner && isTargetOwner && devIdStr != ourId) continue;
+        if (devIdStr != ourId && coOwnerIds.contains(devIdStr)) continue;
         final upd = '${d['updated_at'] ?? ''}';
         final remoteEntry = remote?[devIdStr];
         if (!canManage) {
@@ -3090,6 +3347,16 @@ class CloudJoin {
             : 0;
         final syncCursorAdvanced =
             devIdStr == ourId && localDeviceSyncMs > remoteDeviceSyncMs;
+        final staleCloudOwnerFlag = devIdStr == ourId &&
+            isTargetOwner &&
+            remoteEntry is Map &&
+            ('${remoteEntry['is_owner'] ?? 0}' != '1' ||
+                '${remoteEntry['role'] ?? ''}' != 'owner');
+        final staleCloudName = remoteEntry is Map &&
+            '${remoteEntry['name'] ?? ''}'.trim() != '${d['name'] ?? ''}'.trim() &&
+            (devIdStr == ourId || isOwner || canManage);
+        final updMs = parseSyncMs(upd);
+        final lastPushMs = parseSyncMs(lastPush);
         final missingOrRevokedInCloud = remote == null ||
             remoteEntry is! Map ||
             '${remoteEntry['revoked_at'] ?? ''}'.isNotEmpty ||
@@ -3098,8 +3365,10 @@ class CloudJoin {
             '${remoteEntry['user_role'] ?? ''}' != '${d['user_role'] ?? ''}' ||
             '${remoteEntry['user_permissions'] ?? ''}' != '${d['user_permissions'] ?? ''}' ||
             '${remoteEntry['user_id'] ?? ''}' != '${d['user_id'] ?? ''}' ||
+            staleCloudOwnerFlag ||
+            staleCloudName ||
             syncCursorAdvanced;
-        if (!missingOrRevokedInCloud && upd.compareTo(lastPush) <= 0) continue;
+        if (!missingOrRevokedInCloud && updMs <= lastPushMs) continue;
         final map = _safeDeviceRow(Map<String, Object?>.from(d));
         final bestDeviceSyncMs = localDeviceSyncMs > remoteDeviceSyncMs
             ? localDeviceSyncMs
@@ -3169,11 +3438,18 @@ class CloudJoin {
           final selfUid =
               (stRoster['account.uid'] ?? stRoster['account.lastOwnerUid'] ?? '')
                   .trim();
+          if (isTargetOwner) {
+            map['is_owner'] = 1;
+            map['role'] = 'owner';
+            map['user_role'] = 'admin';
+          }
           if (selfEmail.isNotEmpty) {
             map['email'] = selfEmail;
             if (isTargetOwner) map['owner_email'] = selfEmail;
           }
-          if (selfUid.isNotEmpty && isTargetOwner) {
+          if (selfUid.isNotEmpty &&
+              !selfUid.startsWith('email:') &&
+              isTargetOwner) {
             map['owner_uid'] = selfUid;
           }
           if (selfPhone.isNotEmpty) map['phone'] = selfPhone;
@@ -3184,8 +3460,8 @@ class CloudJoin {
           final nowMs = DateTime.now().millisecondsSinceEpoch;
           map['last_seen'] = nowMs;
           map['lastSeenAt'] = nowMs;
-          // تنظيف أي سجل مكرر قديم في نفس مساحة العمل يحمل نفس البريد الإلكتروني أو بصمة الجهاز
-          if (remote != null) {
+          // تنظيف السجلات المكررة لنفس العتاد المادي فقط (sameFp) — مع الإبقاء التام على أجهزة المالك الأخرى المستقلة!
+          if (remote != null && myFp.isNotEmpty) {
             for (final remEntry in remote.entries) {
               final remVal = remEntry.value;
               if (remVal is! Map) continue;
@@ -3193,17 +3469,9 @@ class CloudJoin {
               final remFp =
                   '${remVal['fingerprint'] ?? remVal['hw_fingerprint'] ?? ''}'
                       .trim();
-              final remEmail =
-                  '${remVal['email'] ?? remVal['user_email'] ?? ''}'
-                      .trim()
-                      .toLowerCase();
-              final sameFp = myFp.isNotEmpty &&
-                  remFp.isNotEmpty &&
-                  remFp.toLowerCase() == myFp.toLowerCase();
-              final sameEmail = selfEmail.isNotEmpty &&
-                  remEmail.isNotEmpty &&
-                  remEmail == selfEmail;
-              if (remId.isNotEmpty && remId != ourId && (sameFp || sameEmail)) {
+              final sameFp =
+                  remFp.isNotEmpty && remFp.toLowerCase() == myFp.toLowerCase();
+              if (remId.isNotEmpty && remId != ourId && sameFp) {
                 try {
                   await _delete(
                       '$root/roster/${Uri.encodeComponent(remId)}.json');
@@ -3218,13 +3486,14 @@ class CloudJoin {
         map['revoked_at'] = '';
         map['expelled_at'] = '';
         map['is_paired'] = 1;
+        map['app_product'] = 'almohaseb_v2';
         await _putJson(
             '$root/roster/${Uri.encodeComponent(devIdStr)}.json',
             map,
             timeout: const Duration(seconds: 20));
-        if (upd.compareTo(maxUpd) > 0) maxUpd = upd;
+        if (parseSyncMs(upd) > parseSyncMs(maxUpd)) maxUpd = upd;
       }
-      if (maxUpd.compareTo(lastPush) > 0) {
+      if (parseSyncMs(maxUpd) > parseSyncMs(lastPush)) {
         await db.insert('sync_meta', {'key': metaKey, 'value': maxUpd},
             conflictAlgorithm: ConflictAlgorithm.replace);
       }
@@ -4238,9 +4507,9 @@ class CloudJoin {
     required String roleCode,
     String workspaceId = 'default',
   }) async {
-    final canManage = await repo.canManageGroup();
-    if (!canManage) {
-      throw const CloudJoinException('الموافقة لجهاز المدير أو وكيله فقط.');
+    if (!await repo.isWorkspaceOwner()) {
+      throw const CloudJoinException(
+          'الموافقة على طلبات الانضمام متاحة لمالك المنشأة فقط.');
     }
     final ourOwnDeviceId = await ensureDeviceId(repo);
     if (deviceId == ourOwnDeviceId) {
@@ -4501,6 +4770,7 @@ class CloudJoin {
             'user_id': uid,
             'user_role': role.code,
             'user_permissions': permStr,
+            'app_product': 'almohaseb_v2',
           },
           timeout: const Duration(seconds: 20),
         );
@@ -4552,13 +4822,12 @@ class CloudJoin {
 
     await writeApprovedSignal();
 
-    // 3) في الخلفية بعد إتمام الموافقة فوراً: إعادة جدولة ضخ مصغّرات صور الأصناف والشعار
-    //    بطابع زمني أحدث من serverWatermarkMs ليحصل العضو الجديد على كافة صور المنتجات.
+    // 3) في الخلفية بعد إتمام الموافقة فوراً: إعادة جدولة ضخ صور الأصناف (بدون ضغط) والشعار
+    //    بطابع زمني أحدث من serverWatermarkMs ليحصل العضو الجديد على كافة صور المنتجات والشعار.
     unawaited(Future<void>(() async {
       try {
         await Future<void>.delayed(const Duration(seconds: 2));
-        await repo.setSetting('media_backfilled_v1:$targetWsId', '0');
-        await repo.backfillCloudMediaIfNeeded();
+        await repo.backfillCloudMediaIfNeeded(forceItems: true);
       } catch (_) {}
     }));
   }
@@ -4864,6 +5133,12 @@ class CloudJoin {
     String workspaceId = 'default',
     String reason = 'expelled_by_manager',
   }) async {
+    final ourId = (repo.deviceId ?? '').trim();
+    final isSelfLeave = ourId.isNotEmpty && deviceId.trim() == ourId;
+    if (!isSelfLeave && !await repo.isWorkspaceOwner()) {
+      throw const CloudJoinException(
+          'إزالة أو طرد الأجهزة متاحة لمالك المنشأة فقط.');
+    }
     final base = backendUrl.replaceAll(RegExp(r'/+$'), '');
     final root = _root(backendUrl, workspaceId);
     final enc = Uri.encodeComponent(deviceId);
@@ -4961,11 +5236,56 @@ class CloudJoin {
     final root = _root(backendUrl, workspaceId);
     Map<String, dynamic>? roster;
     try {
-      roster = await _getJson('$root/roster.json');
+      final fetched = await Future.wait<Map<String, dynamic>?>([
+        _getJson('$root/roster.json'),
+        _getJson('$root/devices.json').catchError((_) => null),
+      ]);
+      final rMap = fetched[0];
+      final dMap = fetched[1];
+      if ((rMap == null || rMap.isEmpty) && (dMap == null || dMap.isEmpty)) {
+        return 0;
+      }
+      roster = <String, dynamic>{if (rMap != null) ...rMap};
+      if (dMap != null) {
+        for (final de in dMap.entries) {
+          final dv = de.value;
+          if (dv is! Map) continue;
+          final devId =
+              '${dv['device_id'] ?? dv['deviceId'] ?? dv['id'] ?? Uri.decodeComponent(de.key)}'
+                  .trim();
+          if (devId.isEmpty || roster.containsKey(devId) || roster.containsKey(de.key)) {
+            continue;
+          }
+          final dCopy = Map<String, dynamic>.from(dv);
+          if ('${dCopy['revoked_at'] ?? ''}'.isNotEmpty ||
+              '${dCopy['expelled_at'] ?? ''}'.isNotEmpty ||
+              _isUnpairedValue(dCopy['is_paired']) ||
+              '${dCopy['status'] ?? ''}' == 'expelled') {
+            continue;
+          }
+          roster[devId] = <String, Object?>{
+            'id': devId,
+            'device_id': devId,
+            'name': '${dCopy['name'] ?? dCopy['deviceName'] ?? dCopy['device_name'] ?? 'جهاز عضو'}',
+            'is_paired': 1,
+            'is_owner': dCopy['is_owner'] ?? 0,
+            'revoked_at': '',
+            'expelled_at': '',
+            if (dCopy['last_synced_time'] != null)
+              'last_synced_time': dCopy['last_synced_time'],
+            if (dCopy['last_sync_at'] != null)
+              'last_sync_at': dCopy['last_sync_at'],
+            if (dCopy['last_seen_at'] != null || dCopy['lastSeenAt'] != null)
+              'last_seen_at': dCopy['last_seen_at'] ?? dCopy['lastSeenAt'],
+            'created_at': dCopy['created_at'] ?? dCopy['linked_at'] ?? DateTime.now().toIso8601String(),
+            'updated_at': dCopy['updated_at'] ?? dCopy['last_seen_at'] ?? DateTime.now().toIso8601String(),
+          };
+        }
+      }
     } catch (_) {
       return 0;
     }
-    if (roster == null || roster.isEmpty) return 0;
+    if (roster.isEmpty) return 0;
     bool active(Map d) =>
         '${d['revoked_at'] ?? ''}'.isEmpty &&
         '${d['expelled_at'] ?? ''}'.isEmpty;
@@ -4993,88 +5313,88 @@ class CloudJoin {
     final wsOwnerUid = wsRows.isNotEmpty
         ? '${wsRows.first['owner_google_id'] ?? ''}'.trim()
         : '';
-    final isAuthenticatedSameOwner = (ourEmail.isNotEmpty &&
-            ourEmail.contains('@') &&
-            (wsOwnerEmail.isEmpty || ourEmail == wsOwnerEmail)) ||
-        (ourUid.isNotEmpty && wsOwnerUid.isNotEmpty && ourUid == wsOwnerUid);
-    var isOwnerDevice = await repo.isWorkspaceOwner();
+    final wsMode = await repo.workspaceMode();
+    final isAuthenticatedSameOwner = wsMode != 'member' &&
+        ((ourEmail.isNotEmpty &&
+                ourEmail.contains('@') &&
+                (wsOwnerEmail.isEmpty || ourEmail == wsOwnerEmail)) ||
+            (ourUid.isNotEmpty &&
+                wsOwnerUid.isNotEmpty &&
+                ourUid == wsOwnerUid));
+    final isOwnerDevice = await repo.isWorkspaceOwner();
     final rows = await db.query('devices');
     final now = DateTime.now().toIso8601String();
     var fixed = 0;
 
-    // ══ (قاعدة المدير الواحد الفعّال — مع استثناء أجهزة نفس المالك الموثق ببريده/معرفه) ══
-    if (isOwnerDevice && ourId.isNotEmpty && !isAuthenticatedSameOwner) {
-      String cloudOwnerId = '';
+    // تحديث قائمة أجهزة المالك الشريكة المعتمدة أثناء المصالحة
+    try {
+      final trustedEmail =
+          wsOwnerEmail.isNotEmpty ? wsOwnerEmail : ourEmail;
+      final trustedUid = wsOwnerUid.isNotEmpty ? wsOwnerUid : ourUid;
+      final coIds = <String>[];
       for (final e in roster.entries) {
         final rId = Uri.decodeComponent(e.key);
         if (rId.isEmpty || rId == ourId) continue;
         final d = e.value;
-        if (d is Map &&
-            active(d) &&
-            (d['is_owner'] == 1 ||
-                d['is_owner'] == true ||
-                '${d['is_owner'] ?? 0}' == '1')) {
-          cloudOwnerId = rId;
-          break;
-        }
+        if (d is! Map || !active(d)) continue;
+        final claimsOwner = d['is_owner'] == 1 ||
+            d['is_owner'] == true ||
+            '${d['is_owner'] ?? 0}' == '1' ||
+            '${d['role'] ?? ''}' == 'owner';
+        if (!claimsOwner) continue;
+        final remEmail =
+            '${d['owner_email'] ?? d['email'] ?? ''}'.trim().toLowerCase();
+        final remUid = '${d['owner_uid'] ?? d['uid'] ?? ''}'.trim();
+        final match = (trustedUid.isNotEmpty &&
+                !trustedUid.startsWith('email:') &&
+                remUid.isNotEmpty &&
+                remUid == trustedUid) ||
+            (trustedEmail.isNotEmpty &&
+                trustedEmail.contains('@') &&
+                remEmail.isNotEmpty &&
+                remEmail == trustedEmail);
+        if (match) coIds.add(rId);
       }
-      final ourCloudEntry = roster[ourId];
-      final ourCloudDemoted = ourCloudEntry is Map &&
-          (ourCloudEntry['is_owner'] == 0 ||
-              '${ourCloudEntry['is_owner'] ?? 0}' == '0') &&
-          '${ourCloudEntry['user_role'] ?? ourCloudEntry['role'] ?? ''}' ==
-              'agent';
-      if (cloudOwnerId.isNotEmpty && ourCloudDemoted) {
-        try {
-          final agentPermStr = defaultPerms(UserRole.agent)
-              .entries
-              .where((e) => e.value)
-              .map((e) => e.key)
-              .join(',');
-          await db.transaction((txn) async {
-            await txn.update('devices', {'is_owner': 0, 'updated_at': now});
-            await txn.update(
-              'devices',
-              {'is_owner': 1, 'is_paired': 1, 'updated_at': now},
-              where: 'id = ?',
-              whereArgs: [cloudOwnerId],
-            );
-            await txn.insert(
-              'sync_meta',
-              {'key': 'workspaceMode', 'value': 'member'},
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
-            await txn.insert(
-              'sync_meta',
-              {'key': 'ownerDeviceId', 'value': cloudOwnerId},
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
-            await txn.insert(
-              'sync_meta',
-              {'key': 'demotedToAgentBy', 'value': cloudOwnerId},
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
-            await txn.insert(
-              'settings',
-              {'key': 'creatorDeviceId', 'value': cloudOwnerId},
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
-            await txn.update(
-              'users',
-              {
-                'role': 'agent',
-                'permissions': agentPermStr,
-                'active': 1,
-                'deleted_at': '',
-                'updated_at': now,
-              },
-              where: 'is_me = 1',
-            );
-          });
-          isOwnerDevice = false;
+      coIds.sort();
+      await db.insert(
+        'sync_meta',
+        {'key': 'coOwnerDeviceIds', 'value': coIds.join(',')},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (_) {}
+
+    // ══ (تمكين تعدد أجهزة المالك + منع التخفيض التلقائي إلى وكيل) ══
+    // يُحظر تخفيض أي جهاز أو تحويله تلقائياً إلى دور «وكيل» (agent)؛
+    // وإذا كان الجهاز متطابقاً مع حساب المالك الموثق تتطهر أي آثار تخفيض قديمة.
+    if (isAuthenticatedSameOwner && ourId.isNotEmpty) {
+      try {
+        await db.delete('sync_meta', where: "key = 'demotedToAgentBy'");
+        if (!isOwnerDevice) {
+          await db.insert(
+            'sync_meta',
+            {'key': 'workspaceMode', 'value': 'host'},
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          await db.insert(
+            'sync_meta',
+            {'key': 'ownerDeviceId', 'value': ourId},
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          await db.update(
+            'devices',
+            {'is_owner': 1, 'is_paired': 1, 'revoked_at': '', 'expelled_at': '', 'updated_at': now},
+            where: 'id = ?',
+            whereArgs: [ourId],
+          );
+          await db.update(
+            'devices',
+            {'is_owner': 0, 'updated_at': now},
+            where: 'id != ?',
+            whereArgs: [ourId],
+          );
           fixed++;
-        } catch (_) {}
-      }
+        }
+      } catch (_) {}
     }
 
     // ══ (2026-09-29 — قانون شاشة إدارة المجموعة: لا أشباح في السحابة) ══
@@ -5786,6 +6106,10 @@ class CloudJoin {
     required String deviceId,
     String workspaceId = 'default',
   }) async {
+    if (!await repo.isWorkspaceOwner()) {
+      throw const CloudJoinException(
+          'رفض طلبات الانضمام متاح لمالك المنشأة فقط.');
+    }
     final req =
         await _getJson(requestPath(backendUrl, workspaceId, deviceId));
     await _putJson(requestPath(backendUrl, workspaceId, deviceId), {
@@ -5793,5 +6117,138 @@ class CloudJoin {
       'status': 'rejected',
       'rejectedAt': DateTime.now().toIso8601String(),
     }, timeout: const Duration(seconds: 20));
+  }
+
+  /// الاكتشاف التلقائي لخروج العضو عند فتح شاشة الدخول بعد حذف البيانات أو
+  /// تسجيل الخروج وهو متصل بالإنترنت، وحسم خروجه وتحديث الروستر في السحابة.
+  ///
+  /// حماية صارمة لعملية الترحيل والترقية في «المحاسب v2»:
+  ///  - لا تُطبَّق إطلاقاً على المالك (`isOwner` أو `is_owner == 1`).
+  ///  - لا تُطبَّق على أجهزة أخرى بدون وسم المنتج الصريح (`app_product: almohaseb_v2`)
+  ///    إلا إذا كان هناك طلب خروج/مغادرة أو شاهد طرد صريح بالفعل.
+  static Future<bool> detectAndFinalizeClearedMemberLogout(
+    Repo repo, {
+    required String backendUrl,
+  }) async {
+    final url = backendUrl.trim();
+    if (url.isEmpty) return false;
+    try {
+      final fp = await DeviceRegistry.fingerprintKey(repo);
+      final rec = await DeviceRegistry.lookup(
+        backendUrl: url,
+        fingerprint: fp,
+      );
+      if (rec == null) return false;
+      // حماية المالك: المالك لا يُحسب خروجه التلقائي كعضو مطلقاً.
+      if (rec.isOwner) return false;
+
+      final wsId = rec.workspaceId.trim();
+      if (wsId.isEmpty || wsId == 'default') return false;
+
+      final localDevId = await ensureDeviceId(repo);
+      final targetDevId =
+          rec.deviceId.trim().isNotEmpty ? rec.deviceId.trim() : localDevId;
+      if (targetDevId.isEmpty) return false;
+
+      await FirebaseAuthRest.ensureScopedAnonymous(repo, wsId);
+      await FirebaseAuthRest.cloudIdToken();
+
+      final root = _root(url, wsId);
+      final base = url.replaceAll(RegExp(r'/+$'), '');
+      final enc = Uri.encodeComponent(targetDevId);
+
+      final checks = await Future.wait<Map<String, dynamic>?>([
+        _getJson('$root/roster/$enc.json').catchError((_) => null),
+        _getJson('$root/devices/$enc.json').catchError((_) => null),
+        _getJson('$root/joinRequests/$enc.json').catchError((_) => null),
+        _getJson('$root/evictions/$enc.json').catchError((_) => null),
+        _getJson('$root/logout_requests.json').catchError((_) => null),
+      ]);
+
+      final rosterEntry = checks[0];
+      final deviceEntry = checks[1];
+      final joinReq = checks[2];
+      final eviction = checks[3];
+      final logoutReqs = checks[4];
+
+      final remoteClaimsOwner = rosterEntry != null &&
+          (rosterEntry['is_owner'] == 1 ||
+              rosterEntry['is_owner'] == true ||
+              '${rosterEntry['is_owner'] ?? 0}' == '1' ||
+              '${rosterEntry['role'] ?? ''}' == 'owner');
+      if (remoteClaimsOwner) return false;
+
+      final matchingLogoutIds = <String>[];
+      var logoutIsPlus = false;
+      if (logoutReqs != null) {
+        for (final e in logoutReqs.entries) {
+          final v = e.value;
+          if (v is! Map) continue;
+          final d = '${v['deviceId'] ?? v['device_id'] ?? ''}'.trim();
+          if (d.toLowerCase() == targetDevId.toLowerCase() ||
+              d.toLowerCase() == localDevId.toLowerCase()) {
+            matchingLogoutIds.add(e.key);
+            if ('${v['app_product'] ?? ''}' == 'almohaseb_v2') {
+              logoutIsPlus = true;
+            }
+          }
+        }
+      }
+
+      final hasLeaveReq =
+          joinReq != null && '${joinReq['kind'] ?? ''}' == 'leave';
+      final hasEviction = eviction != null;
+      final hasExplicitLeaveSignal =
+          matchingLogoutIds.isNotEmpty || hasLeaveReq || hasEviction;
+
+      final isPlusTagged = rec.appProduct == 'almohaseb_v2' ||
+          logoutIsPlus ||
+          '${rosterEntry?['app_product'] ?? ''}' == 'almohaseb_v2' ||
+          '${deviceEntry?['app_product'] ?? ''}' == 'almohaseb_v2';
+
+      // إذا لم يكن هناك إشعار خروج صريح ولا وسم المنتج الصريح، نتوقف حفاظاً على عضوية الجهاز وبياناته.
+      if (!hasExplicitLeaveSignal && !isPlusTagged) {
+        return false;
+      }
+
+      // حسم طلبات الخروج المعلقة وتنظيف عقد العضو في السحابة وتحديث الروستر.
+      for (final reqId in matchingLogoutIds) {
+        try {
+          await _putJson(
+            '$root/logout_requests/${Uri.encodeComponent(reqId)}/status.json',
+            'approved',
+          );
+        } catch (_) {}
+      }
+      for (final delUrl in [
+        '$root/roster/$enc.json',
+        '$root/devices/$enc.json',
+        '$root/evictions/$enc.json',
+        '$root/joinRequests/$enc.json',
+        '$base/workspaces/_registry/device_index/${Uri.encodeComponent(fp)}.json',
+      ]) {
+        try {
+          await _delete(delUrl);
+        } catch (_) {}
+      }
+      await _deleteMatching(root, 'members', targetDevId);
+      if (localDevId.isNotEmpty && localDevId != targetDevId) {
+        final encLocal = Uri.encodeComponent(localDevId);
+        for (final delUrl in [
+          '$root/roster/$encLocal.json',
+          '$root/devices/$encLocal.json',
+          '$root/evictions/$encLocal.json',
+          '$root/joinRequests/$encLocal.json',
+        ]) {
+          try {
+            await _delete(delUrl);
+          } catch (_) {}
+        }
+        await _deleteMatching(root, 'members', localDevId);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 }

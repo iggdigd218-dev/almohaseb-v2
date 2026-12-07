@@ -22,7 +22,7 @@ import '../data/sync/google_auth_service.dart';
 import '../data/sync/subscription_guard.dart';
 import '../data/sync/workspace_service.dart';
 import '../data/update_service.dart';
-import 'profile_dialog.dart';
+import 'onboarding_screen.dart' show OnboardingScreen;
 import 'update_section.dart';
 import 'widgets.dart' show showSnack;
 
@@ -63,12 +63,12 @@ Future<void> showTrialWelcomeDialog(BuildContext context) async {
             ),
             const SizedBox(height: 10),
             const Text(
-              'استمتع بكافة المزايا كاملة مجاناً لمدة شهر كامل (30 يوماً):\n'
-              '☁️ مزامنة سحابية لحظية بين أجهزتك\n'
-              '👥 ربط أجهزة الفريق وإدارة الصلاحيات\n'
-              '💾 نسخ احتياطي سحابي آمن\n\n'
-              'العدّاد يُحتسب بتوقيت الخادم — يظهر الوقت المتبقي '
-              'أعلى الشاشة الرئيسية.',
+              'استمتع بكافة المزايا المحاسبية والسحابية مجاناً لمدة شهر كامل (30 يوماً) على جهاز واحد ضمن المنشأة:\n'
+              '🏷️ التصنيفات والبحث الشامل والتقارير المتقدمة\n'
+              '🔔 الإشعارات ورسائل التنبيه للعملاء\n'
+              '💾 نسخ احتياطي سحابي آمن واسترجاع مرن\n\n'
+              'ملاحظة: ربط أجهزة إضافية وموظفين متاح عند ترقية الاشتراك.\n'
+              'العدّاد يُحتسب بتوقيت الخادم ويظهر أعلى الشاشة الرئيسية.',
               style: TextStyle(fontSize: 13.5, height: 1.7),
               textAlign: TextAlign.center,
             ),
@@ -672,8 +672,8 @@ Future<void> showFeatureUpgradeSheet(
             expired
                 ? 'انتهت فترتك التجريبية — جدّد اشتراكك لاستعادة هذه الميزة. '
                     'بياناتك المحلية محفوظة كما هي.'
-                : 'هذه الميزة للمشتركين. سجّل الدخول بحساب Google لفتحها '
-                    'مع فترة تجريبية مجانية — بياناتك تبقى على جهازك.',
+                : 'الوضع المحلي المجاني يوفّر العمل الأساسي والنسخ الاحتياطي.\n'
+                    'سجّل الدخول بالبريد / Google للحصول تلقائياً على تجربة شهر (30 يوماً) لجهاز واحد بمعظم المزايا، أو فعّل الباقة المدفوعة لربط عدة أجهزة وموظفين.',
             style: TextStyle(
                 fontSize: 12.5, height: 1.6, color: AppColors.text2Of(ctx)),
             textAlign: TextAlign.center,
@@ -686,7 +686,7 @@ Future<void> showFeatureUpgradeSheet(
             },
             icon: const Icon(Icons.rocket_launch_outlined, size: 18),
             label: Text(
-                expired ? 'تجديد الاشتراك' : 'تفعيل الفترة التجريبية'),
+                expired ? 'تجديد الاشتراك' : 'تفاصيل التجربة والترقية'),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx),
@@ -1078,11 +1078,6 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
       final licenseKey = _licenseKey.isNotEmpty
           ? _licenseKey
           : generateLicenseKey(devId);
-      final syncOverrideFp = debugHardwareFingerprintOverride?.call();
-      final raw = syncOverrideFp ??
-          (await hardwareFingerprintRaw() ?? 'fallback:$devId');
-      final fp = SubscriptionGuard.fingerprintHash(raw);
-      final cachedWs = (cachedSt?['sync.workspaceId'] ?? '').trim();
 
       // حفظ البيانات وتسجيل الطلب في الخلفية أو تسلسلياً
       unawaited(() async {
@@ -1121,18 +1116,14 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
         } catch (_) {}
       }());
 
-      final wsForMsg =
-          (cachedWs.isNotEmpty && cachedWs != 'default') ? cachedWs : 'WS';
+      // رسالة قصيرة مطمئنة: تقتصر على البيانات الضرورية لإصدار التفعيل
+      // (اسم المنشأة + كود التفعيل الواحد). لا تُرسل بيانات تقنية مربكة
+      // (Device ID، بصمة التفعيل، معرف المنشأة، البريد، الهاتف) — فكلها
+      // مُسجلّة سلفاً في طلب التسجيل الخاطفي ولا حاجة لتكرارها للمستخدم.
       final msg =
           'مرحباً، أود طلب ترخيص وتفعيل اشتراك تطبيق المحاسب:\n'
           '🏢 اسم المنشأة: $storeName\n'
-          '👤 اسم العميل / المسؤول: $clientName\n'
-          '${email.isNotEmpty ? '📧 البريد الإلكتروني: $email\n' : ''}'
-          '📱 رقم الهاتف: $phone\n'
-          '🆔 معرف المنشأة: $wsForMsg\n'
-          '🔑 معرف الجهاز (Device ID): $devId\n'
-          '⚡ كود الترخيص: $licenseKey\n'
-          'بصمة التفعيل: $fp';
+          '⚡ كود التفعيل: $licenseKey';
 
       final ok = await launchActivationWhatsApp(msg);
       if (!ok) throw Exception('wa-launch-failed');
@@ -1339,9 +1330,12 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
                           backgroundColor: const Color(0xFFDC2626),
                           padding: const EdgeInsets.symmetric(vertical: 10),
                         ),
-                        onPressed: () async {
-                          await showAccountProfileDialog(context, ref);
-                          if (mounted) setState(() {});
+                        onPressed: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const OnboardingScreen(),
+                            ),
+                          );
                         },
                         icon: const Icon(Icons.login_rounded, size: 18),
                         label: const Text(
@@ -1696,6 +1690,36 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
             const Divider(height: 1),
             const SizedBox(height: 16),
 
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppColors.bgOf(context),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppColors.borderOf(context)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'مقارنة أوضاع الاستخدام:',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '• الاستخدام المحلي المجاني: تقييد الديون والعمليات اليومية والنسخ/الاستعادة محلياً وعلى Google Drive دون اشتراك.\n'
+                    '• التجربة التلقائية بالبريد (30 يوماً): فتح المزايا المتقدمة والنسخ السحابي لجهاز واحد ضمن المنشأة.\n'
+                    '• الباقات المدفوعة: تعدد الأجهزة، ربط الموظفين بصلاحيات محددة، والمزامنة الفورية المستمرة.',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.55,
+                      color: AppColors.text2Of(context),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
             const Text('✨ المزايا المفتوحة بالاشتراك:',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
             const SizedBox(height: 8),
@@ -1750,16 +1774,30 @@ class FeatureGate extends ConsumerWidget {
     BuildContext context, {
     required String featureName,
     required String description,
+    bool localUnregistered = false,
   }) async {
     Sfx.warning();
+    // (توضيح للوضع المحلي) مستخدم الوضع المحلي المستقل (`status == 'none'`)
+    // لم يربط حسابه بالسحابة، فتكون الميزة مقفلة حتى **تفعيل** الاشتراك
+    // (تسجيل للحصول على التجربة المجانية) أو **اشتراك** مدفوع. نحافظ على
+    // مبدأ التقييد نفسه (البوابة لا تُفتح) ونوضّح السبب فقط.
+    final isLocal = localUnregistered;
     final buy = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         icon: const Icon(Icons.lock_outline,
             color: Color(0xFF7C3AED), size: 42),
-        title: Text('«$featureName» ميزة مدفوعة'),
-        content: Text('$description\n\nفعّل اشتراكك لفتحها فوراً — '
-            'بياناتك الحالية تبقى كما هي دون أي مسح.'),
+        title: Text(isLocal
+            ? '«$featureName» تتطلب تفعيل اشتراك'
+            : '«$featureName» ميزة مدفوعة'),
+        content: Text(isLocal
+            ? '$description\n\n'
+                'هذه الميزة تتطلب تفعيل الاشتراك: سجّل حسابك لتفعيل '
+                'التجربة المجانية (30 يوماً)، أو اشترك لفتحها فوراً — '
+                'بياناتك الحالية تبقى كما هي دون أي مسح.'
+            : '$description\n\n'
+                'فعّل اشتراكك لفتحها فوراً — '
+                'بياناتك الحالية تبقى كما هي دون أي مسح.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -1810,7 +1848,10 @@ class FeatureGate extends ConsumerWidget {
             child: InkWell(
               borderRadius: BorderRadius.circular(14),
               onTap: () => showLockedNotice(context,
-                  featureName: featureName, description: description),
+                  featureName: featureName,
+                  description: description,
+                  localUnregistered:
+                      SubscriptionGuard.lastState.status == 'none'),
               child: Align(
                 alignment: Alignment.topLeft,
                 child: Container(
@@ -1898,7 +1939,9 @@ Future<bool> ensureFeatureUnlocked(
   if (ok) return true;
   if (context.mounted) {
     await FeatureGate.showLockedNotice(context,
-        featureName: featureName, description: description);
+        featureName: featureName,
+        description: description,
+        localUnregistered: SubscriptionGuard.lastState.status == 'none');
   }
   return false;
 }

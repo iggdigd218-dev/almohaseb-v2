@@ -67,7 +67,7 @@ class DeviceCard extends StatelessWidget {
         DateTime.now().difference(lastSeenDt) > const Duration(days: 30);
     final cloudOnline = lastSeenDt != null &&
         DateTime.now().difference(lastSeenDt) < const Duration(minutes: 5);
-    final role = isOwnerDevice
+    final role = isOwnerRow
         ? UserRole.admin
         : (userRole == null || userRole.isEmpty
             ? null
@@ -145,6 +145,7 @@ class DeviceCard extends StatelessWidget {
 
     final metadataItems = <Widget>[
       _smallLabel(
+        context,
         context.tr('البصمة'),
         (data['id'] as String? ?? '').length > 10
             ? (data['id'] as String).substring(0, 10)
@@ -152,6 +153,7 @@ class DeviceCard extends StatelessWidget {
       ),
       if (lastSeen.isNotEmpty)
         _smallLabel(
+          context,
           context.tr('آخر ظهور'),
           safeParseNullableDateTime(lastSeen) == null
               ? lastSeen
@@ -159,6 +161,7 @@ class DeviceCard extends StatelessWidget {
         ),
       if ('${data['last_sync_at'] ?? ''}'.isNotEmpty)
         _smallLabel(
+          context,
           context.tr('آخر مزامنة ☁️'),
           safeParseNullableDateTime(data['last_sync_at']) == null
               ? '${data['last_sync_at']}'
@@ -221,11 +224,11 @@ class DeviceCard extends StatelessWidget {
                 children: [
                   for (var i = 0; i < metadataItems.length; i++) ...[
                     if (i > 0)
-                      const Text(
+                      Text(
                         '•',
                         style: TextStyle(
                           fontSize: 11,
-                          color: Colors.black38,
+                          color: AppColors.text3Of(context),
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -236,7 +239,7 @@ class DeviceCard extends StatelessWidget {
               const SizedBox(height: 8),
               Row(
                 children: [
-                  if (!isSelf && !isOwnerDevice && canManageMembers && onPermissions != null)
+                  if (!isSelf && !isOwnerRow && canManageMembers && onPermissions != null)
                     Expanded(
                       child: OutlinedButton.icon(
                         style: OutlinedButton.styleFrom(
@@ -304,7 +307,12 @@ class DeviceCard extends StatelessWidget {
       ));
     }
 
-    if (!expelled && !isSelf && canManageMembers && onPermissions != null) {
+    final isOwnerRow = ((data['is_owner'] as int?) ?? 0) == 1 || isOwnerDevice;
+    if (!expelled &&
+        !isSelf &&
+        !isOwnerRow &&
+        canManageMembers &&
+        onPermissions != null) {
       add('perms', Icons.verified_user_outlined, Colors.teal,
           context.tr('إدارة صلاحيات الجهاز'),
           enabled: !inactive);
@@ -314,7 +322,7 @@ class DeviceCard extends StatelessWidget {
           context.tr('تعديل اسم العضو'),
           enabled: !inactive);
     }
-    if (!expelled) {
+    if (!expelled && !isOwnerRow) {
       if (revoked) {
         add('restore', Icons.verified_user_outlined, Colors.green,
             context.tr('إعادة السماح (إلغاء الحظر)'),
@@ -324,15 +332,20 @@ class DeviceCard extends StatelessWidget {
             enabled: !isSelf);
       }
     }
-    if (!expelled && !isSelf && canManageMembers && onCloudLink != null && revoked) {
+    if (!expelled &&
+        !isSelf &&
+        !isOwnerRow &&
+        canManageMembers &&
+        onCloudLink != null &&
+        revoked) {
       add('cloudlink', Icons.cloud_sync_outlined, const Color(0xFF0EA5E9),
           context.tr('ربط العضو عبر السحابة'));
     }
-    if (!expelled && !isSelf && !isOwnerDevice) {
+    if (!expelled && !isSelf && !isOwnerRow) {
       add('expel', Icons.person_remove, Colors.red,
           context.tr('إزالة من المجموعة'));
     }
-    if (!isSelf && !isOwnerDevice && canManageMembers && onPurge != null) {
+    if (!isSelf && !isOwnerRow && canManageMembers && onPurge != null) {
       if (items.isNotEmpty) items.add(const PopupMenuDivider());
       add('purge', Icons.delete_forever, Colors.red.shade700,
           context.tr('حذف نهائي من السجل'));
@@ -373,10 +386,13 @@ class DeviceCard extends StatelessWidget {
         _ => Icons.devices,
       };
 
-  Widget _smallLabel(String k, String v) => RichText(
+  Widget _smallLabel(BuildContext context, String k, String v) => RichText(
         text: TextSpan(
-          style:
-              const TextStyle(fontSize: 11, color: Colors.black54, height: 1.4),
+          style: TextStyle(
+            fontSize: 11,
+            color: AppColors.text2Of(context),
+            height: 1.4,
+          ),
           children: [
             TextSpan(
               text: '$k: ',
@@ -434,6 +450,20 @@ Future<void> showDevicePermissionsDialog(
   WidgetRef ref,
   Map<String, Object?> device,
 ) async {
+  final repo = ref.read(repoProvider);
+  final devId = '${device['id'] ?? ''}'.trim();
+  final coOwners = await repo.coOwnerDeviceIds();
+  if (!context.mounted) return;
+  if (((device['is_owner'] as int?) ?? 0) == 1 ||
+      devId == repo.deviceId ||
+      coOwners.contains(devId)) {
+    showSnack(
+      context,
+      context.tr('لا يمكن خفض رتبة جهاز المالك أو وضعه كوكيل.'),
+      error: true,
+    );
+    return;
+  }
   final users = ref.read(usersProvider).valueOrNull ?? const <AppUser>[];
   final uid = device['user_id'] as int?;
   AppUser? current;
@@ -460,7 +490,6 @@ Future<void> showDevicePermissionsDialog(
     else
       ...defaultPerms(role).entries.where((e) => e.value).map((e) => e.key),
   };
-  final repo = ref.read(repoProvider);
   final engine = ref.read(syncEngineProvider);
 
   await showDialog<void>(
@@ -513,7 +542,7 @@ Future<void> showDevicePermissionsDialog(
                       padding: const EdgeInsets.only(top: 8),
                       child: Text(
                         ctx.tr(
-                          '🛡️ الوكيل يقوم بعمل المدير أثناء غيابه — يملك كل الصلاحيات، ويمكنك تعديلها بدقة أدناه.',
+                          '🛡️ الوكيل يملك الصلاحيات التشغيلية والتقارير أثناء غياب المدير، بدون إدارة الأجهزة أو الدعوات (محصورة بالمالك).',
                         ),
                         style: TextStyle(
                           fontSize: 12,
@@ -529,19 +558,20 @@ Future<void> showDevicePermissionsDialog(
                   ),
                   const SizedBox(height: 4),
                   for (final p in kPerms)
-                    CheckboxListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      value: perms.contains(p.key),
-                      title: Text(ctx.tr(p.label)),
-                      onChanged: (v) => setDlg(() {
-                        if (v == true) {
-                          perms.add(p.key);
-                        } else {
-                          perms.remove(p.key);
-                        }
-                      }),
-                    ),
+                    if (p.key != 'manage_users')
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        value: perms.contains(p.key),
+                        title: Text(ctx.tr(p.label)),
+                        onChanged: (v) => setDlg(() {
+                          if (v == true) {
+                            perms.add(p.key);
+                          } else {
+                            perms.remove(p.key);
+                          }
+                        }),
+                      ),
                 ],
               ),
             ),

@@ -16,8 +16,6 @@ import '../data/providers.dart';
 import '../data/repository.dart'
     show ParentAccountNotFoundException;
 import '../data/pos_cart.dart';
-import '../data/sync/catalog_recovery_service.dart';
-import '../data/sync/google_auth_service.dart';
 import '../data/sync/subscription_guard.dart';
 import '../data/sync/sync_engine.dart';
 import 'trial_ui.dart' show ensureFeatureUnlocked;
@@ -43,8 +41,9 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
   List<LocalBackupEntry> _localBackups = const [];
   String _workspaceId = '';
   String _storeName = '';
+  String _backupLocationLabel = '';
 
-  /// بريد الحساب من الجلسة **الموحّدة** (قسم «حساب المؤسسة»).
+  /// بريد حساب Google المخصص للنسخ الاحتياطي على Drive فقط (معزول عن بريد المنشأة).
   String? _accountEmail;
 
   final GoogleDriveService _drive = GoogleDriveService.instance;
@@ -99,6 +98,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     String? accountEmail;
     String wsId = '';
     String storeName = '';
+    String backupLocationLabel = '';
     List<LocalBackupEntry> localBackups = const [];
     try {
       final repo = ref.read(repoProvider);
@@ -111,60 +111,26 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       if (mounted && _liveSyncActive != liveSync) {
         setState(() => _liveSyncActive = liveSync);
       }
-      final wsMode = await repo.workspaceMode();
       final stAll = await repo.settings();
       storeName = (stAll['businessName'] ?? '').trim();
       localBackups = await BackupEngine.listLocalBackups(repo);
-      final isLocalStandalone = wsMode == 'standalone' &&
-          (stAll['cloudWorkspaceProvisioned'] ?? '') != '1' &&
-          (stAll['account.email'] ?? '').trim().isEmpty;
-      final settingEmail = isLocalStandalone
-          ? (stAll['drive.backup_email'] ?? '').trim()
-          : ((stAll['account.email']) ??
-                  (stAll['email']) ??
-                  (stAll['drive.backup_email']) ??
-                  '')
-              .trim();
-      String dbEmail = '';
-      if (!isLocalStandalone) {
-        final db = await repo.database;
-        final authService = GoogleAuthService(db);
-        var dbUser = await authService.currentUserFromDb();
-        final silentUser = await authService.signInSilently();
-        dbUser = silentUser ?? dbUser;
-        dbEmail = dbUser?.email.trim() ?? '';
-      }
-      final resolvedEmail = [
-        settingEmail,
-        dbEmail,
-      ].firstWhere((e) => e.isNotEmpty && e.contains('@'), orElse: () => '');
-      if (resolvedEmail.isNotEmpty) {
-        accountEmail = resolvedEmail;
-        await repo.setSetting('drive.backup_email', resolvedEmail);
-        if (settingEmail.isEmpty && !isLocalStandalone) {
-          await repo.setSetting('account.email', resolvedEmail);
-          await repo.setSetting('email', resolvedEmail);
-        }
+      backupLocationLabel =
+          await BackupEngine.describeActiveBackupLocation(repo);
+
+      // عزل تام: لا يقرأ أو يكتب قسم Google Drive أي قيمة في account.email أو email.
+      final driveEmail = (stAll['drive.backup_email'] ?? '').trim();
+      if (driveEmail.isNotEmpty && driveEmail.contains('@')) {
+        accountEmail = driveEmail;
       }
     } catch (_) {}
     try {
       account = await _drive.restoreSession();
       if (account != null) {
-        if ((accountEmail == null || accountEmail.isEmpty) &&
-            account.email.trim().isNotEmpty) {
+        if (account.email.trim().isNotEmpty) {
           accountEmail = account.email.trim();
           try {
             final repo = ref.read(repoProvider);
-            final wsMode = await repo.workspaceMode();
-            final stAll = await repo.settings();
-            final isLocalStandalone = wsMode == 'standalone' &&
-                (stAll['cloudWorkspaceProvisioned'] ?? '') != '1' &&
-                (stAll['account.email'] ?? '').trim().isEmpty;
             await repo.setSetting('drive.backup_email', accountEmail);
-            if (!isLocalStandalone) {
-              await repo.setSetting('account.email', accountEmail);
-              await repo.setSetting('email', accountEmail);
-            }
           } catch (_) {}
         }
         try {
@@ -185,6 +151,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       _liveSyncActive = liveSync;
       _workspaceId = wsId;
       _storeName = storeName;
+      _backupLocationLabel = backupLocationLabel;
       _localBackups = localBackups;
       _cloudLoading = false;
     });
@@ -301,8 +268,18 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       return;
     }
 
+    final wsMode = await repo.workspaceMode();
+    final stAll = await repo.settings();
+    final bool isStandaloneLocal = wsMode == 'standalone' &&
+        (stAll['cloudWorkspaceProvisioned'] ?? '') != '1' &&
+        (stAll['account.email'] ?? '').trim().isEmpty;
+
     // 1. فك ضغط الأرشيف مؤقتاً وقراءة manifest.json والتحقق من هوية المنشأة والتواريخ
-    final inspection = await BackupEngine.inspectPackage(archiveFile, repo);
+    final inspection = await BackupEngine.inspectPackage(
+      archiveFile,
+      repo,
+      allowCrossWorkspace: isStandaloneLocal,
+    );
     try {
       String? explicitConfirmation;
       if (inspection.isOlderThanLocal) {
@@ -345,7 +322,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
         repo: repo,
         syncEngine: syncEngine,
         explicitConfirmationText: explicitConfirmation,
-        allowCrossWorkspace: false,
+        allowCrossWorkspace: isStandaloneLocal,
       );
 
       await _resyncGroupAfterRestore();
@@ -369,30 +346,60 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
     }
   }
 
-  Future<void> _restoreLocal() async {
+  Future<File?> _pickExternalBackupFile() async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.any,
+      withData: true,
+    );
+    if (res == null) return null;
+    return _materializePickedFile(res.files.single);
+  }
+
+  Future<void> _openLocalRestoreSheet({bool browseOnly = false}) async {
     final repo = ref.read(repoProvider);
     final syncEngine = _tryReadSyncEngine();
-    if ((syncEngine?.isCloudSyncActive ?? false) ||
-        await BackupEngine.isLiveCloudSyncActive(repo, syncEngine: syncEngine)) {
-      if (mounted) {
-        showSnack(
-          context,
-          BackupEngine.syncActiveRestoreDisabledMessage,
-          error: true,
-        );
-      }
+    final isSyncing = (syncEngine?.isCloudSyncActive ?? false) ||
+        await BackupEngine.isLiveCloudSyncActive(repo, syncEngine: syncEngine);
+    final refreshed = await BackupEngine.listLocalBackups(repo);
+    final locationLabel = _backupLocationLabel.isNotEmpty
+        ? _backupLocationLabel
+        : await BackupEngine.describeActiveBackupLocation(repo);
+    if (mounted) {
+      setState(() {
+        _localBackups = refreshed;
+        _backupLocationLabel = locationLabel;
+      });
+    }
+    if (!mounted) return;
+
+    final restoreAllowed = !browseOnly && !isSyncing;
+    final selectedFile = await showModalBottomSheet<File?>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => _LocalBackupsSheet(
+        entries: refreshed,
+        locationLabel: locationLabel,
+        restoreAllowed: restoreAllowed,
+        onPickExternalFile: _pickExternalBackupFile,
+      ),
+    );
+    if (selectedFile == null || !mounted) return;
+
+    if (!restoreAllowed) {
+      showSnack(
+        context,
+        BackupEngine.syncActiveRestoreDisabledMessage,
+        error: true,
+      );
       return;
     }
 
     setState(() => _busy = true);
     try {
-      final res = await FilePicker.platform.pickFiles(
-        type: FileType.any,
-        withData: true,
-      );
-      if (res == null) return;
-      final file = await _materializePickedFile(res.files.single);
-      await _inspectAndExecuteRestore(file);
+      await _inspectAndExecuteRestore(selectedFile);
+      final latest = await BackupEngine.listLocalBackups(repo);
+      if (mounted) setState(() => _localBackups = latest);
     } catch (e) {
       if (mounted) showSnack(context, 'تعذّرت الاستعادة: $e', error: true);
     } finally {
@@ -510,20 +517,12 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
   }
 
   /// فتح نافذة استعراض نسخ Google Drive المدمجة (Drive Backup Picker).
+  /// يسمح بالاستعراض والمشاركة في جميع الحالات، بينما يتطلب تنفيذ الاستعادة إيقاف المزامنة النشطة.
   Future<void> _openDriveBackupPicker() async {
     final repo = ref.read(repoProvider);
     final syncEngine = _tryReadSyncEngine();
-    if ((syncEngine?.isCloudSyncActive ?? false) ||
-        await BackupEngine.isLiveCloudSyncActive(repo, syncEngine: syncEngine)) {
-      if (mounted) {
-        showSnack(
-          context,
-          BackupEngine.syncActiveRestoreDisabledMessage,
-          error: true,
-        );
-      }
-      return;
-    }
+    final isSyncing = (syncEngine?.isCloudSyncActive ?? false) ||
+        await BackupEngine.isLiveCloudSyncActive(repo, syncEngine: syncEngine);
 
     final account = await _ensureGoogleAccount();
     if (account == null && _drive.debugListBackupsOverride == null) {
@@ -546,8 +545,28 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       context,
       driveService: _drive,
       workspaceId: wsId,
+      restoreAllowed: !isSyncing,
     );
     if (selectedFile == null || !mounted) return;
+
+    if (isSyncing) {
+      showSnack(
+        context,
+        BackupEngine.syncActiveRestoreDisabledMessage,
+        error: true,
+      );
+      return;
+    }
+
+    if (!await ensureFeatureUnlocked(
+      context,
+      ref,
+      featureKey: 'restore',
+      featureName: 'الاستعادة من Google Drive',
+      description: 'استرجع نسختك المحفوظة في Google Drive متى احتجتها.',
+    )) {
+      return;
+    }
 
     setState(() => _busy = true);
     try {
@@ -578,52 +597,6 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
       }
     } catch (e) {
       if (mounted) showSnack(context, 'تعذّر تصدير النسخة: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _handleRestoreCatalogFromBackup() async {
-    setState(() => _busy = true);
-    try {
-      final res = await FilePicker.platform.pickFiles(
-        type: FileType.any,
-        withData: true,
-      );
-      if (res == null || !mounted) return;
-      final file = await _materializePickedFile(res.files.single);
-      if (!mounted) return;
-      final ok = await confirmDialog(
-        context,
-        title: 'استرجاع كتالوج الأصناف فقط من نسخة',
-        message:
-            'سيتم حفظ لقطة أمان احترازية ثم استيراد الأقسام والفئات والأصناف '
-            'المفقودة أو المعدلة من النسخة المختارة، مع الحفاظ التام على جميع '
-            'الفواتير والحسابات والكميات الحية المسجلة بعد الانضمام.\n\nهل تريد المتابعة؟',
-        confirmText: 'استرجاع الكتالوج',
-      );
-      if (!ok || !mounted) return;
-      final repo = ref.read(repoProvider);
-      final engine = _tryReadSyncEngine();
-      final result = await CatalogRecoveryService.restoreCatalogFromBackup(
-        repo,
-        file,
-        engine: engine,
-      );
-      if (result.queuedSyncOps > 0) {
-        engine?.notifyNewOperation();
-      }
-      if (mounted) {
-        bump(ref);
-        showSnack(
-          context,
-          'تم استرجاع كتالوج الأصناف (${result.restoredItems} صنف، ${result.restoredCategories} فئة، ${result.restoredSections} قسم) دون المساس بالفواتير ✅',
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        showSnack(context, 'تعذّر استرجاع كتالوج الأصناف: $e', error: true);
-      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -738,7 +711,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                                   description:
                                       'استرجع بياناتك من أي نسخة احتياطية أو ادمج قواعد البيانات بأمان.',
                                 )) {
-                                  await _restoreLocal();
+                                  await _openLocalRestoreSheet();
                                 }
                               },
                         child: const Row(
@@ -756,165 +729,107 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                 ),
                 if (restoreDisabledBySync) ...[
                   const SizedBox(height: 10),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFEF3C7),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: const Color(0xFFF59E0B).withValues(alpha: 0.5),
-                      ),
-                    ),
-                    child: const Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Icon(
-                          Icons.sync_lock_rounded,
-                          color: Color(0xFFB45309),
-                          size: 18,
+                  Builder(builder: (context) {
+                    final isDark = Theme.of(context).brightness == Brightness.dark;
+                    return Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppColors.accentSoftOf(context),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: AppColors.accentOf(context).withValues(alpha: 0.5),
                         ),
-                        SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            BackupEngine.syncActiveRestoreDisabledMessage,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              height: 1.5,
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFF92400E),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.sync_lock_rounded,
+                            color: isDark
+                                ? AppColors.dAccent
+                                : const Color(0xFFB45309),
+                            size: 18,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              BackupEngine.syncActiveRestoreDisabledMessage,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                height: 1.5,
+                                fontWeight: FontWeight.w600,
+                                color: isDark
+                                    ? AppColors.dText
+                                    : const Color(0xFF92400E),
+                              ),
                             ),
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
+                        ],
+                      ),
+                    );
+                  }),
                 ],
                 if (_busy) ...[
                   const SizedBox(height: 12),
                   const LinearProgressIndicator(),
                 ],
-                if (_localBackups.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  const Divider(height: 1),
-                  const SizedBox(height: 10),
-                  Row(
+                const SizedBox(height: 12),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context)
+                        .colorScheme
+                        .surfaceContainerHighest
+                        .withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: AppColors.borderOf(context)),
+                  ),
+                  child: Row(
                     children: [
-                      Icon(Icons.folder_copy_outlined,
-                          size: 18, color: AppColors.primaryOf(context)),
-                      const SizedBox(width: 6),
-                      const Expanded(
-                        child: Text(
-                          'النسخ المحلية المحفوظة للمنشأة (10 يدوية / 5 تلقائية)',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w800,
-                          ),
+                      Icon(
+                        Icons.folder_copy_outlined,
+                        size: 18,
+                        color: AppColors.primaryOf(context),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'النسخ المحلية المحفوظة: ${_localBackups.length}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            if (_backupLocationLabel.isNotEmpty)
+                              Text(
+                                _backupLocationLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  color: AppColors.text3Of(context),
+                                ),
+                              ),
+                          ],
                         ),
+                      ),
+                      TextButton.icon(
+                        onPressed: _busy
+                            ? null
+                            : () => _openLocalRestoreSheet(
+                                  browseOnly: restoreDisabledBySync,
+                                ),
+                        icon: const Icon(Icons.folder_open_rounded, size: 17),
+                        label: const Text('استعراض'),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  for (final entry in _localBackups.take(6))
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 6),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context)
-                            .colorScheme
-                            .surfaceContainerHighest
-                            .withValues(alpha: 0.45),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                            color: AppColors.borderOf(context)),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            entry.kind == 'safety'
-                                ? Icons.health_and_safety_outlined
-                                : (entry.kind == 'auto'
-                                    ? Icons.schedule_rounded
-                                    : Icons.archive_outlined),
-                            size: 18,
-                            color: entry.kind == 'safety'
-                                ? const Color(0xFFD97706)
-                                : AppColors.primaryOf(context),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  entry.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                Text(
-                                  '${entry.kind == 'safety' ? 'لقطة أمان' : (entry.kind == 'auto' ? 'تلقائي' : 'يدوي')} • ${Fmt.dateTime(entry.modifiedTime)}${entry.sizeLabel.isNotEmpty ? ' • ${entry.sizeLabel}' : ''}',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: AppColors.text3Of(context),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: 'مشاركة',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: _busy
-                                ? null
-                                : () => Share.shareXFiles([
-                                      XFile(entry.file.path),
-                                    ], subject: entry.name),
-                            icon: const Icon(Icons.share_outlined, size: 18),
-                          ),
-                          IconButton(
-                            tooltip: 'استعادة هذه النسخة',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: (_busy || restoreDisabledBySync)
-                                ? null
-                                : () async {
-                                    if (await ensureFeatureUnlocked(
-                                      context,
-                                      ref,
-                                      featureKey: 'restore',
-                                      featureName: 'نقاط الاسترجاع',
-                                      description:
-                                          'استرجع بياناتك من أي نسخة احتياطية بأمان.',
-                                    )) {
-                                      setState(() => _busy = true);
-                                      try {
-                                        await _inspectAndExecuteRestore(
-                                            entry.file);
-                                      } catch (e) {
-                                        if (mounted) {
-                                          showSnack(
-                                            context,
-                                            'تعذّرت الاستعادة: $e',
-                                            error: true,
-                                          );
-                                        }
-                                      } finally {
-                                        if (mounted) {
-                                          setState(() => _busy = false);
-                                        }
-                                      }
-                                    }
-                                  },
-                            icon: const Icon(Icons.restore_rounded, size: 19),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
+                ),
               ],
             ),
           ),
@@ -943,7 +858,7 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                     leading: Icon(Icons.add_to_drive_rounded),
                     title: Text('اختيار حساب Google للنسخ الاحتياطي على Drive'),
                     subtitle: Text(
-                      'اختر حساب Google مباشرة من هنا لحفظ نسخك الاحتياطية واستعادتها من Google Drive (يعمل مع الاستخدام المحلي المستقل والحساب السحابي).',
+                      'اختر حساب Google خاصاً بالنسخ الاحتياطي على Drive (منفصل تماماً عن بريد المنشأة أو العمل المحلي).',
                     ),
                   ),
                   SizedBox(
@@ -1021,22 +936,13 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: (_busy || restoreDisabledBySync)
-                              ? null
-                              : () async {
-                                  if (await ensureFeatureUnlocked(
-                                    context,
-                                    ref,
-                                    featureKey: 'restore',
-                                    featureName: 'الاستعادة من Google Drive',
-                                    description:
-                                        'استرجع نسختك المحفوظة في Google Drive متى احتجتها.',
-                                  )) {
-                                    await _openDriveBackupPicker();
-                                  }
-                                },
+                          onPressed: _busy ? null : _openDriveBackupPicker,
                           icon: const Icon(Icons.cloud_download_outlined),
-                          label: const Text('استعراض واستعادة'),
+                          label: Text(
+                            restoreDisabledBySync
+                                ? 'استعراض النسخ'
+                                : 'استعراض واستعادة',
+                          ),
                         ),
                       ),
                     ],
@@ -1070,61 +976,6 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
           ),
         ),
         const SizedBox(height: 20),
-        if (wsOwner || wsMode == 'standalone') ...[
-          const SectionTitle('استرجاع كتالوج الأصناف من نسخة احتياطية'),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        Icons.inventory_2_outlined,
-                        color: AppColors.primaryOf(context),
-                      ),
-                      const SizedBox(width: 10),
-                      const Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'استيراد كتالوج الأصناف من نسخة (.nexora / .db)',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 13.5,
-                              ),
-                            ),
-                            SizedBox(height: 4),
-                            Text(
-                              'أداة جراحية لاستيراد الأقسام والفئات والأصناف من نسخة مختارة دون المساس بالفواتير أو الكميات الحية للأصناف النشطة.',
-                              style: TextStyle(fontSize: 12),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed:
-                          _busy ? null : _handleRestoreCatalogFromBackup,
-                      icon: const Icon(Icons.restore_page_outlined),
-                      label: const Text(
-                        'استرجاع كتالوج الأصناف فقط من نسخة (.nexora / .db)',
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 20),
-        ],
         SectionTitle(
           'سلة المهملات',
           actionLabel: 'تفريغ',
@@ -1230,6 +1081,291 @@ class _BackupScreenState extends ConsumerState<BackupScreen> {
   }
 }
 
+/// نافذة النسخ المحلية المحفوظة + زر استيراد ملف خارجي (+).
+class _LocalBackupsSheet extends StatefulWidget {
+  final List<LocalBackupEntry> entries;
+  final String locationLabel;
+  final bool restoreAllowed;
+  final Future<File?> Function() onPickExternalFile;
+
+  const _LocalBackupsSheet({
+    required this.entries,
+    required this.locationLabel,
+    required this.restoreAllowed,
+    required this.onPickExternalFile,
+  });
+
+  @override
+  State<_LocalBackupsSheet> createState() => _LocalBackupsSheetState();
+}
+
+class _LocalBackupsSheetState extends State<_LocalBackupsSheet> {
+  bool _picking = false;
+
+  Future<void> _pickExternal() async {
+    if (_picking) return;
+    setState(() => _picking = true);
+    try {
+      final f = await widget.onPickExternalFile();
+      if (!mounted) return;
+      if (f != null) {
+        Navigator.of(context).pop(f);
+      } else {
+        setState(() => _picking = false);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _picking = false);
+      showSnack(context, 'تعذّر قراءة الملف المختار: $e', error: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maxH = MediaQuery.of(context).size.height * 0.78;
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxH),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.folder_copy_rounded,
+                      color: AppColors.primaryOf(context)),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'استعادة من النسخ المحلية',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  if (widget.restoreAllowed)
+                    IconButton(
+                      tooltip: 'استيراد ملف خارجي (+)',
+                      onPressed: _picking ? null : _pickExternal,
+                      icon: _picking
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.add_circle_outline_rounded,
+                              size: 24),
+                    ),
+                ],
+              ),
+              if (widget.locationLabel.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  'مجلد الحفظ: ${widget.locationLabel}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: AppColors.text3Of(context),
+                  ),
+                ),
+              ],
+              if (!widget.restoreAllowed) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppColors.accentSoftOf(context),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: AppColors.accentOf(context).withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: Text(
+                    'المزامنة السحابية نشطة حالياً — يمكنك مشاركة النسخ المحفوظة، بينما تتطلب الاستعادة إيقاف المزامنة أو العمل دون اتصال.',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.45,
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? AppColors.dText
+                          : const Color(0xFF92400E),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              if (widget.entries.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const EmptyState(
+                        icon: Icons.archive_outlined,
+                        title: 'لا توجد نسخ محلية محفوظة',
+                        message:
+                            'يمكنك إنشاء نسخة احتياطية جديدة أو الضغط على (+) لاستيراد ملف (.nexora / .db) من الجهاز.',
+                      ),
+                      if (widget.restoreAllowed) ...[
+                        const SizedBox(height: 12),
+                        FilledButton.icon(
+                          onPressed: _picking ? null : _pickExternal,
+                          icon: const Icon(Icons.add_rounded),
+                          label: const Text('اختيار ملف من الجهاز'),
+                        ),
+                      ],
+                    ],
+                  ),
+                )
+              else
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: widget.entries.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (ctx, i) {
+                      final entry = widget.entries[i];
+                      final isSafety = entry.kind == 'safety';
+                      final isAuto = entry.kind == 'auto';
+                      return Card(
+                        margin: EdgeInsets.zero,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(color: AppColors.borderOf(context)),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 38,
+                                height: 38,
+                                decoration: BoxDecoration(
+                                  color: (isSafety
+                                          ? const Color(0xFFD97706)
+                                          : AppColors.primaryOf(context))
+                                      .withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Icon(
+                                  isSafety
+                                      ? Icons.health_and_safety_outlined
+                                      : (isAuto
+                                          ? Icons.schedule_rounded
+                                          : Icons.archive_outlined),
+                                  size: 20,
+                                  color: isSafety
+                                      ? const Color(0xFFD97706)
+                                      : AppColors.primaryOf(context),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            entry.displayTypeLabel,
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                          ),
+                                        ),
+                                        if (entry.isInPublicFolder) ...[
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF16A34A)
+                                                  .withValues(alpha: 0.12),
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
+                                            ),
+                                            child: const Text(
+                                              'مجلد عام',
+                                              style: TextStyle(
+                                                fontSize: 9.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: Color(0xFF15803D),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${entry.displayDateTime}${entry.sizeLabel.isNotEmpty ? ' • ${entry.sizeLabel}' : ''}',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: AppColors.text2Of(context),
+                                      ),
+                                    ),
+                                    Text(
+                                      entry.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        color: AppColors.text3Of(context),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'مشاركة',
+                                onPressed: () => Share.shareXFiles([
+                                  XFile(entry.file.path),
+                                ], subject: entry.name),
+                                icon:
+                                    const Icon(Icons.share_outlined, size: 19),
+                              ),
+                              IconButton(
+                                tooltip: widget.restoreAllowed
+                                    ? 'استعادة هذه النسخة'
+                                    : 'الاستعادة مقيدة أثناء المزامنة',
+                                onPressed: widget.restoreAllowed
+                                    ? () =>
+                                        Navigator.of(context).pop(entry.file)
+                                    : null,
+                                icon: Icon(
+                                  Icons.restore_rounded,
+                                  size: 20,
+                                  color: widget.restoreAllowed
+                                      ? AppColors.primaryOf(context)
+                                      : AppColors.text3Of(context),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// نافذة استعراض نسخ Google Drive المدمجة (Drive Backup Picker).
 /// تعرض قائمة النسخ المطابقة لبادئة التطبيق مع شريط بحث علوي للفلترة اللحظية،
 /// وحجم كل ملف، وأيقونة مشاركة سريعة، وإمكانية الضغط على أي نسخة لتنزيلها واستعادتها.
@@ -1237,12 +1373,14 @@ Future<File?> showDriveBackupPickerDialog(
   BuildContext context, {
   GoogleDriveService? driveService,
   String? workspaceId,
+  bool restoreAllowed = true,
 }) {
   return showDialog<File?>(
     context: context,
     builder: (_) => DriveBackupPickerDialog(
       driveService: driveService ?? GoogleDriveService.instance,
       workspaceId: workspaceId,
+      restoreAllowed: restoreAllowed,
     ),
   );
 }
@@ -1250,10 +1388,12 @@ Future<File?> showDriveBackupPickerDialog(
 class DriveBackupPickerDialog extends StatefulWidget {
   final GoogleDriveService driveService;
   final String? workspaceId;
+  final bool restoreAllowed;
   const DriveBackupPickerDialog({
     super.key,
     required this.driveService,
     this.workspaceId,
+    this.restoreAllowed = true,
   });
 
   @override
@@ -1317,6 +1457,12 @@ class _DriveBackupPickerDialogState extends State<DriveBackupPickerDialog> {
   }
 
   Future<void> _selectAndDownload(GoogleDriveBackupInfo item) async {
+    if (!widget.restoreAllowed) {
+      setState(() {
+        _error = BackupEngine.syncActiveRestoreDisabledMessage;
+      });
+      return;
+    }
     if (_downloadingId != null || _sharingId != null) return;
     setState(() {
       _downloadingId = item.id.isNotEmpty ? item.id : item.name;
@@ -1455,6 +1601,29 @@ class _DriveBackupPickerDialogState extends State<DriveBackupPickerDialog> {
                   ),
                 ),
               ),
+              if (!widget.restoreAllowed) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(9),
+                  decoration: BoxDecoration(
+                    color: AppColors.accentSoftOf(context),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: AppColors.accentOf(context).withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Text(
+                    'المزامنة السحابية نشطة — يمكنك استعراض النسخ ومشاركتها الآن، أما الاستعادة فتتطلب إيقاف المزامنة أو العمل أوفلاين.',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? AppColors.dText
+                          : const Color(0xFF92400E),
+                    ),
+                  ),
+                ),
+              ],
               if (_error != null) ...[
                 const SizedBox(height: 8),
                 Text(
@@ -1499,7 +1668,9 @@ class _DriveBackupPickerDialogState extends State<DriveBackupPickerDialog> {
                                 ),
                                 child: InkWell(
                                   borderRadius: BorderRadius.circular(12),
-                                  onTap: () => _selectAndDownload(item),
+                                  onTap: widget.restoreAllowed
+                                      ? () => _selectAndDownload(item)
+                                      : null,
                                   child: Padding(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 12,
@@ -1668,21 +1839,27 @@ class _OlderBackupConflictDialogState extends State<OlderBackupConflictDialog> {
   @override
   Widget build(BuildContext context) {
     final warningText = widget.inspection.criticalWarningMessage;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final dangerColor = AppColors.dangerOf(context);
+    final dangerBoxBg =
+        isDark ? const Color(0xFF2D1619) : const Color(0xFFFEE2E2);
+    final dangerTextColor =
+        isDark ? const Color(0xFFFECACA) : const Color(0xFF7F1D1D);
     return AlertDialog(
-      backgroundColor: const Color(0xFFFEF2F2),
+      backgroundColor: isDark ? AppColors.dSurface : const Color(0xFFFEF2F2),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
-        side: const BorderSide(color: Color(0xFFDC2626), width: 1.8),
+        side: BorderSide(color: dangerColor, width: 1.8),
       ),
-      icon: const Icon(
+      icon: Icon(
         Icons.warning_amber_rounded,
-        color: Color(0xFFDC2626),
+        color: dangerColor,
         size: 44,
       ),
-      title: const Text(
+      title: Text(
         'تحذير مالي حرج',
         style: TextStyle(
-          color: Color(0xFF991B1B),
+          color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFF991B1B),
           fontWeight: FontWeight.w900,
           fontSize: 18,
         ),
@@ -1695,14 +1872,14 @@ class _OlderBackupConflictDialogState extends State<OlderBackupConflictDialog> {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: const Color(0xFFFEE2E2),
+                color: dangerBoxBg,
                 borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0xFFF87171)),
+                border: Border.all(color: dangerColor.withValues(alpha: 0.65)),
               ),
               child: Text(
                 warningText,
-                style: const TextStyle(
-                  color: Color(0xFF7F1D1D),
+                style: TextStyle(
+                  color: dangerTextColor,
                   fontWeight: FontWeight.w700,
                   fontSize: 13,
                   height: 1.6,
@@ -1710,11 +1887,11 @@ class _OlderBackupConflictDialogState extends State<OlderBackupConflictDialog> {
               ),
             ),
             const SizedBox(height: 14),
-            const Text(
+            Text(
               'لتأكيد المتابعة على مسؤوليتك، اكتب كلمة «استعادة» في الحقل أدناه '
               '(سيتم حفظ لقطة أمان تلقائية لبياناتك الحالية قبل الاستبدال):',
               style: TextStyle(
-                color: Color(0xFF7F1D1D),
+                color: dangerTextColor,
                 fontSize: 12.5,
                 height: 1.5,
               ),
@@ -1726,7 +1903,7 @@ class _OlderBackupConflictDialogState extends State<OlderBackupConflictDialog> {
               decoration: InputDecoration(
                 hintText: 'اكتب: استعادة',
                 filled: true,
-                fillColor: Colors.white,
+                fillColor: AppColors.surface2Of(context),
                 isDense: true,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(10),

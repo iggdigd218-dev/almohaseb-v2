@@ -883,17 +883,28 @@ final itemCategoryTreeProvider = FutureProvider<List<ItemCategory>>((ref) async 
       .timeout(const Duration(seconds: 8), onTimeout: () => []);
 });
 
-/// نص البحث في شاشة المخزون.
+/// نص البحث في شاشة إدارة المنتجات (معزول عن نقطة البيع).
 final itemQueryProvider = StateProvider<String>((ref) => '');
 
-/// الأصناف المطابقة للبحث الحالي.
+/// كل الأصناف غير المصفّاة (تُستخدم في نقطة البيع وقائمة النواقص).
 final itemsProvider = FutureProvider<List<Item>>((ref) async {
   ref.watch(refreshProvider);
-  final q = ref.watch(itemQueryProvider);
+  return ref
+      .read(repoProvider)
+      .items()
+      .timeout(const Duration(seconds: 8), onTimeout: () => []);
+});
+
+/// الأصناف المطابقة لبحث شاشة إدارة المنتجات فقط.
+final inventoryItemsProvider = FutureProvider<List<Item>>((ref) async {
+  ref.watch(refreshProvider);
+  final all = await ref.watch(itemsProvider.future);
+  final q = ref.watch(itemQueryProvider).trim();
+  if (q.isEmpty) return all;
   return ref
       .read(repoProvider)
       .items(q: q)
-      .timeout(const Duration(seconds: 8), onTimeout: () => []);
+      .timeout(const Duration(seconds: 8), onTimeout: () => const []);
 });
 
 /// ملخّص المخزون: التكلفة والقيمة والأرباح.
@@ -914,6 +925,20 @@ final stockMovesProvider = FutureProvider.family<List<StockMove>, int>((
       .read(repoProvider)
       .stockMoves(itemId: itemId)
       .timeout(const Duration(seconds: 8), onTimeout: () => const []);
+});
+
+/// سجل حركات صنف كامل (للعرض في صفحة «تتبع حركات الصنف»):
+/// حركات مرتبة من الأقدم إلى الأحدث مع الرصيد التراكمي واسم الجهاز.
+final stockMoveHistoryProvider =
+    FutureProvider.family<List<StockHistoryEntry>, int>((
+  ref,
+  itemId,
+) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .stockMoveHistory(itemId)
+      .timeout(const Duration(seconds: 15));
 });
 
 /// قائمة الأجهزة المرتبطة (تحتاج صلاحية manage_users).
@@ -960,6 +985,19 @@ final canManageGroupProvider = FutureProvider<bool>((ref) async {
     return await repo.canManageGroup();
   } catch (_) {
     return false;
+  }
+});
+
+/// قائمة معرفات الأجهزة الأخرى المسجلة لنفس حساب المدير كمالك شريك.
+final coOwnerDeviceIdsProvider = FutureProvider<Set<String>>((ref) async {
+  ref.watch(refreshProvider);
+  final repo = ref.read(repoProvider);
+  try {
+    return await repo
+        .coOwnerDeviceIds()
+        .timeout(const Duration(seconds: 6), onTimeout: () => const <String>{});
+  } catch (_) {
+    return const <String>{};
   }
 });
 
