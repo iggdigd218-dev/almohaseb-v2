@@ -1,1 +1,37 @@
-{"version": "3.98.64+379", "minSupported": "3.13.0", "sha256": "826ca3587e8ad8d6ece9cdb7f47a9249f70f62017bc0a5fa2284dbd7fedc6734", "sha256Variants": {"arm64": "826ca3587e8ad8d6ece9cdb7f47a9249f70f62017bc0a5fa2284dbd7fedc6734", "armv7": "14263657a2b71b1a5ad9c2f7413a22b6d1d71bfb4f0aadcb9b041393e7c32785", "windows": "37d7a00576b2ad98a0f17f3f16a228233587b55e487751e7b5047cf20a9e5a7a"}, "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/latest", "download_url": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk", "downloads": {"android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk", "androidVariants": {"arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk", "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"}, "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"}, "downloadsMirror": {"android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.64-379/Almohaseb-Plus-arm64.apk", "androidVariants": {"arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.64-379/Almohaseb-Plus-arm64.apk", "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.64-379/nexora-armv7.apk"}, "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.64-379/NexoraSetup.exe"}, "downloadsFallbackGithub": {"android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk", "androidVariants": {"arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk", "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"}, "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"}, "publishedAt": "2026-11-30T17:31:47Z", "notes": "• تشفير رمز مشرف نقطة البيع (PIN) بالملح العشوائي، وتفعيل التحقق بكلمة المرور وإغلاق الأمان التلقائي في بوابة القفل وتسجيل الخروج عند غياب البصمة.\n• ضمان عزل قواعد بيانات المنشآت عند استعادة نسخ (.nexora) واستعادة سطور الفواتير والسجلات المحذوفة بدقة عبر المزامنة السحابية وحماية قسائم الاشتراك.\n• توحيد حسابات العملات المتعددة وفق أسعار الصرف المعتمدة وفصل قيود القبض والصرف النقدي عن قائمة الأرباح والخسائر بدقة محاسبية تامة.", "mirror": {"provider": "github-pages", "baseUrl": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.64-379", "reason": "github-primary"}}
+{
+  "version": "3.98.78+393",
+  "minSupported": "3.13.0",
+  "sha256": "18109eca1844dd4e84d5e20046155925024c69325104fd71b22c916b06fea591",
+  "sha256Variants": {
+    "arm64": "18109eca1844dd4e84d5e20046155925024c69325104fd71b22c916b06fea591",
+    "armv7": "432c1b0a0e1fa30643185f5faa1e74baadf1a1d19be65fd19ffbc34b9c06cc1a"
+  },
+  "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/latest",
+  "download_url": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+  "downloads": {
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
+    },
+    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
+  },
+  "downloadsMirror": {
+    "android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.78-393/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.78-393/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.78-393/nexora-armv7.apk"
+    },
+    "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.78-393/NexoraSetup.exe"
+  },
+  "downloadsFallbackGithub": {
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
+    },
+    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
+  },
+  "publishedAt": "2026-12-07T12:20:31Z",
+  "notes": "• إصلاح روابط شاشة التحديث (تنزيل نسخة الويندوز، نسخ رابط الأندرويد/الويندوز، والمشاركة) وتنظيمها بشكل أنيق داخل قائمة النقاط الثلاث لتقليل التشتيت.\n• توحيد مرجع احتساب إشارة حركات المخزون (StockKind.signForCode) وإزالة استدعاء المزامنة غير اللازم عند تعديل اسم الحساب المحلي.\n• مزامنة كافة التحسينات مع الحفاظ على التوافق التام بين تطبيق المحاسب، والمحاسب v2، ومركز التحكم السحابي."
+}
