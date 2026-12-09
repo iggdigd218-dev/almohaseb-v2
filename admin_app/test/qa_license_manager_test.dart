@@ -595,7 +595,7 @@ void main() {
     expect(rtdb.lastAuthError, isNot(contains('TOKEN_EXPIRED')));
   });
 
-  test('LIC-12 قائمة المشتركين تقتصر على المنشآت (/workspaces/{ws}/subscription) وتدمج الحسابات المكررة بنفس الهاتف مع أجهزتها الفرعية',
+  test('LIC-12 قائمة المشتركين تقتصر على المنشآت (/workspaces/{ws}/subscription) وتُبقي المنشآت المستقلة ظاهرة دون دمج أو اختفاء',
       () async {
     final db = _FakeDb(
       ws: {
@@ -661,16 +661,26 @@ void main() {
     final rtdb = await _rtdb(db);
     final list = await rtdb.recentSubscribers();
 
-    // بطاقة واحدة موحدة فقط للمنشأة بعد دمج الهاتف المكرر واستبعاد الأجهزة الفرعية
-    expect(list.length, 1);
-    final org = list.first;
-    expect(org.storeName, 'سوبرماركت الأمانة');
-    expect(org.clientName, 'خالد الحكيمي');
-    expect(org.maxDevices, 3);
-    expect(org.activeDevices, 3);
-    expect(org.rosterDevices.length, 3);
-    expect(org.lastSeenAtMs, 1700000950000);
-    expect(org.expiresAtMs, 1850000000000);
+    // كل منشأة مستقلة (workspaceId مختلف) تبقى ظاهرة كبطاقة مستقلة حتى مع تطابق الهاتف
+    // مع استبعاد المساحات التي بلا اشتراك وأجهزة /trials الفرعية.
+    expect(list.length, 2);
+    final byWs = {for (final e in list) e.workspaceId: e};
+    expect(byWs.containsKey('ws_main_1'), isTrue);
+    expect(byWs.containsKey('ws_dup_phone'), isTrue);
+    expect(byWs.containsKey('ws_member_only_no_sub'), isFalse);
+
+    final mainOrg = byWs['ws_main_1']!;
+    expect(mainOrg.storeName, 'سوبرماركت الأمانة');
+    expect(mainOrg.clientName, 'خالد الحكيمي');
+    expect(mainOrg.maxDevices, 3);
+    expect(mainOrg.activeDevices, 2);
+    expect(mainOrg.rosterDevices.length, 2);
+
+    final branchOrg = byWs['ws_dup_phone']!;
+    expect(branchOrg.maxDevices, 1);
+    expect(branchOrg.activeDevices, 1);
+    expect(branchOrg.lastSeenAtMs, 1700000950000);
+    expect(branchOrg.expiresAtMs, 1850000000000);
   });
 
   test('LIC-13 التفعيل الذكي يبحث برقم الهاتف أو الجهاز ويحدث /workspaces/{ws}/subscription و /trials ذرياً',
