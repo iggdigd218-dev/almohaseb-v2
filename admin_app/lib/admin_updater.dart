@@ -19,10 +19,10 @@ import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
 /// إصدار تطبيق مدير التراخيص الحالي (يطابق admin_app/pubspec.yaml).
-const String kAdminAppVersion = '1.8.12';
+const String kAdminAppVersion = '1.8.15';
 
 /// رقم بناء تطبيق مدير التراخيص (ما بعد + في admin_app/pubspec.yaml).
-const int kAdminAppBuild = 62;
+const int kAdminAppBuild = 65;
 
 String get adminFullVersion => '$kAdminAppVersion+$kAdminAppBuild';
 

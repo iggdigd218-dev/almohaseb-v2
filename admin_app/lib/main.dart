@@ -1918,13 +1918,15 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
                 s.deviceRef.toLowerCase().contains(q);
             final matchKey = s.licenseKey.toLowerCase().contains(q);
             final matchWs = s.workspaceId.toLowerCase().contains(q);
+            final matchEmail = s.ownerEmail.toLowerCase().contains(q);
 
             return matchStore ||
                 matchUser ||
                 matchPhone ||
                 matchDevice ||
                 matchKey ||
-                matchWs;
+                matchWs ||
+                matchEmail;
           }).toList();
 
           if (_filter == 'active') {
@@ -2742,8 +2744,8 @@ class _SubscriberCardState extends State<SubscriberCard> {
                   icon: const Icon(Icons.more_vert_rounded, size: 18),
                   padding: EdgeInsets.zero,
                   onSelected: (val) {
-                    if (val == 'change_password') {
-                      _showChangeWorkspacePasswordDialog(context);
+                    if (val == 'generate_reset_code' || val == 'change_password') {
+                      _showGeneratePasswordResetCodeDialog(context);
                     } else if (val == 'compact_workspaces') {
                       showAdminCompactWorkspacesDialog(
                         context,
@@ -2784,14 +2786,14 @@ class _SubscriberCardState extends State<SubscriberCard> {
                       ),
                     ),
                     PopupMenuItem<String>(
-                      value: 'change_password',
+                      value: 'generate_reset_code',
                       child: Row(
                         children: [
-                          Icon(Icons.lock_reset_rounded,
+                          Icon(Icons.key_rounded,
                               size: 19, color: Color(0xFF0284C7)),
                           SizedBox(width: 8),
                           Text(
-                            'تغيير كلمة المرور للمنشأة',
+                            'توليد كود استرجاع كلمة المرور',
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w800,
@@ -3342,13 +3344,13 @@ class _SubscriberCardState extends State<SubscriberCard> {
                 },
               ),
               ListTile(
-                leading: const Icon(Icons.lock_reset_rounded, color: Color(0xFF0284C7)),
-                title: const Text('تغيير كلمة المرور للمنشأة',
+                leading: const Icon(Icons.key_rounded, color: Color(0xFF0284C7)),
+                title: const Text('توليد كود استرجاع كلمة المرور',
                     style: TextStyle(fontWeight: FontWeight.w800)),
-                subtitle: const Text('تحديث password_hash مباشرة في عقدة المنشأة وفهارسها بصلاحيات الأدمن'),
+                subtitle: const Text('توليد كود تحقق آمن (6 أرقام) يُمكّن العميل من تعيين كلمة مروره بنفسه دون كشفها'),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _showChangeWorkspacePasswordDialog(context);
+                  _showGeneratePasswordResetCodeDialog(context);
                 },
               ),
               ListTile(
@@ -3461,8 +3463,8 @@ class _SubscriberCardState extends State<SubscriberCard> {
     }
   }
 
-  void _showChangeWorkspacePasswordDialog(BuildContext context) {
-    showChangeWorkspacePasswordDialogForEntry(
+  void _showGeneratePasswordResetCodeDialog(BuildContext context) {
+    showGeneratePasswordResetCodeDialogForEntry(
       context,
       entry,
       onRefresh: onRefresh,
@@ -4804,7 +4806,7 @@ class _AdminSupportChatDetailScreenState
     }
 
     // إذا كانت الرسالة تحتوي على حزمة استعادة كلمة المرور المشفرة (nexora-ai-rpc)،
-    // نتحقق منها آلياً عبر فهرس phones_index ونولّد كلمة مرور مؤقتة ونحدث المنشأة فوراً.
+    // نتحقق منها آلياً عبر فهرس phones_index ونولّد كود استرجاع لمرة واحدة (60 دقيقة).
     if (RtdbMetrics.decodeAndVerifyAiRecoveryPacket(promptText) != null) {
       setState(() => _aiStreaming = true);
       try {
@@ -4822,13 +4824,13 @@ class _AdminSupportChatDetailScreenState
           );
           await _fetch();
         }
-        // (R-04) كلمة المرور لا تُرسل في محادثة الدعم: نافذة تسليم يدوي.
-        final tempPass = '${result['temporary_password'] ?? ''}'.trim();
-        if (tempPass.isNotEmpty && mounted && context.mounted) {
+        // كود الاسترجاع لا يُنشر داخل الدردشة: نافذة تسليم يدوي عبر واتساب.
+        final resetCode = '${result['reset_code'] ?? ''}'.trim();
+        if (resetCode.isNotEmpty && mounted && context.mounted) {
           await _showRecoveryCredentials(
             widget.workspaceId,
             '${result['phone'] ?? ''}',
-            tempPass,
+            resetCode,
           );
         }
       } catch (e) {
@@ -4933,17 +4935,17 @@ class _AdminSupportChatDetailScreenState
     }
   }
 
-  /// (R-04) تسليم بيانات الدخول المؤقتة يدويًا عبر واتساب رقم المنشأة الموثق.
+  /// تسليم كود استرجاع كلمة المرور يدويًا عبر واتساب رقم المنشأة الموثق (صالح 60 دقيقة لمرة واحدة).
   Future<void> _showRecoveryCredentials(
     String workspaceId,
     String phone,
-    String password,
+    String resetCode,
   ) async {
     final target = phone.replaceAll(RegExp(r'[^\d]'), '');
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('بيانات الدخول المؤقتة — تسليم يدوي'),
+        title: const Text('كود استرجاع كلمة المرور — تسليم يدوي'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -4959,11 +4961,11 @@ class _AdminSupportChatDetailScreenState
               ],
             ),
             const SizedBox(height: 10),
-            SelectableText('كلمة المرور: $password',
-                style: const TextStyle(fontWeight: FontWeight.bold)),
+            SelectableText('كود الاسترجاع: $resetCode',
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18, letterSpacing: 2)),
             const SizedBox(height: 10),
             const Text(
-              'لا تُرسل داخل محادثة الدعم. أرسلها عبر واتساب إلى رقم المنشأة الموثق فقط.',
+              'لا يُنشر داخل محادثة الدعم. أرسله عبر واتساب إلى رقم المنشأة الموثق؛ الكود صالح 60 دقيقة لمرة واحدة ليقوم العميل بتعيين كلمة مروره بنفسه.',
               style: TextStyle(fontSize: 12, color: Colors.grey),
             ),
           ],
@@ -4971,18 +4973,19 @@ class _AdminSupportChatDetailScreenState
         actions: [
           TextButton(
             onPressed: () {
-              Clipboard.setData(ClipboardData(text: password));
+              Clipboard.setData(ClipboardData(text: resetCode));
               Navigator.pop(ctx);
             },
-            child: const Text('نسخ'),
+            child: const Text('نسخ الكود'),
           ),
           FilledButton.icon(
             onPressed: target.length < 7
                 ? null
                 : () async {
-                    final msg = 'بيانات الدخول المؤقتة — $workspaceId\n'
-                        'كلمة المرور: $password\n'
-                        'يرجى تسجيل الدخول وتغييرها فورًا من إعدادات الحساب.';
+                    final msg = 'كود استرجاع كلمة المرور للمنشأة ($workspaceId):\n'
+                        '🔑 $resetCode\n'
+                        'الكود صالح لمدة 60 دقيقة وللاستخدام لمرة واحدة.\n'
+                        'افتح التطبيق ← استرجاع كلمة المرور ← أدخل الكود لتعيين كلمة مرور جديدة من اختيارك.';
                     final uri = Uri.parse(
                         'https://wa.me/$target?text=${Uri.encodeComponent(msg)}');
                     await launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -6983,186 +6986,301 @@ class _SystemControlScreenState extends State<SystemControlScreen> {
   }
 }
 
-// ==================== نافذة المنشآت المصغرة وتغيير كلمة المرور ====================
+// ==================== نافذة المنشآت المصغرة وكود استرجاع كلمة المرور ====================
 
-void showChangeWorkspacePasswordDialogForEntry(
+// ==================== نافذة توليد كود استرجاع كلمة المرور للمنشأة ====================
+
+void showGeneratePasswordResetCodeDialogForEntry(
   BuildContext context,
   SubscriberEntry entry, {
   VoidCallback? onRefresh,
 }) {
-  final passCtrl = TextEditingController();
-  final confirmCtrl = TextEditingController();
-  bool obscure1 = true;
-  bool obscure2 = true;
-  bool saving = false;
+  String? generatedCode;
+  int? expiresAtMs;
+  bool loading = false;
+  bool fetching = true;
   String? errMsg;
+  String? infoMsg;
 
   showDialog<void>(
     context: context,
     builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDState) => AlertDialog(
-        titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-        contentPadding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
-        title: Row(
-          children: [
-            const Icon(Icons.lock_reset_rounded,
-                color: Color(0xFF0284C7), size: 21),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'تغيير كلمة المرور للمنشأة — ${entry.storeName.isNotEmpty ? entry.storeName : entry.workspaceId}',
-                style:
-                    const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+      builder: (ctx, setDState) {
+        if (fetching) {
+          fetching = false;
+          Rtdb.instance
+              .adminGetActivePasswordResetCode(workspaceId: entry.workspaceId)
+              .then((active) {
+            if (ctx.mounted && active != null) {
+              setDState(() {
+                generatedCode = '${active['code'] ?? ''}'.trim();
+                expiresAtMs = asMs(active['expires_at']);
+                infoMsg = 'يوجد كود استرجاع نشط حالياً صادر لهذه المنشأة.';
+              });
+            }
+          }).catchError((_) {});
+        }
+
+        final storeTitle = entry.storeName.isNotEmpty ? entry.storeName : entry.workspaceId;
+        final hasCode = generatedCode != null && generatedCode!.isNotEmpty;
+        final minutesLeft = expiresAtMs != null
+            ? ((expiresAtMs! - DateTime.now().millisecondsSinceEpoch) ~/ 60000).clamp(0, 60)
+            : 60;
+
+        return AlertDialog(
+          titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+          contentPadding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+          title: Row(
+            children: [
+              const Icon(Icons.key_rounded, color: Color(0xFF0284C7), size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'كود استرجاع كلمة المرور — $storeTitle',
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 360,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFC),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('معرّف المنشأة: ${entry.workspaceId}',
+                            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                        if (entry.ownerEmail.isNotEmpty)
+                          Text('البريد: ${entry.ownerEmail}',
+                              style: const TextStyle(fontSize: 11, color: Colors.black87)),
+                        if (entry.phone.isNotEmpty)
+                          Text('الهاتف: ${entry.phone}',
+                              style: const TextStyle(fontSize: 11, color: Colors.black87)),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  if (hasCode) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF0F9FF),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFBAE6FD), width: 1.5),
+                      ),
+                      child: Column(
+                        children: [
+                          const Text(
+                            'كود استرجاع كلمة المرور المعتمد:',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Color(0xFF0369A1),
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          SelectableText(
+                            generatedCode!,
+                            style: const TextStyle(
+                              fontSize: 28,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 4,
+                              color: Color(0xFF0C4A6E),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              TextButton.icon(
+                                onPressed: () {
+                                  Clipboard.setData(ClipboardData(text: generatedCode!));
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('تم نسخ كود الاسترجاع إلى الحافظة ✓'),
+                                      duration: Duration(seconds: 2),
+                                    ),
+                                  );
+                                },
+                                icon: const Icon(Icons.copy_rounded, size: 16),
+                                label: const Text('نسخ الكود', style: TextStyle(fontSize: 12)),
+                              ),
+                              const SizedBox(width: 8),
+                              Chip(
+                                avatar: const Icon(Icons.timer_outlined, size: 14, color: Color(0xFF0284C7)),
+                                label: Text('صالح: $minutesLeft دقيقة', style: const TextStyle(fontSize: 11)),
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      '• زوّد العميل بهذا الكود ليدخله في شاشة الدخول ← «استرجاع كلمة المرور» لتعيين كلمة مروره بنفسه.\n'
+                      '• الكود للاستخدام لمرة واحدة فقط وينتهي بعد 60 دقيقة.',
+                      style: TextStyle(fontSize: 11, color: Colors.black54, height: 1.45),
+                    ),
+                    if (entry.phone.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF16A34A),
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: () {
+                          final msg =
+                              'مرحباً بك،\n'
+                              'كود استرجاع وتعيين كلمة المرور لحساب منشأتك ($storeTitle) في تطبيق المحاسب هو:\n'
+                              '🔑 $generatedCode\n\n'
+                              '• هذا الكود صالح لمدة 60 دقيقة فقط وللاستخدام لمرة واحدة.\n'
+                              '• افتح تطبيق المحاسب واضغط في شاشة الدخول على «استرجاع كلمة المرور» ثم أدخل الكود لتعيين كلمة مرور جديدة من اختيارك.';
+                          openWhatsApp(context, entry.phone, msg: msg);
+                        },
+                        icon: const Icon(Icons.send_rounded, size: 16),
+                        label: const Text('إرسال الكود للعميل عبر واتساب'),
+                      ),
+                    ],
+                  ] else ...[
+                    const Text(
+                      'توليد كود آمن مكون من 6 خانات يُعطى للعميل ليقوم بتعيين كلمة مروره بنفسه من داخل التطبيق، دون كشف أو تعيين كلمة المرور مباشرة من الإدارة.',
+                      style: TextStyle(fontSize: 11.5, color: Colors.black87, height: 1.45),
+                    ),
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      onPressed: loading
+                          ? null
+                          : () async {
+                              setDState(() {
+                                loading = true;
+                                errMsg = null;
+                              });
+                              try {
+                                final res = await Rtdb.instance.adminGeneratePasswordResetCode(
+                                  workspaceId: entry.workspaceId,
+                                  ownerEmail: entry.ownerEmail,
+                                  phone: entry.phone,
+                                  storeName: entry.storeName,
+                                );
+                                setDState(() {
+                                  loading = false;
+                                  generatedCode = '${res['code'] ?? ''}'.trim();
+                                  expiresAtMs = asMs(res['expires_at']);
+                                  infoMsg = 'تم توليد كود الاسترجاع بنجاح ✓';
+                                });
+                                onRefresh?.call();
+                                adminRefreshTick.value++;
+                              } catch (e) {
+                                setDState(() {
+                                  loading = false;
+                                  errMsg = '$e';
+                                });
+                              }
+                            },
+                      icon: loading
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                            )
+                          : const Icon(Icons.generating_tokens_rounded, size: 17),
+                      label: Text(loading ? 'جارٍ التوليد...' : 'توليد كود استرجاع جديد'),
+                    ),
+                  ],
+                  if (infoMsg != null) ...[
+                    const SizedBox(height: 8),
+                    Text(infoMsg!,
+                        style: const TextStyle(color: Color(0xFF16A34A), fontSize: 11.5, fontWeight: FontWeight.w700)),
+                  ],
+                  if (errMsg != null) ...[
+                    const SizedBox(height: 8),
+                    Text(errMsg!,
+                        style: const TextStyle(color: Color(0xFFDC2626), fontSize: 11.5, fontWeight: FontWeight.w700)),
+                  ],
+                ],
               ),
             ),
-          ],
-        ),
-        content: SizedBox(
-          width: 340,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  'تحديث مباشر وآمن لحقل (/workspaces/${entry.workspaceId}/meta/password_hash) وفهارس الحسابات المرتبطة بصلاحيات الأدمن.',
-                  style: const TextStyle(
-                      fontSize: 11.5, color: Colors.black54, height: 1.4),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: passCtrl,
-                  obscureText: obscure1,
-                  enabled: !saving,
-                  textDirection: TextDirection.ltr,
-                  decoration: InputDecoration(
-                    labelText: 'كلمة المرور الجديدة *',
-                    prefixIcon:
-                        const Icon(Icons.lock_outline_rounded, size: 19),
-                    suffixIcon: IconButton(
-                      icon: Icon(
-                        obscure1
-                            ? Icons.visibility_outlined
-                            : Icons.visibility_off_outlined,
-                        size: 19,
-                      ),
-                      onPressed: () => setDState(() => obscure1 = !obscure1),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: confirmCtrl,
-                  obscureText: obscure2,
-                  enabled: !saving,
-                  textDirection: TextDirection.ltr,
-                  decoration: InputDecoration(
-                    labelText: 'تأكيد كلمة المرور الجديدة *',
-                    prefixIcon:
-                        const Icon(Icons.verified_user_outlined, size: 19),
-                    suffixIcon: IconButton(
-                      icon: Icon(
-                        obscure2
-                            ? Icons.visibility_outlined
-                            : Icons.visibility_off_outlined,
-                        size: 19,
-                      ),
-                      onPressed: () => setDState(() => obscure2 = !obscure2),
-                    ),
-                  ),
-                ),
-                if (errMsg != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    errMsg!,
-                    style: const TextStyle(
-                      color: Color(0xFFDC2626),
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ],
-              ],
+          ),
+          actions: [
+            if (hasCode)
+              TextButton(
+                onPressed: loading
+                    ? null
+                    : () async {
+                        setDState(() => loading = true);
+                        try {
+                          await Rtdb.instance.adminRevokePasswordResetCode(workspaceId: entry.workspaceId);
+                          setDState(() {
+                            loading = false;
+                            generatedCode = null;
+                            expiresAtMs = null;
+                            infoMsg = 'تم إبطال الكود بنجاح.';
+                          });
+                          onRefresh?.call();
+                          adminRefreshTick.value++;
+                        } catch (e) {
+                          setDState(() {
+                            loading = false;
+                            errMsg = '$e';
+                          });
+                        }
+                      },
+                child: const Text('إبطال الكود', style: TextStyle(color: Colors.red)),
+              ),
+            if (hasCode)
+              TextButton.icon(
+                onPressed: loading
+                    ? null
+                    : () async {
+                        setDState(() {
+                          loading = true;
+                          errMsg = null;
+                        });
+                        try {
+                          final res = await Rtdb.instance.adminGeneratePasswordResetCode(
+                            workspaceId: entry.workspaceId,
+                            ownerEmail: entry.ownerEmail,
+                            phone: entry.phone,
+                            storeName: entry.storeName,
+                          );
+                          setDState(() {
+                            loading = false;
+                            generatedCode = '${res['code'] ?? ''}'.trim();
+                            expiresAtMs = asMs(res['expires_at']);
+                            infoMsg = 'تم تجديد كود الاسترجاع بنجاح ✓';
+                          });
+                          onRefresh?.call();
+                          adminRefreshTick.value++;
+                        } catch (e) {
+                          setDState(() {
+                            loading = false;
+                            errMsg = '$e';
+                          });
+                        }
+                      },
+                icon: const Icon(Icons.refresh_rounded, size: 16),
+                label: const Text('تجديد الكود'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إغلاق'),
             ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: saving ? null : () => Navigator.pop(ctx),
-            child: const Text('إلغاء'),
-          ),
-          FilledButton.icon(
-            onPressed: saving
-                ? null
-                : () async {
-                    final p1 = passCtrl.text.trim();
-                    final p2 = confirmCtrl.text.trim();
-                    if (p1.length < 4) {
-                      setDState(() => errMsg =
-                          'يرجى إدخال كلمة مرور لا تقل عن 4 محارف.');
-                      return;
-                    }
-                    if (p1 != p2) {
-                      setDState(() => errMsg =
-                          'كلمتا المرور غير متطابقتين. يرجى التأكد من التطابق.');
-                      return;
-                    }
-                    setDState(() {
-                      saving = true;
-                      errMsg = null;
-                    });
-                    try {
-                      await Rtdb.instance.adminUpdateWorkspacePassword(
-                        workspaceId: entry.workspaceId,
-                        newPassword: p1,
-                        ownerEmail: entry.ownerEmail,
-                        phone: entry.phone,
-                      );
-                      if (ctx.mounted) Navigator.pop(ctx);
-                      onRefresh?.call();
-                      adminRefreshTick.value++;
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: const Text(
-                                'تم تحديث كلمة المرور للمنشأة في السحابة بنجاح ✓'),
-                            action: entry.phone.trim().isNotEmpty
-                                ? SnackBarAction(
-                                    label: 'إرسال للعميل واتساب',
-                                    textColor: Colors.amberAccent,
-                                    onPressed: () {
-                                      openWhatsApp(
-                                        context,
-                                        entry.phone,
-                                        msg:
-                                            'مرحباً بك، تم تحديث كلمة المرور الخاصة بمنشأتك (${entry.storeName.isNotEmpty ? entry.storeName : entry.workspaceId}) من قِبل الإدارة.\n'
-                                            'كلمة المرور الجديدة هي: $p1',
-                                      );
-                                    },
-                                  )
-                                : null,
-                          ),
-                        );
-                      }
-                    } catch (e) {
-                      setDState(() {
-                        saving = false;
-                        errMsg = '$e';
-                      });
-                    }
-                  },
-            icon: saving
-                ? const SizedBox(
-                    width: 15,
-                    height: 15,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: Colors.white),
-                  )
-                : const Icon(Icons.save_rounded, size: 16),
-            label: const Text('حفظ وتحديث كلمة المرور'),
-          ),
-        ],
-      ),
+          ],
+        );
+      },
     ),
   );
 }
@@ -7307,8 +7425,8 @@ class _AdminCompactWorkspacesDialogState
               icon: const Icon(Icons.more_vert_rounded, size: 19),
               padding: EdgeInsets.zero,
               onSelected: (val) {
-                if (val == 'change_password') {
-                  showChangeWorkspacePasswordDialogForEntry(
+                if (val == 'generate_reset_code' || val == 'change_password') {
+                  showGeneratePasswordResetCodeDialogForEntry(
                     context,
                     activeWs,
                     onRefresh: () {
@@ -7324,14 +7442,14 @@ class _AdminCompactWorkspacesDialogState
               },
               itemBuilder: (_) => [
                 const PopupMenuItem<String>(
-                  value: 'change_password',
+                  value: 'generate_reset_code',
                   child: Row(
                     children: [
-                      Icon(Icons.lock_reset_rounded,
+                      Icon(Icons.key_rounded,
                           size: 18, color: Color(0xFF0284C7)),
                       SizedBox(width: 8),
                       Text(
-                        'تغيير كلمة المرور للمنشأة',
+                        'توليد كود استرجاع كلمة المرور',
                         style: TextStyle(
                             fontSize: 12.5, fontWeight: FontWeight.w800),
                       ),
@@ -7515,8 +7633,8 @@ class _AdminCompactWorkspacesDialogState
                                         padding: EdgeInsets.zero,
                                         onSelected: (val) {
                                           setState(() => _selected = ws);
-                                          if (val == 'change_password') {
-                                            showChangeWorkspacePasswordDialogForEntry(
+                                          if (val == 'generate_reset_code' || val == 'change_password') {
+                                            showGeneratePasswordResetCodeDialogForEntry(
                                               context,
                                               ws,
                                               onRefresh: () {
@@ -7531,15 +7649,15 @@ class _AdminCompactWorkspacesDialogState
                                         },
                                         itemBuilder: (_) => const [
                                           PopupMenuItem<String>(
-                                            value: 'change_password',
+                                            value: 'generate_reset_code',
                                             child: Row(
                                               children: [
-                                                Icon(Icons.lock_reset_rounded,
+                                                Icon(Icons.key_rounded,
                                                     size: 17,
                                                     color: Color(0xFF0284C7)),
                                                 SizedBox(width: 7),
                                                 Text(
-                                                  'تغيير كلمة المرور للمنشأة',
+                                                  'توليد كود استرجاع كلمة المرور',
                                                   style: TextStyle(
                                                     fontSize: 12,
                                                     fontWeight: FontWeight.w800,
@@ -7583,7 +7701,7 @@ class _AdminCompactWorkspacesDialogState
               foregroundColor: const Color(0xFF0284C7),
             ),
             onPressed: () {
-              showChangeWorkspacePasswordDialogForEntry(
+              showGeneratePasswordResetCodeDialogForEntry(
                 context,
                 activeWs,
                 onRefresh: () {
@@ -7592,8 +7710,8 @@ class _AdminCompactWorkspacesDialogState
                 },
               );
             },
-            icon: const Icon(Icons.lock_reset_rounded, size: 16),
-            label: const Text('تغيير كلمة المرور',
+            icon: const Icon(Icons.key_rounded, size: 16),
+            label: const Text('كود استرجاع كلمة المرور',
                 style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
           ),
         TextButton(
@@ -7605,3 +7723,4 @@ class _AdminCompactWorkspacesDialogState
     );
   }
 }
+
