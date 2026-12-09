@@ -41,7 +41,7 @@ const String kFirebaseApiKey = String.fromEnvironment(
 );
 
 const int kMaxWorkspaceScan = 250;
-const int kMaxSubscriberScan = 250;
+const int kMaxSubscriberScan = 1000;
 
 /// فهرس الملخص الخفيف لبطاقات المشتركين، بديل سحب شجرة المساحات بالكامل.
 /// يحتوي الحقول النصية الأساسية فقط: الاسم، الهاتف، البريد، كود الترخيص،
@@ -59,6 +59,8 @@ const Set<String> kOfficialAdminUids = <String>{
   'mTMmR6MDBMZH8nKEbvCntRemkq73',
   'WXUwZHEtp6VsNPaFRuUAD0RPp0U2',
   'pMg61gJrMWYf97kr3Q7qVGXLnK72',
+  'aLO3G0EZ7tP8ymfn0jEkd0dUIv43',
+  'xmgIo7KmvwcZHD3MAbswG8QRq5V2',
 };
 
 /// هوية خدمة الأدمن المستخدمة في مسار `accounts:signInWithPassword` عند تعطيل
@@ -1611,13 +1613,63 @@ class Rtdb {
     // الميجابايتات. نقرأ مفاتيح المساحات فقط عبر shallow=true (كيلوبايتات)
     // ثم نقرأ العقود الخفيفة (subscription / roster) لكل منشأة على حدة.
     final rootData = await _get('workspaces', {'shallow': 'true'});
-    if (rootData is! Map || rootData.isEmpty) return const [];
-    final wsKeys = rootData.keys
-        .map((k) => '$k')
-        .where((k) =>
-            !k.startsWith('_') && (clientOverride != null || k != 'default'))
-        .take(kMaxSubscriberScan)
-        .toList();
+    final rootMap = rootData is Map ? rootData : const <dynamic, dynamic>{};
+    final prioritizedKeys = <String>{};
+    final otherKeys = <String>{};
+
+    // فحص فهارس المشتركين والحسابات والتراخيص أولاً لضمان ظهور كافة المنشآت والفروع وعدم ضياع أي منشأة خلف حد الفحص
+    try {
+      final subIdx = await _get('workspaces/_registry/subscriptions_index');
+      if (subIdx is Map) {
+        for (final k in subIdx.keys) {
+          final s = '$k'.trim();
+          if (s.isNotEmpty && !s.startsWith('_') && s != 'default') {
+            prioritizedKeys.add(s);
+          }
+        }
+      }
+    } catch (_) {}
+    if (clientOverride == null) {
+      try {
+        final licHub = await _get(
+            'workspaces/_registry/license_hub/licenses', {'shallow': 'true'});
+        if (licHub is Map) {
+          for (final k in licHub.keys) {
+            final s = '$k'.trim();
+            if (s.isNotEmpty && !s.startsWith('_') && s != 'default') {
+              prioritizedKeys.add(s);
+            }
+          }
+        }
+      } catch (_) {}
+      try {
+        final emIdx = await _get('workspaces/_registry/emails_index');
+        if (emIdx is Map) {
+          for (final v in emIdx.values) {
+            if (v is Map) {
+              final s = asStr(v['workspaceId'] ?? v['workspace_id']).trim();
+              if (s.isNotEmpty && !s.startsWith('_') && s != 'default') {
+                prioritizedKeys.add(s);
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    for (final k in rootMap.keys) {
+      final s = '$k'.trim();
+      if (s.isNotEmpty &&
+          !s.startsWith('_') &&
+          (clientOverride != null || s != 'default') &&
+          !prioritizedKeys.contains(s)) {
+        otherKeys.add(s);
+      }
+    }
+
+    final allOrderedKeys = <String>[...prioritizedKeys, ...otherKeys];
+    if (allOrderedKeys.isEmpty) return const [];
+    final wsKeys = allOrderedKeys.take(kMaxSubscriberScan).toList();
 
     final rows = await _gather<List<SubscriberEntry>>(
       [
@@ -1625,7 +1677,7 @@ class Rtdb {
           () => _readWorkspaceEntries(
                 ws,
                 preloadedNode:
-                    rootData[ws] is Map ? rootData[ws] as Map : null,
+                    rootMap[ws] is Map ? rootMap[ws] as Map : null,
                 includeAbandoned: includeAbandoned,
               )
       ],
@@ -1727,20 +1779,9 @@ class Rtdb {
           }
         }
       }
-      if (existingIdx == null &&
-          phoneKey.isNotEmpty &&
-          entry.hasSubscriptionNode) {
-        final candIdx = indexByPhone[phoneKey];
-        if (candIdx != null) {
-          final cand = out[candIdx];
-          final s1 = entry.storeName.trim().toLowerCase();
-          final s2 = cand.storeName.trim().toLowerCase();
-          if (cand.hasSubscriptionNode &&
-              (s1.isEmpty || s2.isEmpty || s1 == s2)) {
-            existingIdx = candIdx;
-          }
-        }
-      }
+      // (حماية تعدد المنشآت والفروع للمالك الواحد):
+      // لا ندمج منشأتين مستقلتين تملكان workspaceId مختلف حتى لو تطابق رقم الهاتف،
+      // لضمان ظهور كافة فروع ومنشآت التاجر في لوحة الإدارة دون ابتلاع أو اختفاء.
 
       if (existingIdx != null) {
         final targetIdx = existingIdx;
@@ -1797,7 +1838,7 @@ class Rtdb {
   /// إعادة بناء الفهرس من قراءات خفيفة فقط: مفاتيح المساحات (shallow) مع عقود
   /// الاشتراك والأجهزة، بلا أي بيانات محاسبية أو صور.
   Future<List<SubscriberEntry>> rebuildSubscribersSummary() async {
-    final rows = await recentSubscribers(includeAbandoned: true, limit: 500);
+    final rows = await recentSubscribers(includeAbandoned: true, limit: kMaxSubscriberScan);
     if (rows.isEmpty) return rows;
     final payload = <String, dynamic>{};
     for (final e in rows) {
@@ -2195,7 +2236,21 @@ class Rtdb {
       }
     } catch (_) {}
 
-    if (live == null && latestLog == null && !includeAbandoned) {
+    if (live == null && clientOverride == null) {
+      try {
+        final subIdxNode =
+            await _get('workspaces/_registry/subscriptions_index/$enc');
+        if (subIdxNode is Map) {
+          live = subIdxNode;
+        }
+      } catch (_) {}
+    }
+
+    final hasIdentityMeta = metaNode != null &&
+        (storeFallback.isNotEmpty ||
+            emailFallback.isNotEmpty ||
+            phoneFallback.isNotEmpty);
+    if (live == null && latestLog == null && !hasIdentityMeta && !includeAbandoned) {
       return const [];
     }
 
@@ -2840,6 +2895,12 @@ class Rtdb {
 
   /// حذف مساحة العمل بالكامل ونهائياً من السحابة (Purge Workspace) دون ترك أي مخلفات سحابية،
   /// مع التحقق الصارم من كود الاستجابة 200 OK وتنظيف كافة الفهارس والروابط المرتبطة.
+  Future<void> _safeDeletePath(String path) async {
+    try {
+      await _delete(path).timeout(const Duration(seconds: 12));
+    } catch (_) {}
+  }
+
   Future<void> purgeWorkspace(String wsId) async {
     final cleanWs = wsId.trim();
     if (cleanWs.isEmpty || cleanWs == 'default' || cleanWs.startsWith('_')) {
@@ -2847,73 +2908,142 @@ class Rtdb {
     }
     final enc = Uri.encodeComponent(cleanWs);
 
-    // قراءة البريد والهاتف قبل الحذف لتنظيف فهارس البريد والهاتف وuser_workspaces
-    String ownerEmail = '';
-    String ownerPhone = '';
+    // 1. جلب بيانات المالك والهاتف وأكواد الاسترجاع قبل الحذف لتنظيف كافة الفهارس لاحقاً
+    final collectedEmails = <String>{};
+    final collectedPhones = <String>{};
+    String deviceFp = '';
+    String deviceIdRef = '';
+    String activeResetCode = '';
     try {
-      final subNode = await _get('workspaces/_registry/subscriptions_index/$enc');
-      if (subNode is Map) {
-        ownerEmail = '${subNode['owner_email'] ?? subNode['ownerEmail'] ?? subNode['email'] ?? ''}'.trim().toLowerCase();
-        ownerPhone = '${subNode['phone'] ?? subNode['owner_phone'] ?? subNode['whatsapp'] ?? ''}'.trim();
-      }
-      if (ownerEmail.isEmpty || ownerPhone.isEmpty) {
-        final metaNode = await _get('workspaces/$enc/meta');
-        if (metaNode is Map) {
-          if (ownerEmail.isEmpty) {
-            ownerEmail = '${metaNode['owner_email'] ?? metaNode['ownerEmail'] ?? metaNode['email'] ?? ''}'.trim().toLowerCase();
-          }
-          if (ownerPhone.isEmpty) {
-            ownerPhone = '${metaNode['phone'] ?? metaNode['owner_phone'] ?? metaNode['whatsapp'] ?? ''}'.trim();
-          }
+      final pre = await Future.wait<dynamic>([
+        _get('workspaces/_registry/subscriptions_index/$enc').catchError((_) => null),
+        _get('workspaces/$enc/meta').catchError((_) => null),
+        _get('workspaces/$enc/subscription').catchError((_) => null),
+        _get('workspaces/$enc/password_reset_code').catchError((_) => null),
+      ]).timeout(const Duration(seconds: 15), onTimeout: () => const [null, null, null, null]);
+
+      void collectFromMap(dynamic node) {
+        if (node is! Map) return;
+        final em = asStr(node['owner_email'] ?? node['ownerEmail'] ?? node['email'])
+            .trim()
+            .toLowerCase();
+        if (em.isNotEmpty) collectedEmails.add(em);
+        final ph = asStr(node['phone'] ?? node['owner_phone'] ?? node['whatsapp']).trim();
+        if (ph.isNotEmpty) collectedPhones.add(ph);
+        if (deviceFp.isEmpty) {
+          deviceFp = asStr(node['device_fingerprint'] ?? node['deviceFingerprint']).trim();
         }
+        if (deviceIdRef.isEmpty) {
+          deviceIdRef = asStr(node['device_id'] ?? node['deviceId']).trim();
+        }
+      }
+
+      collectFromMap(pre[0]);
+      collectFromMap(pre[1]);
+      collectFromMap(pre[2]);
+      if (pre[3] is Map) {
+        activeResetCode = asStr((pre[3] as Map)['code']).trim();
       }
     } catch (_) {}
 
-    // حذف العقدة الجذرية للمساحة بالكامل من /workspaces/{workspaceId} مع التحقق الصارم 200 OK
+    // 2. حذف العقدة الجذرية للمساحة بالكامل مع التحقق الصارم 200 OK
     await _deleteStrict200('workspaces/$enc');
-    // تنظيف الفهارس المرتبطة لمنع أي مخلفات سحابية
-    try {
-      await _delete('workspaces/_registry/subscriptions_index/$enc');
-    } catch (_) {}
-    try {
-      await _delete('workspaces/_registry/license_hub/licenses/$enc');
-    } catch (_) {}
-    try {
-      await _delete('support_chats/$enc');
-    } catch (_) {}
-    try {
-      final invIdx = await _get('workspaces/_registry/invite_index');
-      if (invIdx is Map) {
-        for (final entry in invIdx.entries) {
-          final v = entry.value;
-          if (v is Map &&
-              ('${v['ws'] ?? v['workspaceId'] ?? ''}'.trim() == cleanWs)) {
-            final codeKey = Uri.encodeComponent('${entry.key}');
-            await _delete('workspaces/_registry/invite_index/$codeKey');
+
+    // 3. حذف العقد المباشرة المرتبطة بالمنشأة بالتوازي
+    final directDeletes = <Future<void> Function()>[
+      () => _safeDeletePath('workspaces/_registry/subscriptions_index/$enc'),
+      () => _safeDeletePath('workspaces/_registry/license_hub/licenses/$enc'),
+      () => _safeDeletePath('support_chats/$enc'),
+      () => _safeDeletePath('subscription_requests/$enc'),
+      () => _safeDeletePath('workspaces/_registry/password_reset_requests/$enc'),
+      () => _safeDeletePath('workspaces/_registry/freeze_status/$enc'),
+      () => _safeDeletePath('workspaces/_registry/catalog_digests/$enc'),
+      if (activeResetCode.isNotEmpty)
+        () => _safeDeletePath(
+            'workspaces/_registry/password_reset_codes/${Uri.encodeComponent(activeResetCode)}'),
+      if (deviceFp.isNotEmpty)
+        () => _safeDeletePath('trials/${Uri.encodeComponent('${deviceFp}_$cleanWs')}'),
+      if (deviceIdRef.isNotEmpty)
+        () => _safeDeletePath(
+            'workspaces/_registry/device_to_workspace/${Uri.encodeComponent(deviceIdRef)}'),
+    ];
+    for (final em in collectedEmails) {
+      final legacyKey = _emailIndexKey(em);
+      final shaKey = _sha256EmailKey(em);
+      for (final ek in <String>{legacyKey, shaKey}) {
+        if (ek.isEmpty) continue;
+        final ekEnc = Uri.encodeComponent(ek);
+        directDeletes.add(() => _safeDeletePath('workspaces/_registry/user_workspaces/$ekEnc/$enc'));
+        directDeletes.add(() => _safeDeletePath('workspaces/_registry/emails_index/$ekEnc'));
+      }
+    }
+    for (final ph in collectedPhones) {
+      for (final pk in _phoneLookupCandidates(ph)) {
+        directDeletes.add(() =>
+            _safeDeletePath('workspaces/_registry/phones_index/${Uri.encodeComponent(pk)}'));
+      }
+    }
+    await _gather<void>(directDeletes, limit: 8);
+
+    // 4. مسح شامل لجميع الفهارس المشتركة المرتبطة بمعرف المنشأة لمنع بقاء أي أثر يتيم
+    Future<void> purgeMatchingMapEntries(
+      String basePath,
+      bool Function(dynamic value) matches,
+    ) async {
+      try {
+        final data = await _get(basePath).timeout(const Duration(seconds: 15));
+        if (data is! Map) return;
+        final tasks = <Future<void> Function()>[];
+        for (final entry in data.entries) {
+          if (matches(entry.value)) {
+            final k = Uri.encodeComponent('${entry.key}');
+            tasks.add(() => _safeDeletePath('$basePath/$k'));
           }
         }
+        if (tasks.isNotEmpty) await _gather<void>(tasks, limit: 8);
+      } catch (_) {}
+    }
+
+    bool matchesWs(dynamic v) =>
+        v is Map &&
+        asStr(v['workspaceId'] ?? v['workspace_id'] ?? v['ws']).trim() == cleanWs;
+
+    await Future.wait(<Future<void>>[
+      purgeMatchingMapEntries('workspaces/_registry/invite_index', matchesWs),
+      purgeMatchingMapEntries('workspaces/_invite_index/invites', matchesWs),
+      purgeMatchingMapEntries('invite_index', matchesWs),
+      purgeMatchingMapEntries('workspaces/_registry/device_index', matchesWs),
+      purgeMatchingMapEntries('workspaces/_registry/device_to_workspace', (v) {
+        if (v is String) return v.trim() == cleanWs;
+        return matchesWs(v);
+      }),
+      purgeMatchingMapEntries('workspaces/_registry/emails_index', matchesWs),
+      purgeMatchingMapEntries('workspaces/_registry/phones_index', matchesWs),
+      purgeMatchingMapEntries('workspaces/_registry/password_reset_codes', matchesWs),
+      purgeMatchingMapEntries('workspaces/_registry/accounts_index', matchesWs),
+      purgeMatchingMapEntries('accounts_index', matchesWs),
+      purgeMatchingMapEntries('trials', matchesWs),
+    ]);
+
+    // تنظيف user_workspaces إذا احتوت على المنشأة المحذوفة تحت أي مفتاح بريد
+    try {
+      final uw = await _get('workspaces/_registry/user_workspaces')
+          .timeout(const Duration(seconds: 15));
+      if (uw is Map) {
+        final uwDeletes = <Future<void> Function()>[];
+        for (final outer in uw.entries) {
+          final v = outer.value;
+          if (v is Map && v.containsKey(cleanWs)) {
+            final ek = Uri.encodeComponent('${outer.key}');
+            uwDeletes.add(
+                () => _safeDeletePath('workspaces/_registry/user_workspaces/$ek/$enc'));
+          }
+        }
+        if (uwDeletes.isNotEmpty) await _gather<void>(uwDeletes, limit: 8);
       }
     } catch (_) {}
-    if (ownerEmail.isNotEmpty) {
-      final emailKey = ownerEmail.replaceAll('.', ',').replaceAll(RegExp(r'[#\$\[\]/]'), '_');
-      try {
-        await _delete('workspaces/_registry/user_workspaces/$emailKey/$enc');
-      } catch (_) {}
-      try {
-        await _delete('workspaces/_registry/emails_index/$emailKey');
-      } catch (_) {}
-    }
-    final cleanDigits = ownerPhone.replaceAll(RegExp(r'[^\d]'), '');
-    if (cleanDigits.length >= 7) {
-      final normPhone = cleanDigits.startsWith('00')
-          ? '+${cleanDigits.substring(2)}'
-          : '+$cleanDigits';
-      final phoneKey = normPhone.replaceAll(RegExp(r'[.#\$\[\]/]'), '_');
-      try {
-        await _delete('workspaces/_registry/phones_index/$phoneKey');
-      } catch (_) {}
-    }
-    // إزالة صف المنشأة من فهرس الملخص كي لا تظهر في قائمة المشتركين.
+
+    // 5. إزالة صف المنشأة من فهرس الملخص السريع كي لا تظهر في قائمة المشتركين
     await dropSubscriberSummary(cleanWs);
   }
 
@@ -3262,6 +3392,136 @@ extension RtdbMetrics on Rtdb {
   }
 
   // ==========================================================================
+  // 🔐 توليد كود استرجاع كلمة المرور للمنشأة (بديلاً عن التغيير المباشر)
+  Future<Map<String, dynamic>> adminGeneratePasswordResetCode({
+    required String workspaceId,
+    String ownerEmail = '',
+    String phone = '',
+    String storeName = '',
+  }) async {
+    final ws = workspaceId.trim();
+    if (ws.isEmpty) {
+      throw Exception('معرّف المنشأة فارغ.');
+    }
+    final enc = Uri.encodeComponent(ws);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final expiresAt = now + (60 * 60 * 1000); // 60 دقيقة
+
+    // إبطال وحذف أي كود استرجاع سابق لنفس المنشأة قبل إصدار الكود الجديد
+    try {
+      final prev = await _get('workspaces/$enc/password_reset_code');
+      if (prev is Map) {
+        final oldCode = asStr(prev['code']).trim();
+        if (oldCode.isNotEmpty) {
+          await _delete('workspaces/_registry/password_reset_codes/${Uri.encodeComponent(oldCode)}');
+        }
+      }
+    } catch (_) {}
+
+    final rng = Random.secure();
+    final code = '${rng.nextInt(900000) + 100000}';
+
+    String effectiveEmail = ownerEmail.trim().toLowerCase();
+    String effectivePhone = phone.trim();
+    String effectiveStore = storeName.trim();
+    try {
+      final meta = await _get('workspaces/$enc/meta');
+      if (meta is Map) {
+        if (effectiveEmail.isEmpty) {
+          effectiveEmail = asStr(meta['owner_email']).trim().toLowerCase();
+        }
+        if (effectivePhone.isEmpty) {
+          effectivePhone = _pick(meta['phone'], meta['phone_number'], '').trim();
+        }
+        if (effectiveStore.isEmpty) {
+          effectiveStore = asStr(meta['storeName'] ?? meta['store_name']).trim();
+        }
+      }
+    } catch (_) {}
+
+    final payload = <String, dynamic>{
+      'code': code,
+      'workspace_id': ws,
+      'store_name': effectiveStore,
+      'owner_email': effectiveEmail,
+      'phone': effectivePhone,
+      'created_at': now,
+      'expires_at': expiresAt,
+      'used': false,
+      'used_at': null,
+      'attempts': 0,
+      'created_by': 'admin_app',
+    };
+
+    await _put('workspaces/$enc/password_reset_code', payload);
+
+    try {
+      await _put('workspaces/_registry/password_reset_codes/$code', <String, dynamic>{
+        'code': code,
+        'workspace_id': ws,
+        'store_name': effectiveStore,
+        'owner_email': effectiveEmail,
+        'phone': effectivePhone,
+        'expires_at': expiresAt,
+        'used': false,
+        'created_at': now,
+      });
+    } catch (_) {}
+
+    try {
+      await _put('workspaces/$enc/admin_log/$now', <String, Object?>{
+        'action': 'admin_generate_password_reset_code',
+        'workspace_id': ws,
+        'code': code,
+        'expires_at': expiresAt,
+        'created_at': now,
+      });
+    } catch (_) {}
+
+    return payload;
+  }
+
+  /// إلغاء كود استرجاع كلمة المرور للمنشأة فوراً
+  Future<void> adminRevokePasswordResetCode({
+    required String workspaceId,
+  }) async {
+    final ws = workspaceId.trim();
+    if (ws.isEmpty) return;
+    final enc = Uri.encodeComponent(ws);
+    try {
+      final existing = await _get('workspaces/$enc/password_reset_code');
+      if (existing is Map) {
+        final code = asStr(existing['code']).trim();
+        if (code.isNotEmpty) {
+          await _delete('workspaces/_registry/password_reset_codes/$code');
+        }
+      }
+      await _delete('workspaces/$enc/password_reset_code');
+    } catch (_) {}
+  }
+
+  /// قراءة كود الاسترجاع النشط للمنشأة إن وجد وكان غير منتهٍ وغير مستهلك
+  Future<Map<String, dynamic>?> adminGetActivePasswordResetCode({
+    required String workspaceId,
+  }) async {
+    final ws = workspaceId.trim();
+    if (ws.isEmpty) return null;
+    final enc = Uri.encodeComponent(ws);
+    try {
+      final res = await _get('workspaces/$enc/password_reset_code');
+      if (res is Map) {
+        final code = asStr(res['code']).trim();
+        final used = res['used'] == true;
+        final exp = asMs(res['expires_at']);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (code.isNotEmpty && !used && exp > now) {
+          return Map<String, dynamic>.from(res);
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   // 🔐 إدارة وتغيير كلمة المرور للمنشأة من تطبيق الأدمن + استعادة Gemini الذكية
   // ==========================================================================
 
@@ -3376,6 +3636,15 @@ extension RtdbMetrics on Rtdb {
     return 'v2\$${base64Encode(salt)}\$${_hexBytes(digest)}';
   }
 
+  static String _sha256Hex(String raw) =>
+      _hexBytes(_sha256Bytes(utf8.encode(raw)));
+
+  static String _sha256EmailKey(String email) {
+    final e = email.trim().toLowerCase();
+    if (e.isEmpty) return '';
+    return _sha256Hex(e);
+  }
+
   static String _emailIndexKey(String email) {
     final e = email.trim().toLowerCase();
     if (e.isEmpty) return '';
@@ -3393,113 +3662,29 @@ extension RtdbMetrics on Rtdb {
     return digits;
   }
 
-  /// تحديث حقل `password_hash` في عقدة المنشأة المستهدفة (`/workspaces/{ws}/meta/password_hash`)
-  /// بشكل مباشر وآمن باستخدام صلاحيات الأدمن، مع تحديث فهارس الحسابات المرتبطة إن وجدت.
-  Future<String> adminUpdateWorkspacePassword({
-    required String workspaceId,
-    required String newPassword,
-    String ownerEmail = '',
-    String phone = '',
-  }) async {
-    final ws = workspaceId.trim();
-    final cleanPwd = newPassword.trim();
-    if (ws.isEmpty) {
-      throw Exception('معرّف المنشأة فارغ.');
+  /// إرجاع كافة مفاتيح البحث المحتملة للرقم في phones_index (المعياري SHA-256 + التراثي)
+  static List<String> _phoneLookupCandidates(String rawPhone) {
+    final cleanDigits = rawPhone.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanDigits.length < 6) return const [];
+    final variants = <String>{};
+    final no00 = cleanDigits.startsWith('00') ? cleanDigits.substring(2) : cleanDigits;
+    variants.add(cleanDigits);
+    variants.add(no00);
+    if (no00.startsWith('0') && no00.length >= 10) {
+      variants.add(no00.substring(1));
     }
-    if (cleanPwd.length < 4) {
-      throw Exception('يجب ألا تقل كلمة المرور الجديدة عن 4 محارف.');
+    final keys = <String>[];
+    for (final v in variants) {
+      if (v.isEmpty) continue;
+      keys.add(_sha256Hex('phone:$v'));
+      keys.add(_sha256Hex('phone:+$v'));
+      keys.add(v);
+      keys.add('+$v'.replaceAll(RegExp(r'[.#$\[\]/]'), '_'));
     }
-
-    final passwordHash = hashWorkspacePassword(cleanPwd);
-    final enc = Uri.encodeComponent(ws);
-    final now = DateTime.now().millisecondsSinceEpoch;
-
-    // 1. قراءة بيانات المنشأة الحالية لاكتشاف البريد والهاتف المرتبطين بالفهارس
-    String effectiveEmail = ownerEmail.trim().toLowerCase();
-    String effectivePhone = phone.trim();
-    try {
-      final meta = await _get('workspaces/$enc/meta');
-      if (meta is Map) {
-        if (effectiveEmail.isEmpty) {
-          effectiveEmail = asStr(meta['owner_email']).trim().toLowerCase();
-        }
-        if (effectivePhone.isEmpty) {
-          effectivePhone =
-              _pick(meta['phone'], meta['phone_number'], '').trim();
-        }
-      }
-      if (effectivePhone.isEmpty || effectiveEmail.isEmpty) {
-        final sub = await _get('workspaces/$enc/subscription');
-        if (sub is Map) {
-          if (effectiveEmail.isEmpty) {
-            effectiveEmail = asStr(sub['owner_email']).trim().toLowerCase();
-          }
-          if (effectivePhone.isEmpty) {
-            effectivePhone =
-                _pick(sub['phone'], sub['phone_number'], '').trim();
-          }
-        }
-      }
-    } catch (_) {}
-
-    // 2. التحديث المباشر والآمن لعقدة `/workspaces/{ws}/meta/password_hash`
-    await _patch('workspaces/$enc/meta', <String, Object?>{
-      'password_hash': passwordHash,
-      'password_updated_at': now,
-      'password_updated_by': 'admin_app',
-    });
-
-    // 3. تحديث فهارس الحسابات المرتبطة (`emails_index` و `phones_index`) إن وجدت
-    final emailKey = _emailIndexKey(effectiveEmail);
-    if (emailKey.isNotEmpty) {
-      try {
-        final existingEmailIdx = await _get(
-            'workspaces/_registry/emails_index/${Uri.encodeComponent(emailKey)}');
-        if (existingEmailIdx is Map) {
-          await _patch(
-            'workspaces/_registry/emails_index/${Uri.encodeComponent(emailKey)}',
-            <String, Object?>{
-              'password_hash': passwordHash,
-              'updated_at': now,
-            },
-          );
-        }
-      } catch (_) {}
-    }
-
-    final phoneKey = _phoneIndexKey(effectivePhone);
-    if (phoneKey.isNotEmpty) {
-      try {
-        final existingPhoneIdx = await _get(
-            'workspaces/_registry/phones_index/${Uri.encodeComponent(phoneKey)}');
-        if (existingPhoneIdx is Map) {
-          await _patch(
-            'workspaces/_registry/phones_index/${Uri.encodeComponent(phoneKey)}',
-            <String, Object?>{
-              'password_hash': passwordHash,
-              'updated_at': now,
-            },
-          );
-        }
-      } catch (_) {}
-    }
-
-    // 4. توثيق العملية في سجل الإدارة للمنشأة
-    try {
-      await _put('workspaces/$enc/admin_log/$now', <String, Object?>{
-        'action': 'admin_change_password',
-        'workspace_id': ws,
-        'updated_at': now,
-      });
-    } catch (_) {}
-
-    return passwordHash;
+    return keys.where((k) => k.isNotEmpty).toSet().toList();
   }
 
   /// فك تشفير والتحقق من حزمة `nexora-ai-rpc` البرمجية المشفرة المرسلة من العميل.
-  /// (R-01/R-02) التحقق من حزمة الاستعادة — موحّد مع العميل عبر
-  /// `RecoveryPacket`: نفس مفاتيح المظروف ونفس توقيع HMAC-SHA256.
-  /// أي حزمة لا تجتاز التوقيع تُرفض قبل تفسير أي حقل.
   static Map<String, dynamic>? decodeAndVerifyAiRecoveryPacket(
       String rawMessage) {
     final packet = RecoveryPacket.decode(rawMessage);
@@ -3518,19 +3703,18 @@ extension RtdbMetrics on Rtdb {
     };
   }
 
-  /// توليد كلمة مرور مؤقتة وتحليل طلب العميل عبر فهرس `phones_index` ومساعد Gemini،
-  /// وتحديث `/workspaces/{ws}/meta/password_hash` آلياً عند مطابقة البيانات الموثقة.
+  /// تحليل طلب استعادة كلمة المرور عبر فهرس `phones_index` وتوليد كود استرجاع لمرة واحدة (60 دقيقة)
+  /// دون تعديل أو كشف كلمة مرور المستخدم مباشرة من الإدارة.
   Future<Map<String, dynamic>> processSmartSupportPasswordRecovery({
     required String messageText,
     String workspaceIdHint = '',
   }) async {
     final packet = decodeAndVerifyAiRecoveryPacket(messageText);
     String phoneCandidate =
-        packet != null ? asStr(packet['phone_key']) : '';
+        packet != null ? asStr(packet['phone_raw'] ?? packet['phone_key']) : '';
     String deviceCandidate =
         packet != null ? asStr(packet['device_id']) : '';
 
-    // إذا لم يُعثر على رقم الهاتف مباشرة من الحزمة المشفرة، نستخرج الرقم من النص
     if (phoneCandidate.isEmpty) {
       final digitsMatch =
           RegExp(r'(\+?\d[\d\s\-]{7,16}\d)').firstMatch(messageText);
@@ -3539,17 +3723,23 @@ extension RtdbMetrics on Rtdb {
       }
     }
 
-    final phoneKey = _phoneIndexKey(phoneCandidate);
-    if (phoneKey.isEmpty) {
-      throw Exception(
-          'تعذر التحقق: الرسالة لا تتضمن كود استعادة مشفر (nexora-ai-rpc) أو رقم هاتف صالح للمطابقة في phones_index.');
+    Map<String, dynamic>? indexNode;
+    if (packet != null && asStr(packet['phone_key']).trim().isNotEmpty) {
+      final directKey = asStr(packet['phone_key']).trim();
+      final directNode = await _get(
+          'workspaces/_registry/phones_index/${Uri.encodeComponent(directKey)}');
+      if (directNode is Map) {
+        indexNode = <String, dynamic>{
+          'phone_key': directKey,
+          ...Map<String, dynamic>.from(directNode),
+        };
+      }
     }
+    indexNode ??= await lookupPhoneInCloudIndex(phoneCandidate);
 
-    final indexNode = await _get(
-        'workspaces/_registry/phones_index/${Uri.encodeComponent(phoneKey)}');
-    if (indexNode is! Map) {
+    if (indexNode == null) {
       throw Exception(
-          'رقم الهاتف ($phoneKey) غير موجود في فهرس phones_index السحابي الموثق.');
+          'تعذر العثور على الرقم في فهرس phones_index السحابي الموثق.');
     }
 
     final verifiedWs = _pick(
@@ -3559,50 +3749,57 @@ extension RtdbMetrics on Rtdb {
     ).trim();
     if (verifiedWs.isEmpty) {
       throw Exception(
-          'تعذر تحديد المنشأة المرتبطة برقم الهاتف ($phoneKey) في phones_index.');
+          'تعذر تحديد المنشأة المرتبطة برقم الهاتف في phones_index.');
     }
 
-    // توليد كلمة مرور مؤقتة من 8 محارف وتحديث المنشأة والفهارس بصلاحية الأدمن
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final rnd = Random.secure();
-    final tempPassword =
-        List.generate(8, (_) => chars[rnd.nextInt(chars.length)]).join();
-
-    await adminUpdateWorkspacePassword(
+    final effectivePhone =
+        asStr(indexNode['phone'] ?? phoneCandidate).trim();
+    final generated = await adminGeneratePasswordResetCode(
       workspaceId: verifiedWs,
-      newPassword: tempPassword,
-      ownerEmail: asStr(indexNode['owner_email']),
-      phone: phoneKey,
+      ownerEmail: asStr(indexNode['owner_email'] ?? indexNode['email']),
+      phone: effectivePhone,
+      storeName: asStr(indexNode['store_name'] ?? indexNode['storeName']),
     );
+    final resetCode = asStr(generated['code']).trim();
+    final expiresAt = asMs(generated['expires_at']);
 
-    // (R-04) لا تُرسل كلمة المرور داخل محادثة الدعم إطلاقًا: تُعرض للمشرف
-    // فقط في نافذة مستقلة، ويُرسلها هو عبر واتساب رقم المنشأة الموثق.
+    // كود الاسترجاع لا يُرسل في محادثة الدعم: يُعرض للمشرف لتسليمه عبر واتساب الموثق.
     final replyMessage =
-        'تم التحقق من حزمة الاستعادة ومطابقة رقم الهاتف ($phoneKey) في فهرس المنشأة ($verifiedWs) بنجاح ✓\n'
-        'تم تحديث كلمة المرور من لوحة الإدارة. سيتواصل معك الدعم عبر واتساب '
-        'على رقمك المسجل لتسليم بيانات الدخول، ولن تُرسل هنا حفاظًا على الأمان.';
+        'تم التحقق من طلب الاستعادة ومطابقة بيانات المنشأة ($verifiedWs) بنجاح ✓\n'
+        'تم إصدار كود استرجاع لمرة واحدة صالح لمدة 60 دقيقة؛ سيتواصل معك الدعم عبر واتساب '
+        'على رقمك المسجل لتسليم الكود، لتقوم بإدخاله في التطبيق وتعيين كلمة مرور جديدة من اختيارك.';
 
     return <String, dynamic>{
       'verified': true,
       'workspace_id': verifiedWs,
-      'phone': phoneKey,
+      'phone': effectivePhone,
       'device_id': deviceCandidate,
-      'temporary_password': tempPassword,
+      'reset_code': resetCode,
+      'expires_at': expiresAt,
       'reply_message': replyMessage,
     };
   }
 
-  /// التحقق المباشر من رقم هاتف في فهرس `/workspaces/_registry/phones_index`.
+  /// التحقق المباشر من رقم هاتف في فهرس `/workspaces/_registry/phones_index`
+  /// (يدعم مفاتيح SHA-256 المعتمدة في المحاسب بلاس و v2 بالإضافة إلى المفاتيح التراثية).
   Future<Map<String, dynamic>?> lookupPhoneInCloudIndex(String rawPhone) async {
-    final phoneKey = _phoneIndexKey(rawPhone);
-    if (phoneKey.isEmpty) return null;
-    final node = await _get(
-        'workspaces/_registry/phones_index/${Uri.encodeComponent(phoneKey)}');
-    if (node is Map) {
-      return <String, dynamic>{
-        'phone_key': phoneKey,
-        ...Map<String, dynamic>.from(node),
-      };
+    final rawTrim = rawPhone.trim();
+    if (rawTrim.isEmpty) return null;
+    final candidates = <String>[
+      if (RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(rawTrim)) rawTrim.toLowerCase(),
+      ..._phoneLookupCandidates(rawTrim),
+    ];
+    for (final key in candidates) {
+      try {
+        final node = await _get(
+            'workspaces/_registry/phones_index/${Uri.encodeComponent(key)}');
+        if (node is Map) {
+          return <String, dynamic>{
+            'phone_key': key,
+            ...Map<String, dynamic>.from(node),
+          };
+        }
+      } catch (_) {}
     }
     return null;
   }
@@ -3622,9 +3819,8 @@ extension RtdbMetrics on Rtdb {
       '- عقد المساحات: `/workspaces/{ws}/meta` (تضم `password_hash`, `owner_email`, `phone`, `store_name`) و `/workspaces/{ws}/subscription`.\n'
       '- فهارس التحقق السحابية: `/workspaces/_registry/phones_index/{phoneKey}` و `/workspaces/_registry/emails_index/{emailKey}`.\n'
       '- طلبات استعادة كلمات المرور: `/workspaces/_registry/password_reset_requests/{ws}` وحزم `nexora-ai-rpc` المشفرة بتوقيع SHA-256.\n'
+      '- ملاحظة أمنية: يُمنع تغيير كلمة مرور العميل مباشرة من الإدارة؛ يتم فقط توليد كود استرجاع لمرة واحدة (60 دقيقة).\n'
       '- لتنفيذ أي إجراء إداري فعلي في السحابة فوراً أثناء ردك، أدرج في نهاية ردك وسم أمر تنفيذي بصيغة JSON واحدة أو أكثر على الشكل التالي:\n'
-      '  <admin_action>{"op":"change_password","workspace_id":"WS_ID","new_password":"NEW_PASS"}</admin_action>\n'
-      '  أو لتوليد كلمة مرور مؤقتة آلياً بعد التحقق من رقم الهاتف في phones_index:\n'
       '  <admin_action>{"op":"reset_password_by_phone","phone":"PHONE_NUMBER","workspace_id":"OPTIONAL_WS_ID"}</admin_action>\n'
       '  أو للتحقق من رقم هاتف في phones_index:\n'
       '  <admin_action>{"op":"verify_phone","phone":"PHONE_NUMBER"}</admin_action>\n'
@@ -3712,10 +3908,7 @@ extension RtdbMetrics on Rtdb {
     switch (op) {
       case 'change_password':
       case 'admin_update_password':
-        // (R-03/R-04) كلمة المرور لا يعتمدها النموذج ولا تُعاد في نص:
-        // تُنشأ من واجهة الموافقة بعد ضغط المشرف، ولا تُرسل إلا عبر واتساب.
-        return '⛔ تغيير كلمة المرور يتطلب موافقة المشرف من واجهة '
-            '«اعتماد طلب الاستعادة» — لا يُنفَّذ من نص المساعد.';
+        return '⛔ تم إلغاء التغيير المباشر لكلمة المرور من الإدارة؛ استخدم نافذة «توليد كود استرجاع كلمة المرور» ليختار العميل كلمة مروره بنفسه.';
 
       case 'reset_password_by_phone':
       case 'smart_recovery':
@@ -3880,7 +4073,7 @@ const String kOwnerSystemInstruction = '''
 const String kClientSupportSystemInstruction = '''
 أنت موظف دعم فني بشري محترف لمنظومة "المحاسب" وتطبيق التراخيص.
 - شخصيتك والأسلوب: إنسان حقيقي، لبق، متفهم، هادئ، ومتعاون إلى أقصى حد. يُمنع منعاً باتاً السخرية أو التلميح بالمزاح أو استخدام لهجة غير رسمية مع العملاء.
-- مهمتك: مساعدة أصحاب المحلات في حل المشاكل الشائعة خطوة بخطوة (إعدادات الربط، الباركود، الطابعات، وتفعيل التراخيص)، ومعالجة طلبات استعادة كلمات المرور الموثقة عبر فهرس `phones_index` وحزم `nexora-ai-rpc` المشفرة وتوليد كلمات مرور مؤقتة وتحديث `/workspaces/{ws}/meta/password_hash` آلياً عند مطابقة البيانات الموثقة.
+- مهمتك: مساعدة أصحاب المحلات في حل المشاكل الشائعة خطوة بخطوة (إعدادات الربط، الباركود، الطابعات، وتفعيل التراخيص)، ومعالجة طلبات استعادة كلمات المرور الموثقة عبر فهرس `phones_index` وحزم `nexora-ai-rpc` المشفرة وإصدار كود استرجاع لمرة واحدة (صالح 60 دقيقة) ليقوم العميل بتعيين كلمة مروره بنفسه.
 - قاعدة التصعيد الإلزامية (Human Escalation):
   إذا واجه العميل مشكلة فنية معقدة، خطأ غير مألوف في المزامنة أو قاعدة البيانات، أو طلباً مالياً/إدارياً خارج الصلاحيات:
   يُمنع التخمين أو تقديم حلول غير مؤكدة، والرد حصراً بصيغة:
