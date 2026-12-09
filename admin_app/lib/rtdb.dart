@@ -2968,8 +2968,8 @@ class Rtdb {
             'workspaces/_registry/device_to_workspace/${Uri.encodeComponent(deviceIdRef)}'),
     ];
     for (final em in collectedEmails) {
-      final legacyKey = _emailIndexKey(em);
-      final shaKey = _sha256EmailKey(em);
+      final legacyKey = RtdbMetrics._emailIndexKey(em);
+      final shaKey = RtdbMetrics._sha256EmailKey(em);
       for (final ek in <String>{legacyKey, shaKey}) {
         if (ek.isEmpty) continue;
         final ekEnc = Uri.encodeComponent(ek);
@@ -2978,7 +2978,7 @@ class Rtdb {
       }
     }
     for (final ph in collectedPhones) {
-      for (final pk in _phoneLookupCandidates(ph)) {
+      for (final pk in RtdbMetrics._phoneLookupCandidates(ph)) {
         directDeletes.add(() =>
             _safeDeletePath('workspaces/_registry/phones_index/${Uri.encodeComponent(pk)}'));
       }
@@ -3668,6 +3668,8 @@ extension RtdbMetrics on Rtdb {
     if (cleanDigits.length < 6) return const [];
     final variants = <String>{};
     final no00 = cleanDigits.startsWith('00') ? cleanDigits.substring(2) : cleanDigits;
+    final normKey = _phoneIndexKey(rawPhone);
+    if (normKey.isNotEmpty) variants.add(normKey);
     variants.add(cleanDigits);
     variants.add(no00);
     if (no00.startsWith('0') && no00.length >= 10) {
