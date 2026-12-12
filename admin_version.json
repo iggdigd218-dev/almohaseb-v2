@@ -1,9 +1,9 @@
 {
   "version": "1.8.15+65",
-  "sha256": "3894562369d50ff69bfe0774f5083a43a9f4e82b9db5695318eb16a89b7987ee",
+  "sha256": "c2f97808d9d2a03719bb8b08c6499bc104dc56017c04cfee35d43d02453f0b1e",
   "sha256Variants": {
-    "arm64": "3894562369d50ff69bfe0774f5083a43a9f4e82b9db5695318eb16a89b7987ee",
-    "armv7": "64219700644d97c33f6fcbb49fd7807bfd2a4aca9f6ba77b806647ee918634c1"
+    "arm64": "c2f97808d9d2a03719bb8b08c6499bc104dc56017c04cfee35d43d02453f0b1e",
+    "armv7": "b088d4ff29713dcfc57ad795822d1bde4f77d918b63273feeb365cfc2ba560ea"
   },
   "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/admin-latest",
   "downloads": {
@@ -20,6 +20,6 @@
       "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/admin-latest/license-admin-armv7.apk"
     }
   },
-  "publishedAt": "2026-12-09T22:05:44Z",
+  "publishedAt": "2026-12-12T23:26:54Z",
   "notes": "• إصلاح عرض جميع الأجهزة المتصلة للمنشأة (Roster + Devices) ومنع المساحات المهجورة من اختطاف معرف المنشآت النشطة.\n• ترقية فهرس الملخص السحابي (Schema v2) لتصحيح البيانات المخزنة مؤقتاً تلقائياً عند التحديث.\n• حماية سجل الأجهزة المشتركة بنفس البريد الإلكتروني أثناء المزامنة السحابية."
 }
