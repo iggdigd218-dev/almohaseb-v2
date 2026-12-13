@@ -60,6 +60,7 @@ class PhoneWorkspaceRecoveryResult {
   final String storeName;
   final String ownerEmail;
   final String phone;
+  final String passwordHash;
   final bool isLocal;
 
   const PhoneWorkspaceRecoveryResult({
@@ -67,6 +68,7 @@ class PhoneWorkspaceRecoveryResult {
     required this.storeName,
     required this.ownerEmail,
     required this.phone,
+    this.passwordHash = '',
     this.isLocal = false,
   });
 }
@@ -247,6 +249,17 @@ enum AccountLinkOutcome {
 class AccountWorkspace {
   AccountWorkspace._();
 
+  /// يُضبط إلى `true` عندما يرفض الخادم (401/403) سحب بيانات المنشأة أثناء التبديل أو الاستعادة.
+  static bool lastSwitchAuthDenied = false;
+
+  static String _firstNonEmpty(Iterable<Object?> values) {
+    for (final v in values) {
+      final s = '${v ?? ''}'.trim();
+      if (s.isNotEmpty) return s;
+    }
+    return '';
+  }
+
   static String _indexPath(String base, String uid) =>
       '${base.replaceAll(RegExp(r'/+$'), '')}/workspaces/_registry/'
       'accounts_index/${Uri.encodeComponent(uid)}.json';
@@ -367,24 +380,36 @@ class AccountWorkspace {
     return res;
   }
 
-  /// قراءة مساحة العمل المرتبطة برقم الهاتف (مع الرمز الدولي) من الفهرس المحلي والسحابي.
+  /// قراءة مساحة العمل المرتبطة برقم الهاتف (مع الرمز الدولي وكافة الصيغ المحتملة) من الفهرس المحلي والسحابي.
   static Future<String> lookupByPhone({
     required String backendUrl,
     required String phone,
     String excludeWorkspaceId = '',
+    String countryDialCode = '+967',
   }) async {
     final norm = normalizePhone(phone);
     if (norm.length < 7) return '';
     final cleanExclude = excludeWorkspaceId.trim();
+    final candidates = phoneRecoveryCandidates(
+      phone,
+      countryDialCode: countryDialCode,
+    );
 
-    // 1) فحص المنشآت المحفوظة محلياً على الجهاز
+    // 1) فحص المنشآت المحفوظة محلياً على الجهاز بكافة صيغ الرقم المحتملة
     try {
       final localList = await findLocalWorkspacesOnDevice();
       for (final ws in localList) {
         final wId = ws.workspaceId.trim();
         if (wId.isEmpty || wId == 'default' || wId == cleanExclude) continue;
         final wPhone = normalizePhone(ws.phone);
-        if (wPhone.isNotEmpty && wPhone == norm) {
+        if (wPhone.isEmpty) continue;
+        final matched = candidates.any(
+          (c) =>
+              wPhone == c ||
+              (c.length >= 8 && wPhone.endsWith(c)) ||
+              (wPhone.length >= 8 && c.endsWith(wPhone)),
+        );
+        if (matched) {
           return wId;
         }
       }
@@ -392,29 +417,27 @@ class AccountWorkspace {
 
     if (backendUrl.trim().isEmpty) return '';
 
-    // 2) فحص فهرس الهواتف السحابي السريع (/workspaces/_registry/phones_index)
-    try {
-      final res = await _authedGet(
-        _phoneIndexPath(backendUrl, norm),
-        timeout: const Duration(seconds: 10),
-      );
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        final body = utf8.decode(res.bodyBytes).trim();
-        if (body.isNotEmpty && body != 'null') {
-          final m = jsonDecode(body);
-          if (m is Map) {
-            final ws = '${m['workspaceId'] ?? ''}'.trim();
-            if (ws.isNotEmpty && ws != 'default' && ws != cleanExclude) {
-              return ws;
+    // 2) فحص فهرس الهواتف السحابي السريع (/workspaces/_registry/phones_index) لجميع صيغ الرقم
+    for (final cand in candidates) {
+      try {
+        final res = await _authedGet(
+          _phoneIndexPath(backendUrl, cand),
+          timeout: const Duration(seconds: 10),
+        );
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          final body = utf8.decode(res.bodyBytes).trim();
+          if (body.isNotEmpty && body != 'null') {
+            final m = jsonDecode(body);
+            if (m is Map) {
+              final ws = '${m['workspaceId'] ?? m['workspace_id'] ?? ''}'.trim();
+              if (ws.isNotEmpty && ws != 'default' && ws != cleanExclude) {
+                return ws;
+              }
             }
           }
         }
-      }
-    } catch (_) {}
-
-    // (تدقيق 2026-11-04) أُلغي سحب عقدة subscriptions_index.json الكاملة —
-    // فهرس phones_index الموحد (بمفتاح SHA-256) هو المرجع الوحيد للهواتف؛
-    // حفاظاً على الخصوصية والباندويث.
+      } catch (_) {}
+    }
 
     return '';
   }
@@ -426,6 +449,7 @@ class AccountWorkspace {
     required String workspaceId,
     String email = '',
     String passwordHash = '',
+    String countryDialCode = '+967',
   }) async {
     final norm = normalizePhone(phone);
     if (norm.length < 7 || workspaceId.isEmpty || workspaceId == 'default') {
@@ -436,34 +460,54 @@ class AccountWorkspace {
         backendUrl: backendUrl,
         phone: norm,
         excludeWorkspaceId: workspaceId,
+        countryDialCode: countryDialCode,
       );
       if (existingWs.isNotEmpty && existingWs != workspaceId) {
         // رقم الهاتف مسجّل مسبقاً لمساحة أخرى — يمنع التكرار منعاً باتاً.
         return false;
       }
+      final bodyPayload = jsonEncode({
+        'workspaceId': workspaceId,
+        'phone': norm,
+        if (email.trim().isNotEmpty) 'email': email.trim().toLowerCase(),
+        if (passwordHash.trim().isNotEmpty)
+          'password_hash': passwordHash.trim(),
+        'updated_at': {'.sv': 'timestamp'},
+      });
       await _authedPatch(
         _phoneIndexPath(backendUrl, norm),
-        body: jsonEncode({
-          'workspaceId': workspaceId,
-          'phone': norm,
-          if (email.trim().isNotEmpty) 'email': email.trim().toLowerCase(),
-          if (passwordHash.trim().isNotEmpty)
-            'password_hash': passwordHash.trim(),
-          'updated_at': {'.sv': 'timestamp'},
-        }),
+        body: bodyPayload,
       );
+      // حفظ الصيغة المحلية بدون رمز الدولة/بالصفر أيضاً إن لم تكن مرتبطة بمساحة أخرى لسهولة الدخول
+      final dialDigits = normalizePhone(countryDialCode);
+      if (dialDigits.isNotEmpty && norm.startsWith(dialDigits)) {
+        final localShort = norm.substring(dialDigits.length);
+        if (localShort.length >= 7) {
+          try {
+            await _authedPatch(
+              _phoneIndexPath(backendUrl, '0$localShort'),
+              body: bodyPayload,
+              timeout: const Duration(seconds: 7),
+            );
+          } catch (_) {}
+        }
+      }
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  /// توليد قائمة صيغ رقم الهاتف المحتملة (مع رمز الدولة وبدونه) للبحث المرن في الفهرس.
-  static List<String> _phoneRecoveryCandidates(
+  /// توليد قائمة صيغ رقم الهاتف المحتملة (مع رمز الدولة وبدونه والبدء بصفر) للبحث المرن في الفهرس.
+  static List<String> phoneRecoveryCandidates(
     String rawPhone, {
     String countryDialCode = '+967',
   }) {
-    final normInput = normalizePhone(rawPhone);
+    var raw = rawPhone.trim();
+    if (raw.endsWith('@almohaseb.local')) {
+      raw = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    }
+    final normInput = normalizePhone(raw);
     if (normInput.length < 7) return const [];
     final dialDigits = normalizePhone(countryDialCode);
     final set = <String>{normInput};
@@ -487,6 +531,12 @@ class AccountWorkspace {
     }
     return set.toList();
   }
+
+  static List<String> _phoneRecoveryCandidates(
+    String rawPhone, {
+    String countryDialCode = '+967',
+  }) =>
+      phoneRecoveryCandidates(rawPhone, countryDialCode: countryDialCode);
 
   /// البحث عن المنشأة المرتبطة برقم الهاتف (محلياً وسحابياً) لاستعادة الحساب وكلمة المرور عبر الواتساب.
   static Future<PhoneWorkspaceRecoveryResult?> lookupWorkspaceByPhoneForRecovery({
@@ -599,6 +649,42 @@ class AccountWorkspace {
       } catch (_) {}
     }
 
+    // 3) فحص مساحات العمل في user_workspaces بالبريد الداخلي المشتق من الهاتف
+    for (final cand in candidates) {
+      final internalEmail = internalEmailForPhone(cand);
+      try {
+        final uwRes = await _authedGet(
+          '$root/workspaces/_registry/user_workspaces/${emailToKey(internalEmail)}.json',
+          timeout: const Duration(seconds: 7),
+        );
+        if (uwRes.statusCode >= 200 && uwRes.statusCode < 300) {
+          final body = utf8.decode(uwRes.bodyBytes).trim();
+          if (body.isNotEmpty && body != 'null') {
+            final uwMap = jsonDecode(body);
+            if (uwMap is Map && uwMap.isNotEmpty) {
+              for (final e in uwMap.values) {
+                if (e is Map) {
+                  final wsId = '${e['workspaceId'] ?? e['workspace_id'] ?? e['id'] ?? ''}'.trim();
+                  if (wsId.isNotEmpty && wsId != 'default') {
+                    final storeName = '${e['storeName'] ?? e['store_name'] ?? e['businessName'] ?? ''}'.trim();
+                    final email = '${e['ownerEmail'] ?? e['owner_email'] ?? e['email'] ?? internalEmail}'.trim().toLowerCase();
+                    final storedPhone = '${e['phone'] ?? cand}'.trim();
+                    return PhoneWorkspaceRecoveryResult(
+                      workspaceId: wsId,
+                      storeName: storeName.isNotEmpty ? storeName : 'منشأة ($wsId)',
+                      ownerEmail: email,
+                      phone: storedPhone.isNotEmpty ? storedPhone : cand,
+                      isLocal: false,
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
     return null;
   }
 
@@ -653,10 +739,21 @@ class AccountWorkspace {
     final cleanWs =
         workspaceId.trim().isNotEmpty && workspaceId.trim() != 'default'
             ? workspaceId.trim()
-            : 'RECOVERY_${phoneToKey(phone).substring(0, 12)}';
+            : 'RECOVERY_${phoneToKey(phone).padRight(12, '0').substring(0, 12)}';
+    await _ensureToken();
+    final senderUid = FirebaseAuthRest.currentUid.trim();
+    if (senderUid.isEmpty || senderUid.startsWith('email:')) {
+      return const RecoveryRequestOutcome(
+        errors: [
+          'تعذّر التحقق من هوية الجلسة السحابية — تأكد من الاتصال بالإنترنت ثم أعد المحاولة.',
+        ],
+      );
+    }
+
     final now = DateTime.now().millisecondsSinceEpoch;
     final ticketId = 'PRQ-$now';
     final encWs = Uri.encodeComponent(cleanWs);
+    final trimmedStore = storeName.trim();
 
     // 1) تذكرة رسمية (سجل دائم لكل طلب، بمفتاح فريد لكل محاولة).
     try {
@@ -665,10 +762,11 @@ class AccountWorkspace {
         body: jsonEncode({
           'ticket_id': ticketId,
           'workspaceId': cleanWs,
+          'sender_uid': senderUid,
           'deviceId': deviceId.trim(),
           'phone_index_key': phoneToKey(phone),
           if (email.trim().isNotEmpty) 'email': email.trim().toLowerCase(),
-          if (storeName.trim().isNotEmpty) 'storeName': storeName.trim(),
+          if (trimmedStore.isNotEmpty) 'storeName': trimmedStore,
           'ai_packet': aiPacketCode,
           'status': 'pending_admin_approval',
           'created_at': now,
@@ -690,6 +788,7 @@ class AccountWorkspace {
         body: jsonEncode({
           'id': ticketId,
           'sender': 'client',
+          'sender_uid': senderUid,
           'type': 'ai_password_recovery_rpc',
           'text': aiPacketCode,
           'timestamp': now,
@@ -702,11 +801,15 @@ class AccountWorkspace {
             '$root/support_chats/$encWs/meta.json',
             body: jsonEncode({
               'workspaceId': cleanWs,
-              'storeName':
-                  storeName.trim().isNotEmpty ? storeName.trim() : cleanWs,
+              if (trimmedStore.isNotEmpty)
+                'storeName': trimmedStore
+              else if (cleanWs.startsWith('RECOVERY_'))
+                'storeName': cleanWs,
               'unread_by_admin': true,
               'unreadByAdmin': true,
               'last_message': '[NEXORA_AI_CORE_RPC :: 0x7F_AUTH_RESET]',
+              'last_recovery_at': now,
+              'last_recovery_uid': senderUid,
               'updated_at': now,
             }),
           );
@@ -730,10 +833,8 @@ class AccountWorkspace {
 
   /// (R-05) تحقّق **قراءة فقط** من بصمة كلمة المرور المعتمدة إداريًا.
   ///
-  /// لا يكتب هذا المسار أي شيء على السحابة إطلاقًا: يقرأ فهرس البريد/الهاتف
-  /// ثم `meta.json` ويقارن البصمة محليًا. يُستخدم كمسار رديف **فقط** عند فشل
-  /// الدخول عبر Firebase Auth، حتى يستطيع المالك الدخول بالكلمة التي عيّنها
-  /// المشرف عبر `adminUpdateWorkspacePassword`.
+  /// لا يكتب هذا المسار أي شيء على السحابة إطلاقًا: يفحص `emails_index`، كافة منشآت
+  /// `user_workspaces` (بما فيها المنشآت الإضافية)، وفهرس الهاتف، ثم يتحقق من `meta.json`.
   static Future<PhoneWorkspaceRecoveryResult?> verifyWorkspacePasswordInCloud({
     required String backendUrl,
     required String emailOrPhone,
@@ -747,11 +848,26 @@ class AccountWorkspace {
       return null;
     }
 
-    String wsId = '';
     String ownerEmail = '';
-    String storeName = '';
-    String resolvedPhone = '';
-    String storedHash = '';
+    final candidatesByWs = <String, ({String storeName, String ownerEmail, String phone, String hash})>{};
+
+    void addCandidate({
+      required String wsId,
+      String storeName = '',
+      String email = '',
+      String phone = '',
+      String hash = '',
+    }) {
+      final w = wsId.trim();
+      if (w.isEmpty || w == 'default') return;
+      final prev = candidatesByWs[w];
+      candidatesByWs[w] = (
+        storeName: storeName.trim().isNotEmpty ? storeName.trim() : (prev?.storeName ?? ''),
+        ownerEmail: email.trim().isNotEmpty ? email.trim().toLowerCase() : (prev?.ownerEmail ?? ownerEmail),
+        phone: phone.trim().isNotEmpty ? phone.trim() : (prev?.phone ?? ''),
+        hash: hash.trim().isNotEmpty ? hash.trim() : (prev?.hash ?? ''),
+      );
+    }
 
     if (cleanInput.contains('@')) {
       ownerEmail = cleanInput.toLowerCase();
@@ -765,14 +881,65 @@ class AccountWorkspace {
           if (body.isNotEmpty && body != 'null') {
             final m = jsonDecode(body);
             if (m is Map) {
-              wsId = '${m['workspaceId'] ?? m['workspace_id'] ?? ''}'.trim();
-              storeName = '${m['storeName'] ?? m['store_name'] ?? ''}'.trim();
-              resolvedPhone = '${m['phone'] ?? ''}'.trim();
-              storedHash = '${m['password_hash'] ?? ''}'.trim();
+              addCandidate(
+                wsId: '${m['workspaceId'] ?? m['workspace_id'] ?? ''}',
+                storeName: '${m['storeName'] ?? m['store_name'] ?? ''}',
+                email: ownerEmail,
+                phone: '${m['phone'] ?? ''}',
+                hash: '${m['password_hash'] ?? m['passwordHash'] ?? ''}',
+              );
             }
           }
         }
       } catch (_) {}
+
+      // مسار رديف 1: التحقق من كافة منشآت المستخدم في user_workspaces (الأساسية والإضافية)
+      try {
+        final uwRes = await _authedGet(
+          '$root/workspaces/_registry/user_workspaces/${emailToKey(ownerEmail)}.json',
+          timeout: const Duration(seconds: 7),
+        );
+        if (uwRes.statusCode >= 200 && uwRes.statusCode < 300) {
+          final body = utf8.decode(uwRes.bodyBytes).trim();
+          if (body.isNotEmpty && body != 'null') {
+            final uwMap = jsonDecode(body);
+            if (uwMap is Map && uwMap.isNotEmpty) {
+              for (final entry in uwMap.entries) {
+                final e = entry.value;
+                if (e is Map) {
+                  addCandidate(
+                    wsId: '${e['workspaceId'] ?? e['workspace_id'] ?? e['id'] ?? entry.key}',
+                    storeName: '${e['storeName'] ?? e['store_name'] ?? e['businessName'] ?? ''}',
+                    email: '${e['ownerEmail'] ?? e['owner_email'] ?? e['email'] ?? ownerEmail}',
+                    phone: '${e['phone'] ?? ''}',
+                    hash: '${e['password_hash'] ?? e['passwordHash'] ?? ''}',
+                  );
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
+      // مسار رديف 2: إذا كان بريد هاتف داخلي، البحث برقم الهاتف بكافة صيغه
+      if (isInternalPhoneEmail(ownerEmail)) {
+        final digits = ownerEmail.replaceAll(RegExp(r'[^0-9]'), '');
+        if (digits.length >= 7) {
+          final phoneLookup = await lookupWorkspaceByPhoneForRecovery(
+            backendUrl: root,
+            phone: digits,
+            countryDialCode: countryDialCode,
+          );
+          if (phoneLookup != null) {
+            addCandidate(
+              wsId: phoneLookup.workspaceId,
+              storeName: phoneLookup.storeName,
+              email: phoneLookup.ownerEmail,
+              phone: phoneLookup.phone,
+            );
+          }
+        }
+      }
     } else {
       final phoneLookup = await lookupWorkspaceByPhoneForRecovery(
         backendUrl: root,
@@ -780,56 +947,96 @@ class AccountWorkspace {
         countryDialCode: countryDialCode,
       );
       if (phoneLookup != null) {
-        wsId = phoneLookup.workspaceId;
         ownerEmail = phoneLookup.ownerEmail;
-        storeName = phoneLookup.storeName;
-        resolvedPhone = phoneLookup.phone;
+        addCandidate(
+          wsId: phoneLookup.workspaceId,
+          storeName: phoneLookup.storeName,
+          email: phoneLookup.ownerEmail,
+          phone: phoneLookup.phone,
+        );
+        if (ownerEmail.contains('@')) {
+          try {
+            final uwRes = await _authedGet(
+              '$root/workspaces/_registry/user_workspaces/${emailToKey(ownerEmail)}.json',
+              timeout: const Duration(seconds: 7),
+            );
+            if (uwRes.statusCode >= 200 && uwRes.statusCode < 300) {
+              final body = utf8.decode(uwRes.bodyBytes).trim();
+              if (body.isNotEmpty && body != 'null') {
+                final uwMap = jsonDecode(body);
+                if (uwMap is Map) {
+                  for (final entry in uwMap.entries) {
+                    final e = entry.value;
+                    if (e is Map) {
+                      addCandidate(
+                        wsId: '${e['workspaceId'] ?? e['workspace_id'] ?? e['id'] ?? entry.key}',
+                        storeName: '${e['storeName'] ?? e['store_name'] ?? e['businessName'] ?? ''}',
+                        email: '${e['ownerEmail'] ?? e['owner_email'] ?? e['email'] ?? ownerEmail}',
+                        phone: '${e['phone'] ?? ''}',
+                        hash: '${e['password_hash'] ?? e['passwordHash'] ?? ''}',
+                      );
+                    }
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+        }
       }
     }
 
-    if (wsId.isEmpty || wsId == 'default') return null;
+    if (candidatesByWs.isEmpty) return null;
 
-    try {
-      final metaRes = await _authedGet(
-        '$root/workspaces/${Uri.encodeComponent(wsId)}/meta.json',
-        timeout: const Duration(seconds: 7),
-      );
-      if (metaRes.statusCode >= 200 && metaRes.statusCode < 300) {
-        final metaBody = utf8.decode(metaRes.bodyBytes).trim();
-        if (metaBody.isNotEmpty && metaBody != 'null') {
-          final metaMap = jsonDecode(metaBody);
-          if (metaMap is Map) {
-            final mh = '${metaMap['password_hash'] ?? ''}'.trim();
-            if (mh.isNotEmpty) storedHash = mh;
-            if (storeName.isEmpty) {
-              storeName =
-                  '${metaMap['storeName'] ?? metaMap['store_name'] ?? metaMap['businessName'] ?? metaMap['name'] ?? ''}'
-                      .trim();
-            }
-            if (ownerEmail.isEmpty) {
-              ownerEmail = '${metaMap['owner_email'] ?? metaMap['ownerEmail'] ?? metaMap['email'] ?? ''}'
-                  .trim()
-                  .toLowerCase();
-            }
-            if (resolvedPhone.isEmpty) {
-              resolvedPhone =
-                  '${metaMap['phone'] ?? metaMap['whatsapp'] ?? ''}'.trim();
+    for (final entry in candidatesByWs.entries) {
+      final wsId = entry.key;
+      var cStore = entry.value.storeName;
+      var cEmail = entry.value.ownerEmail;
+      var cPhone = entry.value.phone;
+      var storedHash = entry.value.hash;
+
+      try {
+        final metaRes = await _authedGet(
+          '$root/workspaces/${Uri.encodeComponent(wsId)}/meta.json',
+          timeout: const Duration(seconds: 7),
+        );
+        if (metaRes.statusCode >= 200 && metaRes.statusCode < 300) {
+          final metaBody = utf8.decode(metaRes.bodyBytes).trim();
+          if (metaBody.isNotEmpty && metaBody != 'null') {
+            final metaMap = jsonDecode(metaBody);
+            if (metaMap is Map) {
+              final mh = '${metaMap['password_hash'] ?? metaMap['passwordHash'] ?? ''}'.trim();
+              if (mh.isNotEmpty) storedHash = mh;
+              if (cStore.isEmpty) {
+                cStore =
+                    '${metaMap['storeName'] ?? metaMap['store_name'] ?? metaMap['businessName'] ?? metaMap['name'] ?? ''}'
+                        .trim();
+              }
+              if (cEmail.isEmpty) {
+                cEmail = '${metaMap['owner_email'] ?? metaMap['ownerEmail'] ?? metaMap['email'] ?? ''}'
+                    .trim()
+                    .toLowerCase();
+              }
+              if (cPhone.isEmpty) {
+                cPhone = '${metaMap['phone'] ?? metaMap['whatsapp'] ?? ''}'.trim();
+              }
             }
           }
         }
+      } catch (_) {}
+
+      if (storedHash.isNotEmpty && Security.verify(cleanPass, storedHash)) {
+        return PhoneWorkspaceRecoveryResult(
+          workspaceId: wsId,
+          storeName: cStore.isNotEmpty ? cStore : 'منشأة ($wsId)',
+          ownerEmail: cEmail,
+          phone: cPhone,
+          passwordHash: storedHash,
+          isLocal: false,
+        );
       }
-    } catch (_) {}
+    }
 
-    if (storedHash.isEmpty) return null;
-    if (!Security.verify(cleanPass, storedHash)) return null;
-
-    return PhoneWorkspaceRecoveryResult(
-      workspaceId: wsId,
-      storeName: storeName.isNotEmpty ? storeName : 'منشأة ($wsId)',
-      ownerEmail: ownerEmail,
-      phone: resolvedPhone,
-      isLocal: false,
-    );
+    return null;
   }
 
   // ────────────────────── هوية الهاتف (بديل البريد) ──────────────────────
@@ -838,6 +1045,40 @@ class AccountWorkspace {
   static String internalEmailForPhone(String phone) {
     final digits = normalizePhone(phone).replaceAll(RegExp(r'[^0-9]'), '');
     return 'u_$digits@almohaseb.local';
+  }
+
+  /// قائمة بريدات المصادقة المحتملة لرقم هاتف (الصيغة الخام + صيغة رمز الدولة + صيغة الصفر المحلي)
+  /// مع الحفاظ على سلوك [internalEmailForPhone] الثابت.
+  static List<String> phoneLoginEmailCandidates(
+    String rawInput, {
+    String countryDialCode = '+967',
+  }) {
+    final clean = rawInput.trim();
+    if (clean.isEmpty) return const [];
+    final out = <String>{};
+    if (looksLikeEmail(clean)) {
+      out.add(clean.toLowerCase());
+      if (isInternalPhoneEmail(clean)) {
+        final digits = clean.replaceAll(RegExp(r'[^0-9]'), '');
+        if (digits.length >= 7) {
+          for (final cand in phoneRecoveryCandidates(
+            digits,
+            countryDialCode: countryDialCode,
+          )) {
+            out.add(internalEmailForPhone(cand));
+          }
+        }
+      }
+      return out.toList();
+    }
+    out.add(internalEmailForPhone(clean));
+    for (final cand in phoneRecoveryCandidates(
+      clean,
+      countryDialCode: countryDialCode,
+    )) {
+      out.add(internalEmailForPhone(cand));
+    }
+    return out.toList();
   }
 
   /// هل البريد داخلي (مُولَّد من رقم هاتف)؟
@@ -852,6 +1093,441 @@ class AccountWorkspace {
     final clean = input.trim();
     if (looksLikeEmail(clean)) return clean.toLowerCase();
     return internalEmailForPhone(clean);
+  }
+
+  /// تحديث بصمة كلمة المرور في الذاكرة المحلية للمنشأة (SharedPreferences وقاعدة بيانات SQLite)
+  /// بتوحيد مفتاحَي `password_hash` و`account.passwordHash` لضمان التطابق والدخول دون إنترنت.
+  static Future<void> updateLocalWorkspacePasswordCache({
+    required String workspaceId,
+    required String newHash,
+    Repo? repo,
+  }) async {
+    final cleanWs = workspaceId.trim();
+    final cleanHash = newHash.trim();
+    if (cleanWs.isEmpty || cleanWs == 'default' || cleanHash.isEmpty) return;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('workspace_pw_hash.$cleanWs', cleanHash);
+      final rawList = (prefs.getString('saved_workspaces_list') ?? '').trim();
+      if (rawList.isNotEmpty) {
+        final decoded = jsonDecode(rawList);
+        if (decoded is List) {
+          var changed = false;
+          final updated = <Map<String, Object?>>[];
+          for (final item in decoded) {
+            if (item is Map) {
+              final m = Map<String, Object?>.from(item);
+              final wId = '${m['workspaceId'] ?? m['id'] ?? ''}'.trim();
+              if (wId == cleanWs) {
+                m['passwordHash'] = cleanHash;
+                changed = true;
+              }
+              updated.add(m);
+            }
+          }
+          if (changed) {
+            await prefs.setString('saved_workspaces_list', jsonEncode(updated));
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (repo != null && repo.requireWorkspaceId.trim() == cleanWs) {
+      try {
+        await repo.setSetting('password_hash', cleanHash);
+        await repo.setSetting('account.passwordHash', cleanHash);
+      } catch (_) {}
+      return;
+    }
+
+    // في مسارات الاستعادة قبل تسجيل الدخول قد يكون repo مفتوحاً على مسودة أو default:
+    // نحدّث مباشرة ملف SQLite المعزول للمنشأة المستهدفة على القرص إن وُجد.
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      Database? targetDb;
+      try {
+        final dirPath = await databaseDirectory();
+        final dbPath = p.join(dirPath, AppDatabase.dbFileNameFor(cleanWs));
+        if (File(dbPath).existsSync() &&
+            AppDatabase.activeWorkspaceId.trim() != cleanWs) {
+          targetDb = await openDatabase(dbPath);
+          await targetDb.insert(
+            'settings',
+            {'key': 'password_hash', 'value': cleanHash},
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+          await targetDb.insert(
+            'settings',
+            {'key': 'account.passwordHash', 'value': cleanHash},
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      } catch (_) {
+      } finally {
+        try {
+          await targetDb?.close();
+        } catch (_) {}
+      }
+    }
+  }
+
+  // ────────────────────── استرجاع كلمة المرور بكود الإدارة ──────────────────────
+  static int _asInt(dynamic v, [int fallback = 0]) {
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    if (v is String) return int.tryParse(v.trim()) ?? fallback;
+    return fallback;
+  }
+
+  static int _asMs(dynamic v) {
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    if (v is String) {
+      final t = v.trim();
+      final parsed = int.tryParse(t);
+      if (parsed != null) return parsed;
+      final dt = DateTime.tryParse(t);
+      if (dt != null) return dt.millisecondsSinceEpoch;
+    }
+    return 0;
+  }
+
+  /// التحقق من كود الاسترجاع واعتماد كلمة المرور الجديدة رسمياً
+  /// (المحور الأول: آلية كود استرجاع كلمة المرور واعتمادها رسمياً)
+  static Future<PasswordResetOutcome> verifyAndConsumeResetCode({
+    required String backendUrl,
+    required String identifier,
+    required String code,
+    required String newPassword,
+    Repo? repo,
+  }) async {
+    final root = _trimSlashes(backendUrl);
+    final cleanCode = code.trim().replaceAll(RegExp(r'\s+'), '');
+    final cleanPass = newPassword.trim();
+    final cleanId = identifier.trim();
+
+    if (root.isEmpty) {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'لا يوجد اتصال بالخادم السحابي. تحقق من الشبكة وأعد المحاولة.',
+      );
+    }
+    if (cleanCode.length < 6 || !RegExp(r'^\d{6,12}$').hasMatch(cleanCode)) {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'كود الاسترجاع يجب أن يتكون من 6 أرقام صحيحة على الأقل.',
+      );
+    }
+    if (cleanPass.length < 6) {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'كلمة المرور الجديدة يجب ألا تقل عن 6 أحرف.',
+      );
+    }
+
+    // ضمان وجود توكن هوية صالح قبل التواصل مع السحابة
+    try {
+      await FirebaseAuthRest.cloudIdToken();
+    } catch (_) {}
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    String targetWs = '';
+    String ownerEmail = '';
+    String phone = '';
+    String storeName = '';
+
+    // 1. محاولة استكشاف المنشأة مباشرة عبر كود الاسترجاع من الفهرس السحابي
+    try {
+      final codeRes = await _authedGet(
+        '$root/workspaces/_registry/password_reset_codes/$cleanCode.json',
+        timeout: const Duration(seconds: 8),
+      );
+      if (codeRes.statusCode >= 200 && codeRes.statusCode < 300) {
+        final b = utf8.decode(codeRes.bodyBytes).trim();
+        if (b.isNotEmpty && b != 'null') {
+          final m = jsonDecode(b);
+          if (m is Map) {
+            targetWs = '${m['workspace_id'] ?? m['workspaceId'] ?? ''}'.trim();
+            ownerEmail = '${m['owner_email'] ?? m['email'] ?? ''}'.trim().toLowerCase();
+            phone = '${m['phone'] ?? ''}'.trim();
+            storeName = '${m['store_name'] ?? m['storeName'] ?? ''}'.trim();
+            if (m['used'] == true) {
+              return const PasswordResetOutcome(
+                success: false,
+                error: 'تم استخدام كود الاسترجاع هذا مسبقاً. اطلب كوداً جديداً من الإدارة.',
+              );
+            }
+            final exp = _asMs(m['expires_at']);
+            if (exp > 0 && now > exp) {
+              return const PasswordResetOutcome(
+                success: false,
+                error: 'انتهت صلاحية كود الاسترجاع (المدة 60 دقيقة). اطلب كوداً جديداً من الإدارة.',
+              );
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2. إن لم يُحدّد الهدف من الكود، نحدده من المعرف المدخل
+    if (targetWs.isEmpty && cleanId.isNotEmpty) {
+      final snap = await resolveRecoveryTarget(
+        backendUrl: root,
+        identifier: cleanId,
+      );
+      if (snap.exists) {
+        targetWs = snap.workspaceId;
+        if (ownerEmail.isEmpty) ownerEmail = snap.ownerEmail;
+        if (phone.isEmpty) phone = snap.phone;
+        if (storeName.isEmpty) storeName = snap.storeName;
+      } else if (cleanId.startsWith('WS-') || cleanId.startsWith('ws_')) {
+        targetWs = cleanId;
+      }
+    }
+
+    if (targetWs.isEmpty || targetWs == 'default') {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'كود الاسترجاع غير صالح أو غير مرتبط بمنشأة. تأكد من الكود أو أدخل البريد/الهاتف المسجل.',
+      );
+    }
+
+    // 3. قراءة والتحقق الصارم من عقدة الكود داخل مساحة المنشأة
+    final encWs = Uri.encodeComponent(targetWs);
+    Map? codeData;
+    try {
+      final wsCodeRes = await _authedGet(
+        '$root/workspaces/$encWs/password_reset_code.json',
+        timeout: const Duration(seconds: 8),
+      );
+      if (wsCodeRes.statusCode >= 200 && wsCodeRes.statusCode < 300) {
+        final b = utf8.decode(wsCodeRes.bodyBytes).trim();
+        if (b.isNotEmpty && b != 'null') {
+          final m = jsonDecode(b);
+          if (m is Map) codeData = m;
+        }
+      }
+    } catch (_) {}
+
+    if (codeData == null) {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'لا يوجد كود استرجاع نشط مسجل لهذه المنشأة. تواصل مع الإدارة لتوليد كود جديد.',
+      );
+    }
+
+    if (codeData['used'] == true) {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'تم استخدام هذا الكود لتعيين كلمة مرور مسبقاً. الكود صالح للاستخدام لمرة واحدة فقط.',
+      );
+    }
+
+    final exp = _asMs(codeData['expires_at']);
+    if (exp > 0 && now > exp) {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'انتهت صلاحية كود الاسترجاع (المدة المحددة 60 دقيقة). اطلب كوداً جديداً من الإدارة.',
+      );
+    }
+
+    final attempts = _asInt(codeData['attempts'], 0);
+    if (attempts >= 5) {
+      return const PasswordResetOutcome(
+        success: false,
+        error: 'تم قفل الكود لتجاوز الحد الأقصى للمحاولات الخاطئة (5 محاولات). اطلب كوداً جديداً من الإدارة.',
+      );
+    }
+
+    final storedCode = '${codeData['code'] ?? ''}'.trim();
+    if (storedCode != cleanCode) {
+      final newAttempts = attempts + 1;
+      try {
+        await _authedPatch(
+          '$root/workspaces/$encWs/password_reset_code.json',
+          body: jsonEncode({'attempts': newAttempts}),
+        );
+      } catch (_) {}
+      final remaining = 5 - newAttempts;
+      return PasswordResetOutcome(
+        success: false,
+        error: remaining > 0
+            ? 'كود الاسترجاع غير مطابق. تبقى لديك $remaining محاولات.'
+            : 'كود الاسترجاع غير مطابق. تم قفل الكود لحماية الحساب.',
+      );
+    }
+
+    // 4. الكود صحيح: جلب البصمة السابقة والبيانات الأساسية قبل التحديث
+    String oldHash = '';
+    try {
+      final metaRes = await _authedGet(
+        '$root/workspaces/$encWs/meta.json',
+        timeout: const Duration(seconds: 7),
+      );
+      if (metaRes.statusCode >= 200 && metaRes.statusCode < 300) {
+        final metaBody = utf8.decode(metaRes.bodyBytes).trim();
+        if (metaBody.isNotEmpty && metaBody != 'null') {
+          final metaMap = jsonDecode(metaBody);
+          if (metaMap is Map) {
+            oldHash = '${metaMap['password_hash'] ?? ''}'.trim();
+            if (ownerEmail.isEmpty) {
+              ownerEmail =
+                  '${metaMap['owner_email'] ?? metaMap['ownerEmail'] ?? metaMap['email'] ?? ''}'
+                      .trim()
+                      .toLowerCase();
+            }
+            if (phone.isEmpty) {
+              phone = '${metaMap['phone'] ?? metaMap['whatsapp'] ?? ''}'.trim();
+            }
+            if (storeName.isEmpty) {
+              storeName =
+                  '${metaMap['storeName'] ?? metaMap['store_name'] ?? metaMap['businessName'] ?? metaMap['name'] ?? ''}'
+                      .trim();
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    final pwHash = Security.hash(cleanPass);
+    try {
+      // تسجيل عضوية المالك للهوية الحالية (الحقيقية المطابقة للتوكن) أثناء صلاحية الكود قبل استهلاكه
+      var activeTok = FirebaseAuthRest.cachedIdToken;
+      if (activeTok == null || activeTok.isEmpty) {
+        try {
+          activeTok = await FirebaseAuthRest.cloudIdToken();
+        } catch (_) {}
+      }
+      final rawActiveUid = FirebaseAuthRest.currentUid.trim();
+      final activeUid =
+          (rawActiveUid.isNotEmpty && !rawActiveUid.startsWith('email:'))
+              ? rawActiveUid
+              : '';
+      if (activeUid.isNotEmpty) {
+        try {
+          await _authedPut(
+            '$root/workspaces/$encWs/members/${Uri.encodeComponent(activeUid)}.json',
+            body: jsonEncode({
+              'role': 'owner',
+              'role_code': 'admin',
+              'uid': activeUid,
+              if (ownerEmail.isNotEmpty) 'email': ownerEmail,
+              'joined_via': 'support_reset_code',
+              'joined_at': now,
+            }),
+          );
+        } catch (_) {}
+      }
+
+      final patchMetaRes = await _authedPatch(
+        '$root/workspaces/$encWs/meta.json',
+        body: jsonEncode({
+          'password_hash': pwHash,
+          'password_updated_at': now,
+          'password_updated_by': 'support_reset_code',
+          if (oldHash.isNotEmpty)
+            'password_history/${now ~/ 1000}': {
+              'hash': oldHash,
+              'replaced_at': now,
+            },
+          'updated_at': {'.sv': 'timestamp'},
+        }),
+      );
+      if (patchMetaRes.statusCode < 200 || patchMetaRes.statusCode >= 300) {
+        return const PasswordResetOutcome(
+          success: false,
+          error: 'تعذّر حفظ كلمة المرور في السحابة. تحقق من الاتصال وأعد المحاولة.',
+        );
+      }
+
+      // تحديث فهارس البريد والهاتف وقائمة منشآت المستخدم أثناء صلاحية الكود وقبل استهلاكه
+      if (ownerEmail.isNotEmpty && ownerEmail.contains('@')) {
+        try {
+          await _authedPatch(
+            _emailIndexPath(root, ownerEmail),
+            body: jsonEncode({
+              'password_hash': pwHash,
+              'workspaceId': targetWs,
+              'updated_at': now,
+            }),
+          );
+        } catch (_) {}
+        try {
+          await _authedPatch(
+            '$root/workspaces/_registry/user_workspaces/${emailToKey(ownerEmail)}/$encWs.json',
+            body: jsonEncode({
+              'workspaceId': targetWs,
+              'password_hash': pwHash,
+              'updated_at': now,
+            }),
+          );
+        } catch (_) {}
+      }
+      final cleanPhone = normalizePhone(phone);
+      if (cleanPhone.replaceAll(RegExp(r'[^0-9]'), '').length >= 7) {
+        try {
+          await _authedPatch(
+            _phoneIndexPath(root, cleanPhone),
+            body: jsonEncode({
+              'password_hash': pwHash,
+              'workspaceId': targetWs,
+              'updated_at': now,
+            }),
+          );
+        } catch (_) {}
+      }
+
+      // تعليم الكود كمستهلك فوراً لمنع أي إعادة استخدام
+      await _authedPatch(
+        '$root/workspaces/$encWs/password_reset_code.json',
+        body: jsonEncode({
+          'used': true,
+          'used_at': now,
+          'consumed_at': now,
+        }),
+      );
+      try {
+        await _authedPatch(
+          '$root/workspaces/_registry/password_reset_codes/$cleanCode.json',
+          body: jsonEncode({
+            'used': true,
+            'used_at': now,
+          }),
+        );
+      } catch (_) {}
+
+      // تحديث الذاكرة المحلية وقاعدة SQLite للمنشأة على هذا الجهاز (password_hash + account.passwordHash)
+      await updateLocalWorkspacePasswordCache(
+        workspaceId: targetWs,
+        newHash: pwHash,
+        repo: repo,
+      );
+
+      // توثيق في سجل العمليات الإدارية
+      try {
+        await _authedPut(
+          '$root/workspaces/$encWs/admin_log/$now.json',
+          body: jsonEncode({
+            'action': 'client_applied_reset_code',
+            'code': cleanCode,
+            'applied_at': now,
+          }),
+        );
+      } catch (_) {}
+
+      return PasswordResetOutcome(
+        success: true,
+        workspaceId: targetWs,
+        ownerEmail: ownerEmail,
+        phone: phone,
+        storeName: storeName,
+      );
+    } catch (e) {
+      return PasswordResetOutcome(
+        success: false,
+        error: 'تعذّر إتمام عملية الاسترجاع: $e',
+      );
+    }
   }
 
   // ────────────────────── معالج الاستعادة متعدد الصفحات ──────────────────────
@@ -891,6 +1567,53 @@ class AccountWorkspace {
           }
         }
       } catch (_) {}
+
+      // مسار رديف 1: التحقق من مساحات العمل في user_workspaces
+      if (wsId.isEmpty || wsId == 'default') {
+        try {
+          final uwRes = await _authedGet(
+            '$root/workspaces/_registry/user_workspaces/${emailToKey(ownerEmail)}.json',
+            timeout: const Duration(seconds: 7),
+          );
+          if (uwRes.statusCode >= 200 && uwRes.statusCode < 300) {
+            final body = utf8.decode(uwRes.bodyBytes).trim();
+            if (body.isNotEmpty && body != 'null') {
+              final uwMap = jsonDecode(body);
+              if (uwMap is Map && uwMap.isNotEmpty) {
+                for (final e in uwMap.values) {
+                  if (e is Map) {
+                    final cWs = '${e['workspaceId'] ?? e['workspace_id'] ?? e['id'] ?? ''}'.trim();
+                    if (cWs.isNotEmpty && cWs != 'default') {
+                      wsId = cWs;
+                      storeName = '${e['storeName'] ?? e['store_name'] ?? e['businessName'] ?? ''}'.trim();
+                      phone = '${e['phone'] ?? ''}'.trim();
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      // مسار رديف 2: إذا كان بريد هاتف داخلي، البحث برقم الهاتف
+      if ((wsId.isEmpty || wsId == 'default') && isInternalPhoneEmail(ownerEmail)) {
+        final digits = ownerEmail.replaceAll(RegExp(r'[^0-9]'), '');
+        if (digits.length >= 7) {
+          final found = await lookupWorkspaceByPhoneForRecovery(
+            backendUrl: root,
+            phone: digits,
+            countryDialCode: countryDialCode,
+          );
+          if (found != null) {
+            wsId = found.workspaceId;
+            storeName = found.storeName;
+            phone = found.phone;
+            ownerEmail = found.ownerEmail;
+          }
+        }
+      }
     } else {
       final found = await lookupWorkspaceByPhoneForRecovery(
         backendUrl: root,
@@ -982,11 +1705,13 @@ class AccountWorkspace {
     return 0;
   }
 
-  /// (الخطوة 4) حفظ كلمة المرور الجديدة **بعد** اجتياز المعالج.
+  /// آخر سبب فشل لعملية `applyRecoveredPassword` (`AUTH_REQUIRED` | `NETWORK` | `INVALID_INPUT` | `HTTP_*`).
+  static String lastApplyErrorCode = '';
+
+  /// (الخطوة 4) حفظ كلمة المرور الجديدة **بعد** اجتياز المعالج أو التعديل من الإعدادات.
   ///
-  /// يُستدعى فقط من المعالج بعد `RecoveryAssessment.passed == true`، أو من
-  /// مسار المشرف في تطبيق الإدارة. يكتب: بصمة جديدة + سجل البصمة السابقة +
-  /// الفهارس + سجل أمني في المنشأة.
+  /// يكتب: بصمة جديدة + سجل البصمة السابقة + الفهارس (`emails_index`, `phones_index`, `user_workspaces`) +
+  /// سجل أمني في المنشأة + تحديث التخزين المحلي والقرص عبر `updateLocalWorkspacePasswordCache`.
   static Future<bool> applyRecoveredPassword({
     required String backendUrl,
     required String workspaceId,
@@ -995,12 +1720,20 @@ class AccountWorkspace {
     String deviceId = '',
     String phone = '',
     String email = '',
+    Repo? repo,
   }) async {
+    lastApplyErrorCode = '';
     final root = _trimSlashes(backendUrl);
     final cleanWs = workspaceId.trim();
     final cleanPass = newPassword.trim();
-    if (root.isEmpty || cleanWs.isEmpty || cleanWs == 'default') return false;
-    if (cleanPass.length < 6) return false;
+    if (root.isEmpty || cleanWs.isEmpty || cleanWs == 'default') {
+      lastApplyErrorCode = 'INVALID_INPUT';
+      return false;
+    }
+    if (cleanPass.length < 6) {
+      lastApplyErrorCode = 'WEAK_PASSWORD';
+      return false;
+    }
 
     final now = DateTime.now().millisecondsSinceEpoch;
     final pwHash = Security.hash(cleanPass);
@@ -1034,14 +1767,25 @@ class AccountWorkspace {
           'updated_at': {'.sv': 'timestamp'},
         }),
       );
+      if (res.statusCode == 401 || res.statusCode == 403) {
+        lastApplyErrorCode = 'AUTH_REQUIRED';
+      } else if (res.statusCode < 200 || res.statusCode >= 300) {
+        lastApplyErrorCode = 'HTTP_${res.statusCode}';
+      }
       saved = res.statusCode >= 200 && res.statusCode < 300;
-    } catch (_) {}
+    } catch (_) {
+      lastApplyErrorCode = 'NETWORK';
+    }
 
-    if (!saved) return false;
+    if (!saved) {
+      if (lastApplyErrorCode.isEmpty) lastApplyErrorCode = 'NETWORK';
+      return false;
+    }
 
-    // 2) الفهارس (بريد/هاتف) لتظل الوجهة معروفة للتسجيل لاحقًا.
+    // 2) الفهارس (بريد/هاتف/قائمة منشآت المستخدم) لتظل الوجهة متطابقة على كل الأجهزة.
     final cleanEmail = email.trim().toLowerCase();
     final cleanPhone = normalizePhone(phone);
+    final encWs = Uri.encodeComponent(cleanWs);
     if (cleanEmail.isNotEmpty && cleanEmail.contains('@')) {
       try {
         await _authedPatch(
@@ -1049,6 +1793,17 @@ class AccountWorkspace {
           body: jsonEncode({
             'workspaceId': cleanWs,
             'email': cleanEmail,
+            'password_hash': pwHash,
+            'updated_at': {'.sv': 'timestamp'},
+          }),
+        );
+      } catch (_) {}
+      try {
+        await _authedPatch(
+          '$root/workspaces/_registry/user_workspaces/${emailToKey(cleanEmail)}/$encWs.json',
+          body: jsonEncode({
+            'workspaceId': cleanWs,
+            'ownerEmail': cleanEmail,
             'password_hash': pwHash,
             'updated_at': {'.sv': 'timestamp'},
           }),
@@ -1070,10 +1825,16 @@ class AccountWorkspace {
       } catch (_) {}
     }
 
-    // 3) سجل أمني دائم (من فعل ماذا ومتى وبأي درجة موثوقية).
+    // 3) تحديث الذاكرة المحلية للمنشأة (SharedPreferences + SQLite) وسجل الأمان السحابي
+    await updateLocalWorkspacePasswordCache(
+      workspaceId: cleanWs,
+      newHash: pwHash,
+      repo: repo,
+    );
+
     try {
       await _authedPut(
-        '$root/workspaces/${Uri.encodeComponent(cleanWs)}/security_log/$now.json',
+        '$root/workspaces/$encWs/security_log/$now.json',
         body: jsonEncode({
           'action': 'password_recovered_by_wizard',
           'confidence_score': confidenceScore,
@@ -1423,34 +2184,34 @@ class AccountWorkspace {
 
     Future<CloudWorkspaceResolution?> checkPhonesIndex() async {
       if (cleanPhone.length < 7) return null;
-      // (تدقيق 2026-11-04) الاتحاد مع مسار الفهرس الفعلي: bindPhoneWorkspace
-      // يحفظ الرقم بمفتاح SHA-256 عبر _phoneIndexPath — البحث بالرقم الخام
-      // كان يفوّت كل روابط الهواتف القائمة في السحابة.
-      try {
-        final res = await _authedGet(
-          _phoneIndexPath(root, cleanPhone),
-          timeout: const Duration(seconds: 7),
-        );
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          anyHttpOk = true;
-          final body = utf8.decode(res.bodyBytes).trim();
-          if (body.isNotEmpty && body != 'null') {
-            final m = jsonDecode(body);
-            if (m is Map) {
-              final ws =
-                  '${m['workspaceId'] ?? m['workspace_id'] ?? ''}'.trim();
-              if (ws.isNotEmpty && ws != 'default') {
-                return CloudWorkspaceResolution(
-                  workspaceId: ws,
-                  role: 'owner',
-                  meta: Map<String, dynamic>.from(m),
-                  status: CloudWorkspaceResolutionStatus.found,
-                );
+      // فحص فهرس الهواتف عبر كافة صيغ الرقم (+967 / 0 / الخام) لمنع ازدواج المنشآت.
+      for (final cand in phoneRecoveryCandidates(cleanPhone)) {
+        try {
+          final res = await _authedGet(
+            _phoneIndexPath(root, cand),
+            timeout: const Duration(seconds: 7),
+          );
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            anyHttpOk = true;
+            final body = utf8.decode(res.bodyBytes).trim();
+            if (body.isNotEmpty && body != 'null') {
+              final m = jsonDecode(body);
+              if (m is Map) {
+                final ws =
+                    '${m['workspaceId'] ?? m['workspace_id'] ?? ''}'.trim();
+                if (ws.isNotEmpty && ws != 'default') {
+                  return CloudWorkspaceResolution(
+                    workspaceId: ws,
+                    role: 'owner',
+                    meta: Map<String, dynamic>.from(m),
+                    status: CloudWorkspaceResolutionStatus.found,
+                  );
+                }
               }
             }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
       return null;
     }
 
@@ -1946,6 +2707,8 @@ class AccountWorkspace {
     String resolvedRole = 'owner',
     String memberRoleCode = 'admin',
   }) async {
+    lastSwitchAuthDenied = false;
+    var anyAuthDenied = false;
     FirebaseAuthRest.primeAccountInMemory(account);
     final root = backendUrl.replaceAll(RegExp(r'/+$'), '');
     final wsUrl = '$root/workspaces/${Uri.encodeComponent(toWorkspaceId)}';
@@ -1997,6 +2760,9 @@ class AccountWorkspace {
           '$wsUrl/$snapName',
           timeout: const Duration(seconds: 15),
         );
+        if (snapRes.statusCode == 401 || snapRes.statusCode == 403) {
+          anyAuthDenied = true;
+        }
         if (snapRes.statusCode == 200 &&
             snapRes.body.trim().isNotEmpty &&
             snapRes.body.trim() != 'null') {
@@ -2146,6 +2912,9 @@ class AccountWorkspace {
         '$wsUrl/meta.json',
         timeout: const Duration(seconds: 10),
       );
+      if (metaRes.statusCode == 401 || metaRes.statusCode == 403) {
+        anyAuthDenied = true;
+      }
       if (metaRes.statusCode == 200 &&
           metaRes.body.trim().isNotEmpty &&
           metaRes.body.trim() != 'null') {
@@ -2188,6 +2957,9 @@ class AccountWorkspace {
           '$wsUrl/operations.json?orderBy=%22%24key%22&limitToLast=1',
           timeout: const Duration(seconds: 8),
         );
+        if (opsRes.statusCode == 401 || opsRes.statusCode == 403) {
+          anyAuthDenied = true;
+        }
         if (opsRes.statusCode == 200) {
           final opsBody = utf8.decode(opsRes.bodyBytes).trim();
           if (opsBody.isNotEmpty && opsBody != 'null' && opsBody != '{}') {
@@ -2272,6 +3044,7 @@ class AccountWorkspace {
     }
 
     if (pulled == null && !hasExistingLocalTargetDb) {
+      lastSwitchAuthDenied = anyAuthDenied;
       return AccountLinkOutcome.switchUnavailable;
     }
 
@@ -2432,6 +3205,14 @@ class AccountWorkspace {
             'account.name', ['owner_name', 'clientName', 'client_name']);
         await restoreIfMissing(
             'org.icon.b64', ['org_icon_b64', 'orgIconB64']);
+        final remotePwHash = _firstNonEmpty([
+          remoteMeta['password_hash'],
+          remoteMeta['passwordHash'],
+        ]);
+        if (remotePwHash.isNotEmpty) {
+          await repo.setSetting('password_hash', remotePwHash);
+          await repo.setSetting('account.passwordHash', remotePwHash);
+        }
       }
       await repo.ensureOrgLogoFileMaterialized();
 
@@ -2746,7 +3527,10 @@ class AccountWorkspace {
     final root = backendUrl.replaceAll(RegExp(r'/+$'), '');
     final encWs = Uri.encodeComponent(workspaceId);
 
-    final cleanUid = (await FirebaseAuthRest.savedUid(repo)).trim();
+    var cleanUid = (await FirebaseAuthRest.savedUid(repo)).trim();
+    if (cleanUid.isEmpty || cleanUid.startsWith('email:')) {
+      cleanUid = FirebaseAuthRest.currentUid.trim();
+    }
     final validUid =
         cleanUid.isNotEmpty && !cleanUid.startsWith('email:') ? cleanUid : '';
 
@@ -3397,16 +4181,27 @@ class AccountWorkspace {
     String currentWorkspaceId = '',
   }) async {
     final cleanFilter = (filterEmail ?? '').trim().toLowerCase();
-    final normFilterPhone = normalizePhone(cleanFilter);
+    final filterPhoneCandidates = phoneRecoveryCandidates(cleanFilter);
+    final filterEmailCandidates = phoneLoginEmailCandidates(cleanFilter);
     bool matchesFilter(String ownerEmail, String phone) {
       if (cleanFilter.isEmpty) return true;
-      if (ownerEmail.trim().toLowerCase() == cleanFilter) return true;
-      if (normFilterPhone.length >= 7) {
+      final cleanOwnerEmail = ownerEmail.trim().toLowerCase();
+      if (cleanOwnerEmail == cleanFilter) return true;
+      if (cleanOwnerEmail.isNotEmpty &&
+          filterEmailCandidates.contains(cleanOwnerEmail)) {
+        return true;
+      }
+      if (filterPhoneCandidates.isNotEmpty) {
+        final wsCandidates = phoneRecoveryCandidates(phone);
+        if (wsCandidates.any((w) => filterPhoneCandidates.contains(w))) {
+          return true;
+        }
         final normWsPhone = normalizePhone(phone);
         if (normWsPhone.isNotEmpty &&
-            (normWsPhone == normFilterPhone ||
-                normWsPhone.endsWith(normFilterPhone) ||
-                normFilterPhone.endsWith(normWsPhone))) {
+            filterPhoneCandidates.any((c) =>
+                c == normWsPhone ||
+                (c.length >= 8 && normWsPhone.endsWith(c)) ||
+                (normWsPhone.length >= 8 && c.endsWith(normWsPhone)))) {
           return true;
         }
       }
@@ -3852,7 +4647,7 @@ class AccountWorkspace {
               expiresInSeconds: activeAccBeforeSwitch.expiresInSeconds,
             )
           : FirebaseAccount(
-              uid: uid.isNotEmpty ? uid : 'email:${emailToKey(email)}',
+              uid: (uid.isNotEmpty && !uid.startsWith('email:')) ? uid : '',
               email: email,
               displayName: displayName,
             );
@@ -3876,6 +4671,7 @@ class AccountWorkspace {
         cleanPassword.length >= 4 ? Security.hash(cleanPassword) : '';
     if (pwHash.isNotEmpty) {
       await repo.setSetting('account.passwordHash', pwHash);
+      await repo.setSetting('password_hash', pwHash);
       try {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('workspace_pw_hash.$newWsId', pwHash);
@@ -3950,6 +4746,36 @@ class AccountWorkspace {
             }),
             timeout: const Duration(seconds: 10),
           );
+          // فهرسة رقم الهاتف للمنشأة الإضافية لضمان إمكانية الدخول والاستعادة به
+          if (cleanPhone.isNotEmpty) {
+            await bindPhoneWorkspace(
+              backendUrl: backendUrl,
+              phone: cleanPhone,
+              workspaceId: newWsId,
+              email: email,
+              passwordHash: pwHash,
+            );
+          }
+          // فهرسة بريد الهاتف الداخلي في emails_index (أو بريد فارغ المؤشر) لضمان الوصول من أي جهاز
+          if (email.isNotEmpty) {
+            final shouldBindEmail = isInternalPhoneEmail(email) ||
+                (await lookupByEmail(backendUrl: backendUrl, email: email))
+                    .isEmpty;
+            if (shouldBindEmail) {
+              await bindEmailWorkspace(
+                backendUrl: backendUrl,
+                email: email,
+                workspaceId: newWsId,
+                uid: validUid,
+                extraMeta: {
+                  'storeName': cleanStore,
+                  'phone': cleanPhone,
+                  if (pwHash.isNotEmpty) 'password_hash': pwHash,
+                },
+                force: isInternalPhoneEmail(email),
+              );
+            }
+          }
         } catch (_) {}
       } else {
         try {
@@ -4029,9 +4855,6 @@ class AccountWorkspace {
     final prevEmail = (stBefore['account.email'] ?? stBefore['email'] ?? '')
         .trim()
         .toLowerCase();
-    final prevUid = (stBefore['account.uid'] ?? '').trim();
-    final prevDisplayName =
-        (stBefore['account.name'] ?? stBefore['sync.deviceName'] ?? '').trim();
     final prevMode = await repo.workspaceMode();
     final wasOwner = await repo.isWorkspaceOwner();
     final isPrevConfigured = prevMode != 'member' &&
@@ -4042,6 +4865,17 @@ class AccountWorkspace {
 
     // 1) حفظ المنشأة الحالية في السجل المحلي وأخذ نسخة احتياطية صامتة قبل مغادرتها (للمالك فقط)
     if (currentWs.isNotEmpty && currentWs != 'default' && isPrevConfigured) {
+      var prevPwHash = _firstNonEmpty([
+        stBefore['password_hash'],
+        stBefore['account.passwordHash'],
+      ]);
+      if (prevPwHash.isEmpty) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          prevPwHash =
+              (prefs.getString('workspace_pw_hash.$currentWs') ?? '').trim();
+        } catch (_) {}
+      }
       await saveWorkspaceToLocalRegistry(
         WorkspaceInfo(
           workspaceId: currentWs,
@@ -4052,6 +4886,7 @@ class AccountWorkspace {
           ownerEmail: prevEmail,
           role: 'owner',
           isCurrent: false,
+          passwordHash: prevPwHash,
         ),
       );
     }
@@ -4161,12 +4996,35 @@ class AccountWorkspace {
       }
     }
 
-    if (targetEmail.isEmpty) targetEmail = prevEmail;
-    if (targetUid.isEmpty && targetEmail == prevEmail) targetUid = prevUid;
-    if (targetUid.isEmpty && targetEmail.isNotEmpty) {
-      targetUid = 'email:${emailToKey(targetEmail)}';
+    // لا نرث بريد أو UID المالك السابق عند التبديل لمنشأة أخرى منعاً للتداخل
+    if (targetEmail.isEmpty) {
+      targetEmail = (resolutionMeta?['owner_email'] ??
+              resolutionMeta?['ownerEmail'] ??
+              resolutionMeta?['email'] ??
+              '')
+          .toString()
+          .trim()
+          .toLowerCase();
     }
-    if (targetDisplayName.isEmpty) targetDisplayName = prevDisplayName;
+    if (targetUid.startsWith('email:')) targetUid = '';
+    if (targetUid.isEmpty && targetEmail.isNotEmpty) {
+      final resUid = (resolutionMeta?['owner_uid'] ??
+              resolutionMeta?['ownerUid'] ??
+              '')
+          .toString()
+          .trim();
+      if (resUid.isNotEmpty && !resUid.startsWith('email:')) {
+        targetUid = resUid;
+      }
+    }
+    if (targetDisplayName.isEmpty) {
+      targetDisplayName = (resolutionMeta?['owner_name'] ??
+              resolutionMeta?['ownerName'] ??
+              resolutionMeta?['displayName'] ??
+              '')
+          .toString()
+          .trim();
+    }
 
     final account = (overrideAccount != null &&
             overrideAccount.idToken.isNotEmpty &&
@@ -4221,9 +5079,16 @@ class AccountWorkspace {
             targetEmail)
         .trim()
         .toLowerCase();
-    final finalUid = (account.idToken.isNotEmpty && account.uid.isNotEmpty)
+    final finalUid = (account.idToken.isNotEmpty &&
+            account.uid.isNotEmpty &&
+            !account.uid.startsWith('email:'))
         ? account.uid
-        : (stAfter['account.uid'] ?? targetUid).trim();
+        : _firstNonEmpty([
+            (stAfter['account.uid'] ?? '').startsWith('email:')
+                ? ''
+                : stAfter['account.uid'],
+            targetUid.startsWith('email:') ? '' : targetUid,
+          ]);
     final finalDisplayName = [
       stAfter['profile.owner_name'],
       stAfter['account.name'],
@@ -4247,9 +5112,7 @@ class AccountWorkspace {
             expiresInSeconds: account.expiresInSeconds,
           )
         : FirebaseAccount(
-            uid: finalUid.isNotEmpty
-                ? finalUid
-                : (finalEmail.isNotEmpty ? 'email:${emailToKey(finalEmail)}' : ''),
+            uid: finalUid,
             email: finalEmail,
             displayName: finalDisplayName,
           );
@@ -4264,6 +5127,27 @@ class AccountWorkspace {
     if (finalEmail.isNotEmpty) {
       await repo.setSetting('account.email', finalEmail);
       await repo.setSetting('email', finalEmail);
+    }
+    var targetPwHash = _firstNonEmpty([
+      stAfter['password_hash'],
+      stAfter['account.passwordHash'],
+      resolutionMeta?['password_hash'],
+      resolutionMeta?['passwordHash'],
+    ]);
+    if (targetPwHash.isEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        targetPwHash =
+            (prefs.getString('workspace_pw_hash.$target') ?? '').trim();
+      } catch (_) {}
+    }
+    if (targetPwHash.isNotEmpty) {
+      await repo.setSetting('password_hash', targetPwHash);
+      await repo.setSetting('account.passwordHash', targetPwHash);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('workspace_pw_hash.$target', targetPwHash);
+      } catch (_) {}
     }
     await repo.setSetting('has_completed_onboarding', '1');
     await repo.setSetting('onboardingCompleted', '1');
@@ -4290,11 +5174,19 @@ class AccountWorkspace {
         ownerEmail: finalEmail,
         role: 'owner',
         isCurrent: true,
+        passwordHash: targetPwHash,
       ),
     );
 
     // 4) تحديث ربط الجهاز بالمنشأة النشطة حالياً وجلب حالة اشتراكها الفعلية وتسجيله في السجل وبادئة الترقيم فوراً
     if (backendUrl.isNotEmpty) {
+      try {
+        await CloudJoin.ensureOwnerMembership(
+          repo,
+          backendUrl: backendUrl,
+          workspaceId: target,
+        );
+      } catch (_) {}
       try {
         await syncMemberDeviceInWorkspace(
           repo,
@@ -4304,13 +5196,6 @@ class AccountWorkspace {
           phone: (stAfter['phone'] ?? stAfter['whatsapp'] ?? '').trim(),
           displayName: finalDisplayName.isNotEmpty ? finalDisplayName : storeName,
           isOwner: true,
-        );
-      } catch (_) {}
-      try {
-        await CloudJoin.ensureOwnerMembership(
-          repo,
-          backendUrl: backendUrl,
-          workspaceId: target,
         );
       } catch (_) {}
       try {
@@ -4455,4 +5340,22 @@ class _PulledWorkspaceCandidate {
   final int watermarkMs;
   final int freshnessMs;
   final bool isAtomicSnapshot;
+}
+
+class PasswordResetOutcome {
+  const PasswordResetOutcome({
+    required this.success,
+    this.error,
+    this.workspaceId = '',
+    this.ownerEmail = '',
+    this.phone = '',
+    this.storeName = '',
+  });
+
+  final bool success;
+  final String? error;
+  final String workspaceId;
+  final String ownerEmail;
+  final String phone;
+  final String storeName;
 }

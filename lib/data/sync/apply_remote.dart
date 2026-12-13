@@ -52,7 +52,11 @@ int dependencyRank(SyncOperation op) {
     EntityKind.itemCategory => 2,
     EntityKind.item => 3,
     EntityKind.tx => 4,
-    EntityKind.voucher || EntityKind.stockMove || EntityKind.reminder => 5,
+    EntityKind.voucher ||
+    EntityKind.stockMove ||
+    EntityKind.reminder ||
+    EntityKind.workShift =>
+      5,
     EntityKind.user || EntityKind.userPermission ||
     EntityKind.currency ||
     EntityKind.setting =>
@@ -73,7 +77,7 @@ int dependencyRankOfMap(Object? v) {
     'itemCategory' => 2,
     'item' => 3,
     'tx' => 4,
-    'voucher' || 'stockMove' || 'reminder' => 5,
+    'voucher' || 'stockMove' || 'reminder' || 'workShift' => 5,
     'user' || 'userPermission' || 'currency' || 'setting' => 6,
     _ => 7,
   };
@@ -1176,6 +1180,19 @@ extension ApplyRemoteOp on Repo {
                         0));
 
             if (table == 'items') {
+              final isResyncOrRestore = op.payload['__from_resync'] == 1 ||
+                  op.payload['__from_backup_restore'] == 1;
+              if (isResyncOrRestore && existing.isNotEmpty) {
+                final localUpdMs = safeParseNullableDateTime(
+                      existing.first['updated_at'],
+                    )?.millisecondsSinceEpoch ??
+                    0;
+                if (localUpdMs > opMs) {
+                  row.remove('buy_price');
+                  row.remove('sell_price');
+                  row.remove('quantity');
+                }
+              }
               final existingName =
                   '${existing.first['name'] ?? ''}'.trim();
               final isStubRow = existingName == 'صنف';
@@ -1467,6 +1484,9 @@ extension ApplyRemoteOp on Repo {
           // محاولة أبدية. نُكمل الأعمدة الإلزامية الناقصة بقيم افتراضية آمنة
           // (النصوص فارغة، الأرقام صفر، التواريخ الآن) بدل الانفجار.
           final insertRow = {...row, primaryKey: op.entityId};
+          if (table == 'users') {
+            insertRow['is_me'] = 0;
+          }
           await nullDanglingSection(txn, table, insertRow);
           if (table == 'items') {
             final isIncomingDeleted = op.opType == OpKind.delete_ ||
@@ -1648,6 +1668,50 @@ extension ApplyRemoteOp on Repo {
                 },
                 conflictAlgorithm: ConflictAlgorithm.replace,
               );
+            }
+          } catch (_) {}
+        }
+        if (op.entityType == EntityKind.workShift) {
+          try {
+            final shiftStatus =
+                '${row['status'] ?? existing.firstOrNull?['status'] ?? ''}'
+                    .trim();
+            final ws =
+                '${row['workspace_id'] ?? existing.firstOrNull?['workspace_id'] ?? op.workspaceId}'
+                    .trim();
+            final dev =
+                '${row['device_id'] ?? existing.firstOrNull?['device_id'] ?? ''}'
+                    .trim();
+            if (shiftStatus == 'open' && ws.isNotEmpty && dev.isNotEmpty) {
+              final incomingMs = safeParseNullableDateTime(
+                    row['updated_at'] ?? op.timestamp,
+                  )?.millisecondsSinceEpoch ??
+                  0;
+              final openOthers = await txn.query(
+                'work_shifts',
+                columns: ['id', 'updated_at'],
+                where:
+                    "workspace_id = ? AND device_id = ? AND status = 'open' AND CAST(id AS TEXT) != ?",
+                whereArgs: [ws, dev, op.entityId],
+              );
+              for (final o in openOthers) {
+                final oid = o['id'];
+                if (oid == null) continue;
+                final oMs = safeParseNullableDateTime(o['updated_at'])
+                        ?.millisecondsSinceEpoch ??
+                    0;
+                if (incomingMs == 0 || oMs <= incomingMs) {
+                  await txn.update(
+                    'work_shifts',
+                    {
+                      'status': 'parked',
+                      'updated_at': DateTime.now().toIso8601String(),
+                    },
+                    where: 'id = ?',
+                    whereArgs: [oid],
+                  );
+                }
+              }
             }
           } catch (_) {}
         }
@@ -1861,6 +1925,7 @@ extension ApplyRemoteOp on Repo {
                 if (columns.contains('restore_op_id')) 'restore_op_id': op.id,
                 if (columns.contains('is_deleted')) 'is_deleted': 0,
                 if (columns.contains('is_active')) 'is_active': 1,
+                if (columns.contains('archived')) 'archived': 0,
                 if (columns.contains('updated_at')) 'updated_at': now,
                 if (columns.contains('sync_state')) 'sync_state': 'synced',
               },
@@ -2200,6 +2265,59 @@ extension ApplyRemoteOp on Repo {
     return true;
   }
 
+  static bool _isReceiptImageOnlyTxUpdate(
+    SyncOperation op,
+    Map<String, Object?> row,
+    List<Map<String, Object?>> existing,
+  ) {
+    if (op.entityType != EntityKind.tx || op.opType != OpKind.update) {
+      return false;
+    }
+    if (op.payload['__receipt_image_only'] == true) {
+      return true;
+    }
+    if (existing.isEmpty) return false;
+    if (op.payload['items'] != null) return false;
+    final hasImageTouch = row.containsKey('image') ||
+        row.containsKey('attachment_hash');
+    if (!hasImageTouch) return false;
+    final prev = existing.first;
+    const protectedCols = <String>[
+      'amount',
+      'currency',
+      'type',
+      'account_id',
+      'from_id',
+      'to_id',
+      'rate',
+      'sign',
+      'description',
+      'reference',
+      'notes',
+      'category',
+      'status',
+      'doc_kind',
+      'date',
+      'deleted_at',
+      'original_tx_id',
+      'shift_id',
+    ];
+    for (final col in protectedCols) {
+      if (!row.containsKey(col)) continue;
+      final a = row[col];
+      final b = prev[col];
+      if (a == null && b == null) continue;
+      if (a is num && b is num) {
+        if ((a.toDouble() - b.toDouble()).abs() > 1e-6) return false;
+        continue;
+      }
+      if ('${a ?? ''}'.trim() != '${b ?? ''}'.trim()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// إشعارات تفاضلية حسب الدور ومسؤولية الجهاز:
   /// - تقمع العمليات التاريخية أثناء الانضمام أو التأسيس لمنع طوفان الإشعارات.
   /// - المدير يرى كافة عمليات الأجهزة (ودفع خارجي للعمليات المهمة أو كلها حسب إعداد «notify.ownerAllPeerOps»).
@@ -2238,14 +2356,16 @@ extension ApplyRemoteOp on Repo {
         final stRows = await txn.query(
           'settings',
           columns: ['key', 'value'],
-          where: "key IN ('sync.joinedAtMs', 'notify.ownerAllPeerOps')",
+          where: "key IN ('sync.joinedAtMs', 'sync.lastRestoreAtMs', 'notify.ownerAllPeerOps')",
         );
         stMap = <String, String>{
           for (final r in stRows) '${r['key'] ?? ''}': '${r['value'] ?? ''}',
         };
       } catch (_) {}
       final joinedMs = int.tryParse((stMap['sync.joinedAtMs'] ?? '').trim()) ?? 0;
-      if (joinedMs > 0 && opMs > 0 && opMs < joinedMs - 5000) {
+      final restoreMs = int.tryParse((stMap['sync.lastRestoreAtMs'] ?? '').trim()) ?? 0;
+      final cutoffMs = joinedMs > restoreMs ? joinedMs : restoreMs;
+      if (cutoffMs > 0 && opMs > 0 && opMs < cutoffMs - 5000) {
         return;
       }
 
@@ -2350,6 +2470,12 @@ extension ApplyRemoteOp on Repo {
             }
           }
         }
+        return;
+      }
+
+      // استثناء تحديث/توليد صورة الإيصال من إشعارات «تعديل بيانات العملية المالية»
+      // حتى لا يصل للمدير تنبيه كاذب عند معاينة أو إعادة توليد صورة الإيصال فقط.
+      if (_isReceiptImageOnlyTxUpdate(op, row, existing)) {
         return;
       }
 
@@ -3050,6 +3176,7 @@ extension ApplyRemoteOp on Repo {
         EntityKind.userPermission => 'user_permissions',
         EntityKind.section => 'sections',
         EntityKind.reminder => 'reminders',
+        EntityKind.workShift => 'work_shifts',
         EntityKind.unknown => '__unknown__',
       };
 
@@ -3235,7 +3362,9 @@ extension ApplyRemoteOp on Repo {
         double txReturned = 0.0;
         try {
           final txLines = await db.rawQuery('''
-            SELECT ti.quantity AS qty, t.type AS tx_type,
+            SELECT ti.quantity AS qty,
+                   COALESCE(ti.unit_factor, 1) AS unit_factor,
+                   t.type AS tx_type,
                    COALESCE(t.doc_kind, '') AS doc_kind,
                    COALESCE(t.account_kind, '') AS acc_kind,
                    COALESCE(t.original_tx_id, '') AS orig_id,
@@ -3255,7 +3384,10 @@ extension ApplyRemoteOp on Repo {
               // فواتير المشتريات تُعالج عبر StockKind.purchase في stock_moves ولا تُحتسب كمبيعات
               continue;
             }
-            final q = (tl['qty'] as num?)?.toDouble() ?? 0.0;
+            final rawQty = (tl['qty'] as num?)?.toDouble() ?? 0.0;
+            final rawFactor = (tl['unit_factor'] as num?)?.toDouble() ?? 1.0;
+            final factor = (rawFactor.isFinite && rawFactor > 0) ? rawFactor : 1.0;
+            final q = rawQty * factor;
             if (q <= 0) continue;
             if (hasAdjust && lastAdjustMs > 0) {
               final txDt = safeParseNullableDateTime(tl['tx_created_at']) ??

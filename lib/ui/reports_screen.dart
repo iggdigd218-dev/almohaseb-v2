@@ -19,16 +19,16 @@ import '../data/sync/subscription_guard.dart' show Feature, kWatermarkText;
 
 /// أنواع التقارير — نقل حرفي لـ `REPORT_TABS` في نسخة الويب.
 enum ReportTab {
-  summary('📋 ملخص إجمالي المبالغ'),
-  detail('🧾 تفصيل العمليات'),
-  categories('🗂️ التصنيفات'),
-  period('🗓️ يومي/أسبوعي/شهري/سنوي'),
-  account('👤 حسب عميل/مورد'),
-  currency('💱 حسب العملة'),
-  pl('📈 إيرادات ومصروفات'),
-  topDebt('💸 أكثر الحسابات مديونية'),
-  topActive('⚡ أكثر الحسابات نشاطًا'),
-  overdue('⏰ تجاوز حد الائتمان');
+  summary('ملخص إجمالي المبالغ'),
+  detail('تفصيل العمليات'),
+  categories('التصنيفات'),
+  period('يومي/أسبوعي/شهري/سنوي'),
+  account('حسب عميل/مورد'),
+  currency('حسب العملة'),
+  pl('إيرادات ومصروفات'),
+  topDebt('أكثر الحسابات مديونية'),
+  topActive('أكثر الحسابات نشاطًا'),
+  overdue('تجاوز حد الائتمان');
 
   const ReportTab(this.label);
   final String label;
@@ -78,9 +78,22 @@ class ReportTable {
 class ReportsScreen extends ConsumerWidget {
   const ReportsScreen({super.key});
 
+  static const List<ReportTab> _restaurantSimpleTabs = <ReportTab>[
+    ReportTab.summary,
+    ReportTab.detail,
+    ReportTab.period,
+    ReportTab.currency,
+  ];
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final tab = ref.watch(reportTabProvider);
+    final rawTab = ref.watch(reportTabProvider);
+    final isRestaurant = ref.watch(isRestaurantActivityProvider);
+    final accountingMode = ref.watch(restaurantAccountingModeProvider);
+    final restaurantSimple = isRestaurant && !accountingMode;
+    final tab = (restaurantSimple && !_restaurantSimpleTabs.contains(rawTab))
+        ? ReportTab.summary
+        : rawTab;
     final data = ref.watch(reportDataProvider);
 
     return Column(
@@ -101,8 +114,24 @@ class ReportsScreen extends ConsumerWidget {
               final currencies = ref.watch(currenciesProvider).valueOrNull ??
                   kDefaultCurrencies;
               final unit = ref.watch(periodUnitProvider);
-              final selectedCard = ref.watch(reportSelectedCardProvider);
-              final baseTable = buildReport(tab, d, currencies, unit);
+              final rawSelectedCard = ref.watch(reportSelectedCardProvider);
+              final selectedCard = (restaurantSimple &&
+                      rawSelectedCard != null &&
+                      rawSelectedCard != ReportSummaryCard.sales)
+                  ? null
+                  : rawSelectedCard;
+              final defCur = (ref.watch(settingsProvider).valueOrNull?[
+                          'defaultCurrency'] ??
+                      'YER')
+                  .trim();
+              final baseTable = buildReport(
+                tab,
+                d,
+                currencies,
+                unit,
+                restaurantSimple: restaurantSimple,
+                defaultCurrency: defCur.isEmpty ? null : defCur,
+              );
               final effectiveTable =
                   (tab == ReportTab.summary && selectedCard != null)
                       ? buildCardDetailTable(
@@ -110,6 +139,7 @@ class ReportsScreen extends ConsumerWidget {
                           d,
                           currencies,
                           baseSummary: baseTable.summary,
+                          defaultCurrency: defCur.isEmpty ? null : defCur,
                         )
                       : baseTable;
               final view = _ReportView(
@@ -172,8 +202,18 @@ class _ScopeBar extends ConsumerWidget {
           builder: (ctx, rref, _) {
             final scope = rref.watch(reportScopeProvider);
             final tab = rref.watch(reportTabProvider);
-            final unit = rref.watch(periodUnitProvider);
             final userList = rref.watch(usersProvider).valueOrNull ?? [];
+            final now = DateTime.now();
+            bool sameDay(DateTime a, DateTime b) =>
+                a.year == b.year && a.month == b.month && a.day == b.day;
+            final isToday = sameDay(scope.from, now) && sameDay(scope.to, now);
+            final isThisMonth = sameDay(scope.from, DateTime(now.year, now.month, 1)) &&
+                sameDay(scope.to, now);
+            final isLast30 =
+                sameDay(scope.from, now.subtract(const Duration(days: 30))) &&
+                    sameDay(scope.to, now);
+            final isThisYear = sameDay(scope.from, DateTime(now.year, 1, 1)) &&
+                sameDay(scope.to, DateTime(now.year, 12, 31));
 
             return SafeArea(
               child: ConstrainedBox(
@@ -233,7 +273,11 @@ class _ScopeBar extends ConsumerWidget {
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
-                      children: ReportTab.values.map((t) {
+                      children: ((rref.watch(isRestaurantActivityProvider) &&
+                                  !rref.watch(restaurantAccountingModeProvider))
+                              ? ReportsScreen._restaurantSimpleTabs
+                              : ReportTab.values)
+                          .map((t) {
                         final selected = tab == t;
                         return ChoiceChip(
                           selected: selected,
@@ -257,34 +301,9 @@ class _ScopeBar extends ConsumerWidget {
                         );
                       }).toList(),
                     ),
-                    if (tab == ReportTab.period) ...[
-                      const SizedBox(height: 14),
-                      Text(
-                        'وحدة تجميع الفترة',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w800,
-                          color: AppColors.text2Of(ctx),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: PeriodUnit.values.map((u) {
-                          return ChoiceChip(
-                            selected: unit == u,
-                            label: Text(u.label),
-                            onSelected: (_) => rref
-                                .read(periodUnitProvider.notifier)
-                                .state = u,
-                          );
-                        }).toList(),
-                      ),
-                    ],
                     const SizedBox(height: 14),
                     Text(
-                      'فترات سريعة',
+                      ctx.tr('نطاق التاريخ'),
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w800,
@@ -296,9 +315,10 @@ class _ScopeBar extends ConsumerWidget {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        ActionChip(
-                          label: const Text('اليوم'),
-                          onPressed: () {
+                        ChoiceChip(
+                          selected: isToday,
+                          label: Text(ctx.tr('اليوم')),
+                          onSelected: (_) {
                             final n = DateTime.now();
                             setScope(
                               scope.copyWith(
@@ -309,9 +329,10 @@ class _ScopeBar extends ConsumerWidget {
                             );
                           },
                         ),
-                        ActionChip(
-                          label: const Text('هذا الشهر'),
-                          onPressed: () {
+                        ChoiceChip(
+                          selected: isThisMonth,
+                          label: Text(ctx.tr('هذا الشهر')),
+                          onSelected: (_) {
                             final n = DateTime.now();
                             setScope(
                               scope.copyWith(
@@ -322,22 +343,26 @@ class _ScopeBar extends ConsumerWidget {
                             );
                           },
                         ),
-                        ActionChip(
-                          label: const Text('آخر ٣٠ يومًا'),
-                          onPressed: () {
+                        ChoiceChip(
+                          selected: isLast30,
+                          label: Text(ctx.tr('آخر 30 يوماً')),
+                          onSelected: (_) {
                             final n = DateTime.now();
+                            final fromDay = n.subtract(const Duration(days: 30));
                             setScope(
                               scope.copyWith(
-                                from: n.subtract(const Duration(days: 30)),
+                                from: DateTime(
+                                    fromDay.year, fromDay.month, fromDay.day),
                                 to: DateTime(
                                     n.year, n.month, n.day, 23, 59, 59),
                               ),
                             );
                           },
                         ),
-                        ActionChip(
-                          label: const Text('هذه السنة'),
-                          onPressed: () {
+                        ChoiceChip(
+                          selected: isThisYear,
+                          label: Text(ctx.tr('هذه السنة')),
+                          onSelected: (_) {
                             final n = DateTime.now();
                             setScope(
                               scope.copyWith(
@@ -345,6 +370,29 @@ class _ScopeBar extends ConsumerWidget {
                                 to: DateTime(n.year, 12, 31, 23, 59, 59),
                               ),
                             );
+                          },
+                        ),
+                        ActionChip(
+                          avatar: const Icon(Icons.date_range_rounded, size: 16),
+                          label: Text(ctx.tr('تاريخ مخصص')),
+                          onPressed: () async {
+                            final r = await showDateRangePicker(
+                              context: ctx,
+                              firstDate: DateTime(2015),
+                              lastDate: DateTime(2100),
+                              initialDateRange:
+                                  DateTimeRange(start: scope.from, end: scope.to),
+                            );
+                            if (r != null) {
+                              setScope(
+                                scope.copyWith(
+                                  from: DateTime(
+                                      r.start.year, r.start.month, r.start.day),
+                                  to: DateTime(r.end.year, r.end.month, r.end.day,
+                                      23, 59, 59),
+                                ),
+                              );
+                            }
                           },
                         ),
                       ],
@@ -417,7 +465,8 @@ class _ScopeBar extends ConsumerWidget {
                                 ),
                                 for (final a in accounts)
                                   ListTile(
-                                    title: Text('${a.kind.icon}  ${a.name}'),
+                                    title: Text(a.name),
+                                    subtitle: Text(a.kind.label),
                                     onTap: () => Navigator.pop(ctx, a.id),
                                   ),
                               ],
@@ -558,7 +607,7 @@ class _ScopeBar extends ConsumerWidget {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        '${Fmt.date(s.from)} → ${Fmt.date(s.to)}',
+                        '${Fmt.date(s.from)} - ${Fmt.date(s.to)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -640,12 +689,48 @@ class _ScopeBar extends ConsumerWidget {
   }
 }
 
+double Function(String code, [double? txRate]) _buildCurrencyRateResolver(
+  List<CurrencyDef> currencies,
+  String? defaultCurrency,
+) {
+  final rawDefCode = (defaultCurrency ?? '').trim().toUpperCase();
+  double rawCurRate(String code) {
+    final norm = code.trim().toUpperCase();
+    for (final c in currencies) {
+      if (c.code.trim().toUpperCase() == norm) {
+        return (c.rate.isFinite && c.rate > 0) ? c.rate : 1.0;
+      }
+    }
+    return 1.0;
+  }
+
+  final defRate = rawDefCode.isNotEmpty ? rawCurRate(rawDefCode) : 1.0;
+  return (String code, [double? txRate]) {
+    final norm = code.trim().toUpperCase();
+    if (rawDefCode.isNotEmpty && norm == rawDefCode) {
+      return 1.0;
+    }
+    final baseRate =
+        (txRate != null && txRate.isFinite && txRate > 0 && txRate != 1.0)
+            ? txRate
+            : rawCurRate(code);
+    if (rawDefCode.isNotEmpty &&
+        defRate.isFinite &&
+        defRate > 0 &&
+        defRate != 1.0) {
+      return baseRate / defRate;
+    }
+    return baseRate;
+  };
+}
+
 /// بناء جدول تفصيلي مخصص عند النقر على إحدى البطاقات الإحصائية الأربع في شبكة (2×2).
 ReportTable buildCardDetailTable(
   ReportSummaryCard card,
   ReportData d,
   List<CurrencyDef> currencies, {
   List<(String, String)> baseSummary = const [],
+  String? defaultCurrency,
 }) {
   String sym(String code) => currencies
       .firstWhere(
@@ -659,13 +744,21 @@ ReportTable buildCardDetailTable(
         orElse: () => CurrencyDef(code, code, code, 0),
       )
       .name;
+  final rateOf = _buildCurrencyRateResolver(currencies, defaultCurrency);
   final byId = {for (final a in d.accounts) a.id!: a};
 
   switch (card) {
     case ReportSummaryCard.sales:
       final salesTxs = d.txs.where((t) {
+        if (t.docKind == 'purchase' ||
+            t.docKind == 'purchase_payment' ||
+            t.docKind == 'sale_payment' ||
+            t.description.trim().startsWith('دفعة مقدمة من فاتورة')) {
+          return false;
+        }
         final isRet = t.description.trim().startsWith('مرتجع ') ||
             t.category == 'مرتجع مبيعات' ||
+            (t.originalTxId ?? '').trim().isNotEmpty ||
             t.notes.contains('[ORIG_TX:');
         final isSale = !isRet &&
             (t.type == OpType.revenue ||
@@ -678,14 +771,17 @@ ReportTable buildCardDetailTable(
         headers: const ['التاريخ', 'النوع', 'الحساب', 'البيان', 'المبلغ', 'العملة'],
         rows: salesTxs
             .map(
-              (t) => [
-                Fmt.date(t.date),
-                t.type.label,
-                t.resolvedPartyName(byId[t.accountId]),
-                t.description.isEmpty ? t.type.label : t.description,
-                Fmt.money(t.amount),
-                sym(t.currency),
-              ],
+              (t) {
+                final cleanDesc = Fmt.stripInternalTags(t.description);
+                return [
+                  Fmt.date(t.date),
+                  t.type.label,
+                  t.resolvedPartyName(byId[t.accountId]),
+                  cleanDesc.isEmpty ? t.type.label : cleanDesc,
+                  Fmt.money(t.amount),
+                  sym(t.currency),
+                ];
+              },
             )
             .toList(),
         summary: baseSummary,
@@ -696,14 +792,15 @@ ReportTable buildCardDetailTable(
           .where((a) => (d.balances[a.id!] ?? 0) > 0)
           .toList()
         ..sort(
-          (a, b) => (d.balances[b.id!] ?? 0).compareTo(d.balances[a.id!] ?? 0),
+          (a, b) => ((d.balances[b.id!] ?? 0) * rateOf(b.currency))
+              .compareTo((d.balances[a.id!] ?? 0) * rateOf(a.currency)),
         );
       return ReportTable(
         headers: const ['الحساب', 'النوع', 'المستحق لنا (عليه)', 'العملة'],
         rows: debtors
             .map(
               (a) => [
-                '${a.kind.icon} ${a.name}',
+                a.name,
                 a.kind.label,
                 Fmt.money(d.balances[a.id!] ?? 0),
                 sym(a.currency),
@@ -718,14 +815,15 @@ ReportTable buildCardDetailTable(
           .where((a) => (d.balances[a.id!] ?? 0) < 0)
           .toList()
         ..sort(
-          (a, b) => (d.balances[a.id!] ?? 0).compareTo(d.balances[b.id!] ?? 0),
+          (a, b) => ((d.balances[a.id!] ?? 0) * rateOf(a.currency))
+              .compareTo((d.balances[b.id!] ?? 0) * rateOf(b.currency)),
         );
       return ReportTable(
         headers: const ['الحساب', 'النوع', 'المستحق علينا (له)', 'العملة'],
         rows: creditors
             .map(
               (a) => [
-                '${a.kind.icon} ${a.name}',
+                a.name,
                 a.kind.label,
                 Fmt.money((d.balances[a.id!] ?? 0).abs()),
                 sym(a.currency),
@@ -769,8 +867,10 @@ ReportTable buildReport(
   ReportTab tab,
   ReportData d,
   List<CurrencyDef> currencies,
-  PeriodUnit unit,
-) {
+  PeriodUnit unit, {
+  bool restaurantSimple = false,
+  String? defaultCurrency,
+}) {
   String sym(String code) => currencies
       .firstWhere(
         (c) => c.code == code,
@@ -784,23 +884,34 @@ ReportTable buildReport(
       )
       .name;
 
-  double rateOf(String code, [double? txRate]) {
-    if (txRate != null && txRate.isFinite && txRate > 0 && txRate != 1.0) {
-      return txRate;
-    }
-    final norm = code.trim().toUpperCase();
-    for (final c in currencies) {
-      if (c.code.trim().toUpperCase() == norm) {
-        return (c.rate.isFinite && c.rate > 0) ? c.rate : 1.0;
-      }
-    }
-    return 1.0;
-  }
+  final rawDefCode = (defaultCurrency ?? '').trim().toUpperCase();
+  final rateOf = _buildCurrencyRateResolver(currencies, defaultCurrency);
 
-  final multiCurrencyAccounts =
-      d.accounts.map((a) => a.currency.trim().toUpperCase()).toSet().length > 1;
-  final multiCurrencyTxs =
-      d.txs.map((t) => t.currency.trim().toUpperCase()).toSet().length > 1;
+  bool isNonSalesDoc(Tx t) =>
+      t.docKind == 'purchase' ||
+      t.docKind == 'purchase_payment' ||
+      t.docKind == 'sale_payment' ||
+      t.description.trim().startsWith('دفعة مقدمة من فاتورة');
+
+  bool isReturnTx(Tx t) =>
+      t.description.trim().startsWith('مرتجع ') ||
+      t.category == 'مرتجع مبيعات' ||
+      (t.originalTxId ?? '').trim().isNotEmpty ||
+      t.notes.contains('[ORIG_TX:');
+
+  final accountCurSet = d.accounts
+      .map((a) => a.currency.trim().toUpperCase())
+      .where((c) => c.isNotEmpty)
+      .toSet();
+  final txCurSet = d.txs
+      .map((t) => t.currency.trim().toUpperCase())
+      .where((c) => c.isNotEmpty)
+      .toSet();
+  final multiCurrencyAccounts = accountCurSet.length > 1;
+  final multiCurrencyTxs = txCurSet.length > 1 ||
+      (rawDefCode.isNotEmpty &&
+          txCurSet.any((c) => c != rawDefCode) &&
+          multiCurrencyAccounts);
 
   switch (tab) {
     case ReportTab.summary:
@@ -829,16 +940,20 @@ ReportTable buildReport(
           Fmt.money(e.value[2]),
         ];
       }).toList();
+      final convertSales = multiCurrencyTxs ||
+          (convertAccTotals &&
+              txCurSet.isNotEmpty &&
+              !accountCurSet.containsAll(txCurSet));
       var tSales = 0.0;
       for (final t in d.txs) {
-        final isRet = t.description.trim().startsWith('مرتجع ') ||
-            t.category == 'مرتجع مبيعات' ||
-            t.notes.contains('[ORIG_TX:');
+        if (isNonSalesDoc(t)) continue;
+        final isRet = isReturnTx(t);
         final isSale = !isRet &&
             (t.type == OpType.revenue ||
                 (t.type == OpType.debit &&
                     t.accountKind != AccountKind.supplier));
-        final amt = multiCurrencyTxs ? t.amount * rateOf(t.currency, t.rate) : t.amount;
+        final amt =
+            convertSales ? t.amount * rateOf(t.currency, t.rate) : t.amount;
         if (isSale) {
           tSales += amt;
         } else if (isRet) {
@@ -846,6 +961,42 @@ ReportTable buildReport(
         }
       }
       tSales = tSales.clamp(0.0, double.infinity);
+      if (restaurantSimple) {
+        final byCur = <String, List<double>>{}; // [مبيعات, مرتجعات, عدد الفواتير]
+        for (final t in d.txs) {
+          if (isNonSalesDoc(t)) continue;
+          final isRet = isReturnTx(t);
+          final isSale = !isRet &&
+              (t.type == OpType.revenue ||
+                  (t.type == OpType.debit &&
+                      t.accountKind != AccountKind.supplier));
+          if (!isSale && !isRet) continue;
+          final e = byCur.putIfAbsent(t.currency, () => [0, 0, 0]);
+          if (isSale) {
+            e[0] += t.amount;
+            e[2] += 1;
+          } else {
+            e[1] += t.amount;
+          }
+        }
+        return ReportTable(
+          headers: const ['العملة', 'المبيعات', 'المرتجعات', 'صافي المبيعات', 'عدد الفواتير'],
+          rows: byCur.entries
+              .map(
+                (e) => [
+                  '${cname(e.key)} (${sym(e.key)})',
+                  Fmt.money(e.value[0]),
+                  Fmt.money(e.value[1]),
+                  Fmt.money((e.value[0] - e.value[1]).clamp(0.0, double.infinity)),
+                  '${e.value[2].toInt()}',
+                ],
+              )
+              .toList(),
+          summary: [
+            ('إجمالي المبيعات', Fmt.money(tSales)),
+          ],
+        );
+      }
       // (المتطلب 4-ب) 4 بطاقات إحصائية فقط (عدد العمليات مدمج كعنصر فرعي داخل إجمالي المبيعات).
       return ReportTable(
         headers: const ['العملة', 'مستحق لنا', 'مستحق علينا', 'الصافي'],
@@ -879,7 +1030,7 @@ ReportTable buildReport(
                 t.type == OpType.transfer
                     ? 'تحويل'
                     : t.resolvedPartyName(byId[t.accountId]),
-                t.description,
+                Fmt.stripInternalTags(t.description),
                 Fmt.money(t.amount),
                 sym(t.currency),
                 t.reference,
@@ -949,7 +1100,7 @@ ReportTable buildReport(
         rows: d.accounts
             .map(
               (a) => [
-                '${a.kind.icon} ${a.name}',
+                a.name,
                 a.kind.label,
                 '${d.txCount[a.id!] ?? 0}',
                 Fmt.money(d.balances[a.id!] ?? 0),
@@ -998,18 +1149,20 @@ ReportTable buildReport(
           payable = 0.0,
           totalSales = 0.0;
       for (final t in d.txs) {
-        final amt = multiCurrencyTxs ? t.amount * rateOf(t.currency, t.rate) : t.amount;
-        final isRet = t.description.trim().startsWith('مرتجع ') ||
-            t.category == 'مرتجع مبيعات' ||
-            t.notes.contains('[ORIG_TX:');
-        final isSale = !isRet &&
-            (t.type == OpType.revenue ||
-                (t.type == OpType.debit &&
-                    t.accountKind != AccountKind.supplier));
-        if (isSale) {
-          totalSales += amt;
-        } else if (isRet) {
-          totalSales -= amt;
+        final amt = txCurSet.length > 1
+            ? t.amount * rateOf(t.currency, t.rate)
+            : t.amount;
+        if (!isNonSalesDoc(t)) {
+          final isRet = isReturnTx(t);
+          final isSale = !isRet &&
+              (t.type == OpType.revenue ||
+                  (t.type == OpType.debit &&
+                      t.accountKind != AccountKind.supplier));
+          if (isSale) {
+            totalSales += amt;
+          } else if (isRet) {
+            totalSales -= amt;
+          }
         }
         switch (t.type) {
           case OpType.revenue:
@@ -1036,9 +1189,13 @@ ReportTable buildReport(
           ['إجمالي المبيعات', Fmt.money(totalSales)],
           ['إجمالي الإيرادات', Fmt.money(revenue)],
           ['إجمالي المصروفات', Fmt.money(expense)],
-          ['صافي الأرباح / الخسائر', Fmt.money(profit)],
+          ['الصافي التشغيلي / النقدي (دون COGS)', Fmt.money(profit)],
           ['التحصيلات النقدية (قبض)', Fmt.money(collections)],
           ['المدفوعات النقدية (صرف)', Fmt.money(disbursements)],
+          [
+            'طبيعة الاحتساب',
+            'صافي تشغيلي/نقدي (الإيرادات − المصروفات) دون تكلفة البضاعة المباعة COGS',
+          ],
         ],
         summary: [
           ('إجمالي المبيعات', Fmt.money(totalSales)),
@@ -1047,6 +1204,7 @@ ReportTable buildReport(
           ('صافي الربح/الخسارة', Fmt.money(profit)),
           ('ذمم مستحقة لنا', Fmt.money(receivable)),
           ('ذمم مستحقة علينا', Fmt.money(payable)),
+          ('نطاق الصافي', 'تشغيلي/نقدي دون COGS'),
         ],
       );
 
@@ -1055,23 +1213,47 @@ ReportTable buildReport(
           .map((a) => (a, d.balances[a.id!] ?? 0))
           .where((x) => x.$2 > 0)
           .toList()
-        ..sort((x, y) => y.$2.compareTo(x.$2));
+        ..sort(
+          (x, y) => (y.$2 * rateOf(y.$1.currency))
+              .compareTo(x.$2 * rateOf(x.$1.currency)),
+        );
+      final topRows = list.take(20).toList();
+      final debtCurs = topRows
+          .map((x) => x.$1.currency.trim().toUpperCase())
+          .where((c) => c.isNotEmpty)
+          .toSet();
+      final rawDebtSum = topRows.fold<double>(0.0, (s, x) => s + x.$2);
+      final convDebtSum = topRows.fold<double>(
+        0.0,
+        (s, x) => s + x.$2 * rateOf(x.$1.currency),
+      );
+      final defCodeForLabel = rawDefCode.isNotEmpty
+          ? rawDefCode
+          : (currencies.isNotEmpty ? currencies.first.code : 'YER');
+      final defSymForLabel = sym(defCodeForLabel);
       return ReportTable(
         headers: const ['#', 'الحساب', 'المبلغ المستحق لنا', 'العملة'],
-        rows: list
-            .take(20)
-            .toList()
+        rows: topRows
             .asMap()
             .entries
             .map(
               (e) => [
                 '${e.key + 1}',
-                '${e.value.$1.kind.icon} ${e.value.$1.name}',
+                e.value.$1.name,
                 Fmt.money(e.value.$2),
                 sym(e.value.$1.currency),
               ],
             )
             .toList(),
+        summary: topRows.isEmpty
+            ? const []
+            : [
+                ('عدد كبار المدينين', '${topRows.length}'),
+                if (debtCurs.length > 1)
+                  ('إجمالي الديون ($defSymForLabel)', Fmt.money(convDebtSum))
+                else
+                  ('إجمالي الديون المستحقة لنا', Fmt.money(rawDebtSum)),
+              ],
       );
 
     case ReportTab.topActive:
@@ -1081,7 +1263,7 @@ ReportTable buildReport(
           .toList()
         ..sort((x, y) => y.$2.compareTo(x.$2));
       return ReportTable(
-        headers: const ['#', 'الحساب', 'عدد العمليات', 'الرصيد'],
+        headers: const ['#', 'الحساب', 'عدد العمليات', 'الرصيد', 'العملة'],
         rows: list
             .take(20)
             .toList()
@@ -1090,9 +1272,10 @@ ReportTable buildReport(
             .map(
               (e) => [
                 '${e.key + 1}',
-                '${e.value.$1.kind.icon} ${e.value.$1.name}',
+                e.value.$1.name,
                 '${e.value.$2}',
                 Fmt.money(d.balances[e.value.$1.id!] ?? 0),
+                sym(e.value.$1.currency),
               ],
             )
             .toList(),
@@ -1106,7 +1289,7 @@ ReportTable buildReport(
         final bal = d.balances[a.id!] ?? 0;
         if (limit != null && limit > 0 && bal.abs() > limit) {
           rows.add([
-            '${a.kind.icon} ${a.name}',
+            a.name,
             Fmt.money(bal),
             Fmt.money(limit),
             Fmt.money(bal.abs() - limit),
@@ -1134,6 +1317,9 @@ class _ReportView extends ConsumerWidget {
   });
 
   Widget _buildInteractiveSummaryGrid(BuildContext context, WidgetRef ref) {
+    final isRestaurant = ref.watch(isRestaurantActivityProvider);
+    final accountingMode = ref.watch(restaurantAccountingModeProvider);
+    final restaurantSimple = isRestaurant && !accountingMode;
     final map = {for (final e in table.summary) e.$1: e.$2};
     final salesVal = map['إجمالي المبيعات'] ?? '0';
     final owedToUsVal = map['إجمالي المستحق لنا'] ?? '0';
@@ -1145,6 +1331,46 @@ class _ReportView extends ConsumerWidget {
       final cur = ref.read(reportSelectedCardProvider);
       ref.read(reportSelectedCardProvider.notifier).state =
           cur == c ? null : c;
+    }
+
+    if (restaurantSimple) {
+      final returnsCount = data.txs.where((t) {
+        final d = t.description.trim();
+        return d.startsWith('مرتجع ') ||
+            t.category == 'مرتجع مبيعات' ||
+            (t.originalTxId ?? '').trim().isNotEmpty ||
+            t.notes.contains('[ORIG_TX:');
+      }).length;
+      return Row(
+        children: [
+          Expanded(
+            child: _InteractiveReportCard(
+              cardKey: const ValueKey('report_card_sales'),
+              title: context.tr(ReportSummaryCard.sales.label),
+              value: salesVal,
+              subBadge: context.tr('عدد الفواتير: $txCount'),
+              icon: Icons.point_of_sale_rounded,
+              color: AppColors.primaryOf(context),
+              selected: selectedCard == ReportSummaryCard.sales,
+              onTap: () => toggle(ReportSummaryCard.sales),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: _InteractiveReportCard(
+              cardKey: const ValueKey('report_card_returns'),
+              title: context.tr('المرتجعات والطلبات'),
+              value: '$txCount',
+              subBadge: context.tr('المرتجعات: $returnsCount'),
+              icon: Icons.receipt_long_rounded,
+              color: const Color(0xFF059669),
+              selected: false,
+              onTap: () => ref.read(reportTabProvider.notifier).state =
+                  ReportTab.detail,
+            ),
+          ),
+        ],
+      );
     }
 
     return Column(
@@ -1257,6 +1483,45 @@ class _ReportView extends ConsumerWidget {
                   ),
                   const SizedBox(height: 14),
                 ],
+                if (tab == ReportTab.pl) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.primaryOf(context).withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: AppColors.primaryOf(context).withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.info_outline_rounded,
+                          size: 18,
+                          color: AppColors.primaryOf(context),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            context.tr(
+                              'ملاحظة: يعتمد تقرير الإيرادات والمصروفات على الصافي التشغيلي/النقدي (الإيرادات − المصروفات) ولا يخصم تكلفة البضاعة المباعة (COGS).',
+                            ),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.textOf(context),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 if (table.rows.isEmpty)
                   EmptyState(
                     icon: Icons.bar_chart_outlined,
@@ -1309,14 +1574,41 @@ class _ReportView extends ConsumerWidget {
                   children: [
                     Expanded(
                       child: FilledButton.icon(
-                        onPressed: table.rows.isEmpty
+                        onPressed: (table.rows.isEmpty && table.summary.isEmpty)
                             ? null
                             : () async {
                                 final stamp = await featureNeedsStamp(
                                     ref, Feature.reportsExport);
                                 if (context.mounted) {
-                                  await _exportPdf(context, tab, table,
-                                      stamp: stamp);
+                                  final scope = ref.read(reportScopeProvider);
+                                  final unit = ref.read(periodUnitProvider);
+                                  final accounts =
+                                      ref.read(allAccountsProvider).valueOrNull ??
+                                          const <Account>[];
+                                  final currencies =
+                                      ref.read(currenciesProvider).valueOrNull ??
+                                          kDefaultCurrencies;
+                                  final defCur = (ref.read(settingsProvider)
+                                              .valueOrNull?['defaultCurrency'] ??
+                                          'YER')
+                                      .trim();
+                                  await _exportPdf(
+                                    context,
+                                    tab,
+                                    table,
+                                    selectedCard: selectedCard,
+                                    scopeLines: buildReportScopeLines(
+                                      scope: scope,
+                                      tab: tab,
+                                      unit: unit,
+                                      accounts: accounts,
+                                      currencies: currencies,
+                                    ),
+                                    currencies: currencies,
+                                    defaultCurrency:
+                                        defCur.isEmpty ? null : defCur,
+                                    stamp: stamp,
+                                  );
                                 }
                               },
                         icon: const Icon(Icons.picture_as_pdf_outlined),
@@ -1326,9 +1618,31 @@ class _ReportView extends ConsumerWidget {
                     const SizedBox(width: 10),
                     Expanded(
                       child: OutlinedButton.icon(
-                        onPressed: table.rows.isEmpty
+                        onPressed: (table.rows.isEmpty && table.summary.isEmpty)
                             ? null
-                            : () => _copyCsv(context, table),
+                            : () {
+                                final scope = ref.read(reportScopeProvider);
+                                final unit = ref.read(periodUnitProvider);
+                                final accounts =
+                                    ref.read(allAccountsProvider).valueOrNull ??
+                                        const <Account>[];
+                                final currencies =
+                                    ref.read(currenciesProvider).valueOrNull ??
+                                        kDefaultCurrencies;
+                                _copyCsv(
+                                  context,
+                                  tab,
+                                  table,
+                                  selectedCard: selectedCard,
+                                  scopeLines: buildReportScopeLines(
+                                    scope: scope,
+                                    tab: tab,
+                                    unit: unit,
+                                    accounts: accounts,
+                                    currencies: currencies,
+                                  ),
+                                );
+                              },
                         icon: const Icon(Icons.table_view_outlined),
                         label: Text(context.tr('نسخ CSV')),
                       ),
@@ -1343,32 +1657,59 @@ class _ReportView extends ConsumerWidget {
     );
   }
 
-  Future<void> _copyCsv(BuildContext context, ReportTable t) async {
-    final b = StringBuffer()..writeln(t.headers.join(','));
-    for (final r in t.rows) {
-      b.writeln(r.map((c) => '"${c.replaceAll('"', '""')}"').join(','));
-    }
-    await Clipboard.setData(ClipboardData(text: b.toString()));
-    if (context.mounted) showSnack(context, 'تم نسخ التقرير بصيغة CSV ✅');
+  Future<void> _copyCsv(
+    BuildContext context,
+    ReportTab tab,
+    ReportTable t, {
+    ReportSummaryCard? selectedCard,
+    List<String> scopeLines = const [],
+  }) async {
+    final csv = formatReportCsv(
+      title: reportDisplayTitle(tab, selectedCard),
+      scopeLines: scopeLines,
+      table: t,
+      translate: (s) => context.tr(s),
+    );
+    await Clipboard.setData(ClipboardData(text: csv));
+    if (context.mounted) showSnack(context, 'تم نسخ التقرير بصيغة CSV');
   }
 
   Future<void> _exportPdf(
     BuildContext context,
     ReportTab tab,
     ReportTable t, {
+    ReportSummaryCard? selectedCard,
+    List<String> scopeLines = const [],
+    List<CurrencyDef> currencies = const [],
+    String? defaultCurrency,
     bool stamp = false,
   }) async {
     // (2026-09-24) تحميل موحّد عبر خدمة الخطوط: مصدر واحد، تخزين مؤقت،
     // ورسالة خطأ صريحة إن تعذّر التحميل بدل PDF صامت بلا حروف عربية.
+    final cleanTitle = PdfFonts.sanitize(
+      context.tr(reportDisplayTitle(tab, selectedCard)),
+    );
+    final cleanHeaders = t.headers
+        .map((h) => PdfFonts.sanitize(context.tr(h)))
+        .toList(growable: false);
+    final cleanRows = t.rows
+        .map(
+          (r) => r
+              .map(
+                (c) => c.isEmpty ? '-' : PdfFonts.sanitize(context.tr(c)),
+              )
+              .toList(growable: false),
+        )
+        .toList(growable: false);
     final fonts = await PdfFonts.load();
     final regular = fonts.base;
     final bold = fonts.bold;
 
     final doc = pw.Document(
-    // الثيم على المستند نفسه: يضمن الخط العربي لأي صفحة تُضاف لاحقاً
-    // حتى لو لم تُعيّن pageTheme صراحةً.
-    theme: fonts.theme,
-  );
+      // الثيم على المستند نفسه: يضمن الخط العربي لأي صفحة تُضاف لاحقاً
+      // حتى لو لم تُعيّن pageTheme صراحةً.
+      theme: fonts.theme,
+    );
     doc.addPage(
       pw.MultiPage(
         // (دفعة 65-ب) طبقة خلفية على **كل** صفحة: ختم مائي مائل بنص
@@ -1380,7 +1721,7 @@ class _ReportView extends ConsumerWidget {
           margin: const pw.EdgeInsets.all(28),
           buildBackground: stamp
               ? (ctx) => pw.Watermark.text(
-                    kWatermarkText,
+                    PdfFonts.sanitize(kWatermarkText),
                     angle: 0.6,
                     style: pw.TextStyle(
                       font: bold,
@@ -1391,60 +1732,110 @@ class _ReportView extends ConsumerWidget {
               : null,
         ),
         build: (ctx) => [
-          pw.Text(tab.label, style: pw.TextStyle(fontSize: 18, font: bold)),
+          pw.Text(cleanTitle, style: pw.TextStyle(fontSize: 18, font: bold)),
           pw.SizedBox(height: 4),
           pw.Text(
-            'تاريخ الإصدار: ${Fmt.dateTime(DateTime.now())}',
+            PdfFonts.sanitize('تاريخ الإصدار: ${Fmt.dateTime(DateTime.now())}'),
             style: const pw.TextStyle(
               fontSize: 9,
               color: PdfColor.fromInt(0xFF5B6B83),
             ),
           ),
-          pw.SizedBox(height: 12),
-          if (t.summary.isNotEmpty) ...[
-            pw.Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: t.summary
-                  .map(
-                    (e) => pw.Container(
-                      width: 120,
-                      padding: const pw.EdgeInsets.all(8),
-                      decoration: pw.BoxDecoration(
-                        color: const PdfColor.fromInt(0xFFE8F0FF),
-                        borderRadius: pw.BorderRadius.circular(6),
-                      ),
-                      child: pw.Column(
-                        crossAxisAlignment: pw.CrossAxisAlignment.start,
-                        children: [
-                          pw.Text(e.$1, style: const pw.TextStyle(fontSize: 8)),
-                          pw.SizedBox(height: 2),
-                          pw.Text(
-                            e.$2,
-                            style: pw.TextStyle(fontSize: 12, font: bold),
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                  .toList(),
+          if (scopeLines.isNotEmpty) ...[
+            pw.SizedBox(height: 4),
+            pw.Text(
+              PdfFonts.sanitize(scopeLines.map((l) => context.tr(l)).join('  |  ')),
+              style: const pw.TextStyle(
+                fontSize: 9,
+                color: PdfColor.fromInt(0xFF475569),
+              ),
             ),
-            pw.SizedBox(height: 14),
           ],
-          pw.TableHelper.fromTextArray(
-            headers: t.headers,
-            data: t.rows,
-            headerStyle: pw.TextStyle(font: bold, fontSize: 10),
-            cellStyle: const pw.TextStyle(fontSize: 9),
-            headerDecoration: const pw.BoxDecoration(
-              color: PdfColor.fromInt(0xFFE8F0FF),
+          pw.SizedBox(height: 12),
+          // احتساب إجمالي التقرير لجميع التبويبات لعرض ملخص إحصائي واضح في ملف PDF
+          () {
+            final effectiveSummary = buildPdfReportSummary(
+              tab,
+              t,
+              currencies: currencies,
+              defaultCurrency: defaultCurrency,
+            );
+            if (effectiveSummary.isEmpty) return pw.SizedBox.shrink();
+            return pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Text(
+                  PdfFonts.sanitize('إجمالي التقرير:'),
+                  style: pw.TextStyle(
+                    fontSize: 10,
+                    font: bold,
+                    color: const PdfColor.fromInt(0xFF0F172A),
+                  ),
+                ),
+                pw.SizedBox(height: 6),
+                pw.Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: effectiveSummary
+                      .map(
+                        (e) => pw.Container(
+                          width: 120,
+                          padding: const pw.EdgeInsets.all(8),
+                          decoration: pw.BoxDecoration(
+                            color: const PdfColor.fromInt(0xFFF1F5F9),
+                            borderRadius: pw.BorderRadius.circular(6),
+                          ),
+                          child: pw.Column(
+                            crossAxisAlignment: pw.CrossAxisAlignment.start,
+                            children: [
+                              pw.Text(
+                                PdfFonts.sanitize(context.tr(e.$1)),
+                                style: const pw.TextStyle(
+                                  fontSize: 8,
+                                  color: PdfColor.fromInt(0xFF334155),
+                                ),
+                              ),
+                              pw.SizedBox(height: 2),
+                              pw.Text(
+                                PdfFonts.sanitize(e.$2),
+                                style: pw.TextStyle(
+                                  fontSize: 12,
+                                  font: bold,
+                                  color: const PdfColor.fromInt(0xFF0F172A),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+                pw.SizedBox(height: 14),
+              ],
+            );
+          }(),
+          if (cleanRows.isNotEmpty)
+            pw.TableHelper.fromTextArray(
+              headers: cleanHeaders,
+              data: cleanRows,
+              headerStyle: pw.TextStyle(
+                font: bold,
+                fontSize: 10,
+                color: const PdfColor.fromInt(0xFF0F172A),
+              ),
+              cellStyle: const pw.TextStyle(
+                fontSize: 9,
+                color: PdfColor.fromInt(0xFF0F172A),
+              ),
+              headerDecoration: const pw.BoxDecoration(
+                color: PdfColor.fromInt(0xFFF1F5F9),
+              ),
+              cellAlignment: pw.Alignment.centerRight,
+              border: pw.TableBorder.all(
+                color: const PdfColor.fromInt(0xFFE2E8F2),
+                width: .5,
+              ),
             ),
-            cellAlignment: pw.Alignment.centerRight,
-            border: pw.TableBorder.all(
-              color: const PdfColor.fromInt(0xFFE2E8F2),
-              width: .5,
-            ),
-          ),
         ],
       ),
     );
@@ -1582,3 +1973,264 @@ class _InteractiveReportCard extends StatelessWidget {
   }
 }
 
+String reportDisplayTitle(ReportTab tab, ReportSummaryCard? selectedCard) {
+  if (tab == ReportTab.summary && selectedCard != null) {
+    return '${tab.label} - ${selectedCard.label}';
+  }
+  return tab.label;
+}
+
+List<String> buildReportScopeLines({
+  required ReportScope scope,
+  required ReportTab tab,
+  required PeriodUnit unit,
+  required List<Account> accounts,
+  required List<CurrencyDef> currencies,
+}) {
+  final lines = <String>[
+    'الفترة: ${Fmt.date(scope.from)} - ${Fmt.date(scope.to)}',
+  ];
+  if (tab == ReportTab.period) {
+    lines.add('التجميع: ${unit.label}');
+  }
+  if (scope.currency != null && scope.currency!.trim().isNotEmpty) {
+    final cur = currencies
+        .where((c) => c.code == scope.currency)
+        .firstOrNull;
+    lines.add(
+      'العملة: ${cur != null ? '${cur.name} (${cur.code})' : scope.currency}',
+    );
+  }
+  if (scope.accountId != null) {
+    final accName = accounts
+        .where((a) => a.id == scope.accountId)
+        .firstOrNull
+        ?.name;
+    lines.add('الحساب: ${accName ?? scope.accountId}');
+  }
+  if (scope.cashier != null && scope.cashier!.trim().isNotEmpty) {
+    lines.add('الموظف: ${scope.cashier}');
+  }
+  return lines;
+}
+
+String formatReportCsv({
+  required String title,
+  required List<String> scopeLines,
+  required ReportTable table,
+  String Function(String)? translate,
+}) {
+  String clean(String raw) {
+    final t = translate != null ? translate(raw) : raw;
+    return PdfFonts.sanitize(t).trim();
+  }
+
+  String esc(String cell) => '"${cell.replaceAll('"', '""')}"';
+
+  final b = StringBuffer();
+  if (table.headers.isNotEmpty) {
+    b.writeln(table.headers.map((h) => esc(clean(h))).join(','));
+  }
+  for (final r in table.rows) {
+    b.writeln(
+      r.map((c) => esc(c.isEmpty ? '-' : clean(c))).join(','),
+    );
+  }
+  if (table.summary.isNotEmpty) {
+    if (b.isNotEmpty) b.writeln();
+    b.writeln('${esc(clean('الملخص'))},${esc(clean('القيمة'))}');
+    for (final e in table.summary) {
+      b.writeln('${esc(clean(e.$1))},${esc(clean(e.$2))}');
+    }
+  }
+  if (clean(title).isNotEmpty || scopeLines.isNotEmpty) {
+    if (b.isNotEmpty) b.writeln();
+    if (clean(title).isNotEmpty) {
+      b.writeln('${esc(clean('التقرير'))},${esc(clean(title))}');
+    }
+    for (final line in scopeLines) {
+      final idx = line.indexOf(':');
+      if (idx > 0) {
+        final k = line.substring(0, idx).trim();
+        final v = line.substring(idx + 1).trim();
+        b.writeln('${esc(clean(k))},${esc(clean(v))}');
+      } else {
+        b.writeln(esc(clean(line)));
+      }
+    }
+  }
+  return b.toString();
+}
+
+List<(String, String)> buildPdfReportSummary(
+  ReportTab tab,
+  ReportTable t, {
+  List<CurrencyDef> currencies = const [],
+  String? defaultCurrency,
+}) {
+  if (t.summary.isNotEmpty) return t.summary;
+  if (t.rows.isEmpty) return const [];
+
+  double parseMoney(String s) =>
+      double.tryParse(s.replaceAll(RegExp(r'[^0-9.-]'), '')) ?? 0.0;
+
+  final rateOf = _buildCurrencyRateResolver(currencies, defaultCurrency);
+  final rawDefCode = (defaultCurrency ?? '').trim().toUpperCase();
+  var defSym = rawDefCode;
+  if (currencies.isNotEmpty) {
+    final targetCode =
+        rawDefCode.isNotEmpty ? rawDefCode : currencies.first.code.toUpperCase();
+    for (final c in currencies) {
+      if (c.code.trim().toUpperCase() == targetCode) {
+        defSym = c.symbol;
+        break;
+      }
+    }
+  }
+
+  String? resolveCurCode(String token) {
+    final norm = token.trim();
+    if (norm.isEmpty) return null;
+    for (final c in currencies) {
+      if (c.code.trim().toUpperCase() == norm.toUpperCase() ||
+          c.symbol.trim() == norm) {
+        return c.code;
+      }
+    }
+    return null;
+  }
+
+  (String, String) summarizeMixedAmount(
+    String label,
+    List<(double amount, String curToken)> entries,
+  ) {
+    final rowCurs = entries
+        .map((e) => e.$2.trim())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    if (rowCurs.length <= 1) {
+      final raw = entries.fold<double>(0.0, (s, e) => s + e.$1);
+      return (label, Fmt.money(raw));
+    }
+    if (currencies.isNotEmpty) {
+      var canConvert = true;
+      var conv = 0.0;
+      for (final e in entries) {
+        final code = resolveCurCode(e.$2);
+        if (code == null) {
+          canConvert = false;
+          break;
+        }
+        conv += e.$1 * rateOf(code);
+      }
+      if (canConvert) {
+        final symLabel = defSym.isNotEmpty ? ' ($defSym)' : '';
+        return ('$label$symLabel', Fmt.money(conv));
+      }
+    }
+    return (label, 'متعدد العملات');
+  }
+
+  switch (tab) {
+    case ReportTab.period:
+      double sumIn = 0, sumOut = 0, sumNet = 0;
+      for (final r in t.rows) {
+        if (r.length >= 4) {
+          sumIn += parseMoney(r[1]);
+          sumOut += parseMoney(r[2]);
+          sumNet += parseMoney(r[3]);
+        }
+      }
+      return [
+        ('إجمالي الإيرادات / القبض', Fmt.money(sumIn)),
+        ('إجمالي المصروفات / الصرف', Fmt.money(sumOut)),
+        ('صافي الفترة', Fmt.money(sumNet)),
+      ];
+    case ReportTab.account:
+      var totalOps = 0;
+      final balEntries = <(double, String)>[];
+      for (final r in t.rows) {
+        if (r.length >= 4) {
+          totalOps += int.tryParse(r[2].replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+          balEntries.add((parseMoney(r[3]), r.length >= 5 ? r[4] : ''));
+        }
+      }
+      return [
+        ('إجمالي عدد الحسابات', '${t.rows.length}'),
+        ('إجمالي العمليات', '$totalOps'),
+        summarizeMixedAmount('مجموع الأرصدة', balEntries),
+      ];
+    case ReportTab.currency:
+      double sumIn = 0, sumOut = 0, sumNet = 0;
+      var totalOps = 0;
+      for (final r in t.rows) {
+        if (r.length >= 5) {
+          totalOps += int.tryParse(r[1].replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+          sumIn += parseMoney(r[2]);
+          sumOut += parseMoney(r[3]);
+          sumNet += parseMoney(r[4]);
+        }
+      }
+      final isMulti = t.rows.length > 1;
+      return [
+        ('إجمالي العمليات', '$totalOps'),
+        ('إجمالي المقبوضات', isMulti ? 'متعدد العملات' : Fmt.money(sumIn)),
+        ('إجمالي المدفوعات', isMulti ? 'متعدد العملات' : Fmt.money(sumOut)),
+        ('الصافي الكلي', isMulti ? 'متعدد العملات' : Fmt.money(sumNet)),
+      ];
+    case ReportTab.topDebt:
+      final debtEntries = <(double, String)>[];
+      for (final r in t.rows) {
+        if (r.length >= 3) {
+          debtEntries.add((parseMoney(r[2]), r.length >= 4 ? r[3] : ''));
+        }
+      }
+      return [
+        ('عدد كبار المدينين', '${t.rows.length}'),
+        summarizeMixedAmount('إجمالي الديون المستحقة لنا', debtEntries),
+      ];
+    case ReportTab.topActive:
+      var totalOps = 0;
+      final balEntries = <(double, String)>[];
+      for (final r in t.rows) {
+        if (r.length >= 4) {
+          totalOps += int.tryParse(r[2].replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+          balEntries.add((parseMoney(r[3]), r.length >= 5 ? r[4] : ''));
+        }
+      }
+      return [
+        ('عدد الحسابات بالقائمة', '${t.rows.length}'),
+        ('مجموع العمليات', '$totalOps'),
+        summarizeMixedAmount('مجموع الأرصدة', balEntries),
+      ];
+    case ReportTab.overdue:
+      final overEntries = <(double, String)>[];
+      for (final r in t.rows) {
+        if (r.length >= 4) {
+          overEntries.add((parseMoney(r[3]), r.length >= 5 ? r[4] : ''));
+        }
+      }
+      return [
+        ('الحسابات المتجاوزة', '${t.rows.length}'),
+        summarizeMixedAmount('إجمالي مبالغ التجاوز', overEntries),
+      ];
+    case ReportTab.categories:
+      double sumBal = 0;
+      var totalAccs = 0;
+      for (final r in t.rows) {
+        if (r.length >= 3) {
+          totalAccs += int.tryParse(r[1].replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+          sumBal += parseMoney(r[2]);
+        }
+      }
+      return [
+        ('عدد التصنيفات', '${t.rows.length}'),
+        ('إجمالي الحسابات', '$totalAccs'),
+        ('إجمالي الأرصدة', Fmt.money(sumBal)),
+      ];
+    default:
+      return [
+        ('إجمالي السجلات', '${t.rows.length}'),
+      ];
+  }
+}

@@ -90,7 +90,7 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
   /// يُختار النشاط من هذه القائمة عند إنشاء الحساب لأول مرة، ويُحفظ
   /// ويُصبح للعرض فقط لاحقاً (غير قابل للتعديل بعد بدء العمل).
   static const _businessActivities = <String>[
-    'مطعم / كافيه',
+    'مأكولات (مطعم / كافيه)',
     'إلكترونيات وصيانة',
     'سوبرماركت / بقالة',
     'صيدلية / مستلزمات طبية',
@@ -279,13 +279,22 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             FirebaseAccount? verifiedAcc;
             bool verified = false;
             if (password.length >= 6) {
-              try {
-                verifiedAcc = await FirebaseAuthRest.signInWithEmailPassword(
-                  email: email,
-                  password: password,
-                );
-                verified = verifiedAcc.idToken.isNotEmpty;
-              } catch (_) {}
+              final candEmails = AccountWorkspace.looksLikeEmail(rawIdentifier)
+                  ? <String>[email]
+                  : AccountWorkspace.phoneLoginEmailCandidates(
+                      rawIdentifier,
+                      countryDialCode: _countryDialCode,
+                    );
+              for (final ce in candEmails) {
+                try {
+                  verifiedAcc = await FirebaseAuthRest.signInWithEmailPassword(
+                    email: ce,
+                    password: password,
+                  );
+                  verified = verifiedAcc.idToken.isNotEmpty;
+                  if (verified) break;
+                } catch (_) {}
+              }
               if (!verified) {
                 final cloudVerified =
                     await AccountWorkspace.verifyWorkspacePasswordInCloud(
@@ -440,24 +449,39 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             );
           } on StateError catch (se) {
             final msg = se.message;
-            try {
-              authedAccount = await FirebaseAuthRest.signInWithEmailPassword(
-                email: email,
-                password: password,
-              );
-            } on StateError catch (signInErr) {
-              final sm = signInErr.message;
-              if (sm.contains('INVALID_PASSWORD') ||
-                  sm.contains('WRONG_PASSWORD') ||
-                  sm.contains('INVALID_LOGIN_CREDENTIALS') ||
-                  sm.contains('TOO_MANY_ATTEMPTS')) {
-                authRejected = true;
-                authRejectedReason =
-                    'هذا البريد الإلكتروني مسجل مسبقاً وكلمة المرور المدخلة غير صحيحة. يرجى إدخال كلمة المرور الصحيحة أو استعادة الحساب.';
-              } else if (msg.contains('EMAIL_EXISTS')) {
-                authRejectedReason = sm;
-              }
-            } catch (_) {}
+            final candEmails = AccountWorkspace.looksLikeEmail(rawIdentifier)
+                ? <String>[email]
+                : AccountWorkspace.phoneLoginEmailCandidates(
+                    rawIdentifier,
+                    countryDialCode: _countryDialCode,
+                  );
+            for (final ce in candEmails) {
+              try {
+                authedAccount = await FirebaseAuthRest.signInWithEmailPassword(
+                  email: ce,
+                  password: password,
+                );
+                if (authedAccount.idToken.isNotEmpty) break;
+              } on StateError catch (signInErr) {
+                final sm = signInErr.message.toUpperCase();
+                if (sm.contains('TOO_MANY_ATTEMPTS') ||
+                    sm.contains('TOO-MANY-REQUESTS')) {
+                  authRejected = true;
+                  authRejectedReason =
+                      'تم تجاوز عدد محاولات التحقق مؤقتاً. انتظر قليلاً ثم أعد المحاولة.';
+                  break;
+                } else if (sm.contains('INVALID_PASSWORD') ||
+                    sm.contains('WRONG_PASSWORD') ||
+                    sm.contains('INVALID_LOGIN_CREDENTIALS')) {
+                  authRejected = true;
+                  authRejectedReason =
+                      'هذا الحساب مسجل مسبقاً وكلمة المرور المدخلة غير صحيحة. يرجى إدخال كلمة المرور الصحيحة أو استعادة الحساب.';
+                } else if (msg.contains('EMAIL_EXISTS') &&
+                    authRejectedReason.isEmpty) {
+                  authRejectedReason = signInErr.message;
+                }
+              } catch (_) {}
+            }
           } catch (_) {
             try {
               authedAccount = await FirebaseAuthRest.signInWithEmailPassword(
@@ -816,7 +840,7 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
                                 fontSize: 12,
                                 fontWeight: FontWeight.w800,
                                 color: i == visualIndex
-                                    ? Colors.white
+                                    ? Theme.of(context).colorScheme.onPrimary
                                     : AppColors.text2Of(context),
                               ),
                             ),
@@ -1033,20 +1057,73 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
         const SizedBox(height: 16),
         DropdownButtonFormField<String>(
           value: _activity.isEmpty ? null : _activity,
+          dropdownColor: Theme.of(context).colorScheme.surface,
+          menuMaxHeight: 360,
+          iconEnabledColor: AppColors.textOf(context),
+          hint: Text(
+            'اختر نشاط المنشأة',
+            style: TextStyle(
+              fontFamily: uiFontFamily,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              color: AppColors.text2Of(context),
+            ),
+          ),
+          selectedItemBuilder: (ctx) => _businessActivities
+              .map(
+                (a) => Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    a,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: uiFontFamily,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: Theme.of(ctx).colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+              )
+              .toList(),
           items: _businessActivities
-              .map((a) => DropdownMenuItem<String>(value: a, child: Text(a)))
+              .map(
+                (a) => DropdownMenuItem<String>(
+                  value: a,
+                  child: Text(
+                    a,
+                    style: TextStyle(
+                      fontFamily: uiFontFamily,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: Theme.of(context).colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+              )
               .toList(),
           onChanged: _busy
               ? null
               : (v) => setState(() => _activity = v ?? ''),
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             labelText: 'نوع النشاط التجاري *',
-            hintText: 'اختر نشاط المنشأة',
-            prefixIcon: Icon(Icons.category_rounded),
-            border: OutlineInputBorder(),
+            labelStyle: TextStyle(
+              fontFamily: uiFontFamily,
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: AppColors.text2Of(context),
+            ),
+            prefixIcon: const Icon(Icons.category_rounded),
+            border: const OutlineInputBorder(),
           ),
           isExpanded: true,
-          style: const TextStyle(fontSize: 14),
+          style: TextStyle(
+            fontFamily: uiFontFamily,
+            fontSize: 14,
+            fontWeight: FontWeight.w700,
+            color: Theme.of(context).colorScheme.onSurface,
+          ),
           validator: (v) {
             if ((v ?? '').trim().isEmpty) {
               return 'يرجى تحديد نوع النشاط التجاري (إجباري)';
@@ -1123,6 +1200,30 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
               child: DropdownButtonFormField<String>(
                 value: _countryDialCode,
                 isExpanded: true,
+                dropdownColor: AppColors.surfaceOf(context),
+                iconEnabledColor: AppColors.textOf(context),
+                style: TextStyle(
+                  fontFamily: uiFontFamily,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.textOf(context),
+                ),
+                selectedItemBuilder: (ctx) => [
+                  for (final c in _dialCodes)
+                    Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Text(
+                        c.$2,
+                        style: TextStyle(
+                          fontFamily: uiFontFamily,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.textOf(ctx),
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
                 decoration: const InputDecoration(
                   labelText: 'مفتاح الدولة *',
                   border: OutlineInputBorder(),
@@ -1135,7 +1236,12 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
                       value: c.$1,
                       child: Text(
                         c.$2,
-                        style: const TextStyle(fontSize: 12.5),
+                        style: TextStyle(
+                          fontFamily: uiFontFamily,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textOf(context),
+                        ),
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
@@ -1178,6 +1284,32 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
         const SizedBox(height: 16),
         DropdownButtonFormField<String>(
           value: _currency,
+          isExpanded: true,
+          dropdownColor: AppColors.surfaceOf(context),
+          iconEnabledColor: AppColors.textOf(context),
+          style: TextStyle(
+            fontFamily: uiFontFamily,
+            fontSize: 14,
+            fontWeight: FontWeight.w700,
+            color: AppColors.textOf(context),
+          ),
+          selectedItemBuilder: (ctx) => [
+            for (final c in kDefaultCurrencies)
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Text(
+                  '${c.name} (${c.code})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: uiFontFamily,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textOf(ctx),
+                  ),
+                ),
+              ),
+          ],
           decoration: const InputDecoration(
             labelText: 'العملة الافتراضية للمنشأة *',
             prefixIcon: Icon(Icons.currency_exchange_rounded),
@@ -1187,7 +1319,15 @@ class _CreateWorkspaceScreenState extends ConsumerState<CreateWorkspaceScreen> {
             for (final c in kDefaultCurrencies)
               DropdownMenuItem(
                 value: c.code,
-                child: Text('${c.name} (${c.code})'),
+                child: Text(
+                  '${c.name} (${c.code})',
+                  style: TextStyle(
+                    fontFamily: uiFontFamily,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textOf(context),
+                  ),
+                ),
               ),
           ],
           onChanged: _busy
@@ -1625,10 +1765,10 @@ class _WorkspaceManagerDialogState
                                       color: primary,
                                       borderRadius: BorderRadius.circular(8),
                                     ),
-                                    child: const Text(
+                                    child: Text(
                                       'النشطة حالياً',
                                       style: TextStyle(
-                                        color: Colors.white,
+                                        color: Theme.of(context).colorScheme.onPrimary,
                                         fontSize: 10.5,
                                         fontWeight: FontWeight.bold,
                                       ),

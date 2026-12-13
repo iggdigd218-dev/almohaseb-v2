@@ -1,34 +1,37 @@
 {
-  "version": "3.98.22+337",
+  "version": "3.98.94+409",
   "minSupported": "3.13.0",
-  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "sha256": "",
+  "sha256Variants": {
+    "arm64": "",
+    "armv7": ""
+  },
   "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/latest",
-  "download_url": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-arm64.apk",
+  "download_url": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
   "downloads": {
-    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-arm64.apk",
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
     "androidVariants": {
-      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-arm64.apk",
-      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk",
-      "x64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-arm64.apk"
-    },
-    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
-  },
-  "downloadsMirror": {
-    "android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.18-333/nexora-arm64.apk",
-    "androidVariants": {
-      "arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.18-333/nexora-arm64.apk",
-      "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.18-333/nexora-armv7.apk"
-    },
-    "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.18-333/NexoraSetup.exe"
-  },
-  "downloadsFallbackGithub": {
-    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-arm64.apk",
-    "androidVariants": {
-      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-arm64.apk",
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
       "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
     },
     "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
   },
-  "publishedAt": "2026-11-03T19:05:00Z",
-  "notes": "• معالجة رسائل أذونات Google Drive وإتاحة الحفظ المباشر عبر تطبيق Drive بسلاسة.\n• عزل كامل للاستخدام المحلي المستقل: إخفاء إدارة المجموعة والأسهم كلياً دون أي أثر سحابي.\n• منع الحسابات المكررة وتوجيه فوري لنافذة تأسيس المنشأة مع دمج بيانات الأجهزة المتطابقة."
+  "downloadsMirror": {
+    "android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.94-409/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.94-409/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.94-409/nexora-armv7.apk"
+    },
+    "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.98.94-409/NexoraSetup.exe"
+  },
+  "downloadsFallbackGithub": {
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
+    },
+    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
+  },
+  "publishedAt": "2026-12-13T00:00:00Z",
+  "notes": "• توحيد احتساب مبيعات وفواتير الورديات والحصاد اليومي، وضبط إشعارات الإغلاق الصامتة عند انعدام النشاط.\n• دعم تقارير متعددة العملات وترتيب أعلى الديون الحقيقية وتوضيح نطاق صافي الأرباح التشغيلي.\n• حجب وسوم النظام الداخلية عن فواتير وسندات ومشاركات العملاء لحماية سرية العمليات المالية.\n• تشديد تكامل الفواتير مع الدفعات المرافقة وحماية حركات المخزون في سلة المحذوفات ومنع تعارض المرتجعات."
 }

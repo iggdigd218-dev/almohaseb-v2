@@ -8,6 +8,9 @@ name: Build Windows EXE
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'firebase/**'
+      - '.github/workflows/deploy-rtdb-rules.yml'
   workflow_dispatch:
 
 permissions:
@@ -16,11 +19,19 @@ permissions:
 jobs:
   build:
     name: Build Windows Desktop
+    if: ${{ !contains(github.event.head_commit.message, '[no-build]') }}
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Ensure unzip is available for Flutter SDK setup
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -45,6 +56,26 @@ jobs:
 
       - name: Install dependencies
         run: flutter pub get
+
+      - name: Match Windows app version to pubspec for this build
+        shell: pwsh
+        run: |
+          $pubspec = Get-Content pubspec.yaml -Raw
+          $version = [regex]::Match($pubspec, '(?m)^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$')
+          if (-not $version.Success) { throw 'Invalid or missing pubspec version' }
+          $name = $version.Groups[1].Value
+          $build = $version.Groups[2].Value
+          $path = 'lib/core/app_version.dart'
+          $source = Get-Content $path -Raw
+          $versionPattern = "(?m)^const String kAppVersion = '[^']+';"
+          $buildPattern = '(?m)^const int kAppBuild = \d+;'
+          if ([regex]::Matches($source, $versionPattern).Count -ne 1 -or [regex]::Matches($source, $buildPattern).Count -ne 1) {
+            throw 'Unable to locate unique app version constants'
+          }
+          $source = [regex]::Replace($source, $versionPattern, "const String kAppVersion = '$name';")
+          $source = [regex]::Replace($source, $buildPattern, "const int kAppBuild = $build;")
+          Set-Content -Path $path -Value $source -Encoding utf8 -NoNewline
+          Write-Host "Windows build version: $name+$build"
 
       - name: Generate fresh Windows platform (match installed Visual Studio)
         run: |
@@ -191,7 +222,7 @@ jobs:
   publish:
     name: Publish Windows assets to latest release
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: ${{ github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[no-build]') }}
     runs-on: ubuntu-latest
     concurrency:
       group: publish-latest-release
