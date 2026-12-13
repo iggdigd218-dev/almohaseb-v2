@@ -9,6 +9,7 @@ import 'package:intl/intl.dart' hide TextDirection;
 import 'package:url_launcher/url_launcher.dart';
 
 import 'admin_updater.dart';
+import 'firebase_usage.dart';
 import 'rtdb.dart';
 
 Future<void> main() async {
@@ -6308,6 +6309,8 @@ class _SystemControlScreenState extends State<SystemControlScreen> {
       children: [
         const AdminSelfUpdateCard(),
         const SizedBox(height: 10),
+        const FirebaseUsageCard(),
+        const SizedBox(height: 10),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -7720,6 +7723,674 @@ class _AdminCompactWorkspacesDialogState
           child: const Text('إغلاق', style: TextStyle(fontSize: 12)),
         ),
       ],
+    );
+  }
+}
+
+
+// ==================== لوحة مراقبة مساحة فيرباس وحجم النقل ====================
+
+class FirebaseUsageCard extends StatefulWidget {
+  const FirebaseUsageCard({super.key});
+
+  @override
+  State<FirebaseUsageCard> createState() => _FirebaseUsageCardState();
+}
+
+class _FirebaseUsageCardState extends State<FirebaseUsageCard> {
+  final FirebaseUsageService _svc = FirebaseUsageService(Rtdb.instance);
+  FirebaseUsageReport? _report;
+  bool _scanning = false;
+  String? _exactBusyWsId;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitial();
+  }
+
+  Future<void> _loadInitial() async {
+    try {
+      final cached = await _svc.loadCachedReport();
+      if (!mounted) return;
+      setState(() {
+        _report = cached;
+      });
+      if ((cached == null || cached.measuredAtMs == 0) &&
+          Rtdb.instance.configured &&
+          !Rtdb.instance.isAdminTokenMissing &&
+          !_scanning) {
+        await _runHybridScan();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _runHybridScan() async {
+    if (_scanning) return;
+    setState(() {
+      _scanning = true;
+      _error = null;
+    });
+    try {
+      final report = await _svc.scanHybridUsage();
+      if (mounted) {
+        setState(() {
+          _report = report;
+          _scanning = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _scanning = false;
+          _error = 'تعذر إتمام الفحص: $e';
+        });
+      }
+    }
+  }
+
+  Future<void> _measureSingleExact(WorkspaceUsageEntry ws) async {
+    if (_exactBusyWsId != null) return;
+    setState(() {
+      _exactBusyWsId = ws.workspaceId;
+      _error = null;
+    });
+    try {
+      await _svc.measureSingleWorkspaceExact(ws.workspaceId);
+      final refreshed = await _svc.scanHybridUsage();
+      if (mounted) {
+        setState(() {
+          _report = refreshed;
+          _exactBusyWsId = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'تم قياس الحجم الدقيق لمنشأة (${ws.storeName.isNotEmpty ? ws.storeName : ws.workspaceId}) ✓',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _exactBusyWsId = null;
+          _error = 'فشل القياس الدقيق: $e';
+        });
+      }
+    }
+  }
+
+  Future<void> _openQuotaSettingsDialog() async {
+    final current = _report?.settings ?? await FirebaseQuotaSettings.load();
+    final txStats = _report?.transferStats ?? await Rtdb.instance.transferStatsSnapshot();
+    if (!mounted) return;
+
+    var tier = current.planTier;
+    final customStorageCtrl = TextEditingController(
+      text: (current.customStorageLimitBytes / kBytesPerMiB).round().toString(),
+    );
+    final customTransferCtrl = TextEditingController(
+      text: (current.customTransferLimitBytes / kBytesPerGiB).toStringAsFixed(1),
+    );
+    final consoleBaselineMbCtrl = TextEditingController(
+      text: current.consoleBaselineTransferBytes > 0
+          ? (current.consoleBaselineTransferBytes / kBytesPerMiB)
+              .toStringAsFixed(1)
+          : '',
+    );
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDState) => AlertDialog(
+          titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+          contentPadding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+          title: const Row(
+            children: [
+              Icon(Icons.cloud_done_outlined, color: Color(0xFF0F766E), size: 21),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'إعدادات باقة فيرباس ومعايرة النقل',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 340,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'اختر نوع خطة Firebase Realtime Database لحساب المساحة المتبقية وحجم النقل المتبقي بدقة:',
+                    style: TextStyle(fontSize: 11.5, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final option in FirebasePlanTier.values)
+                    RadioListTile<FirebasePlanTier>(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: option,
+                      groupValue: tier,
+                      title: Text(
+                        option.arabicLabel,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      onChanged: (v) {
+                        if (v != null) setDState(() => tier = v);
+                      },
+                    ),
+                  if (tier == FirebasePlanTier.custom) ...[
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: customStorageCtrl,
+                      keyboardType: TextInputType.number,
+                      textDirection: TextDirection.ltr,
+                      decoration: const InputDecoration(
+                        labelText: 'حد المساحة المخصص (MB)',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: customTransferCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      textDirection: TextDirection.ltr,
+                      decoration: const InputDecoration(
+                        labelText: 'حد النقل الشهري المخصص (GB)',
+                        isDense: true,
+                      ),
+                    ),
+                  ] else if (tier == FirebasePlanTier.blaze) ...[
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: customTransferCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      textDirection: TextDirection.ltr,
+                      decoration: const InputDecoration(
+                        labelText: 'سقف التنبيه للنقل الشهري (GB)',
+                        isDense: true,
+                      ),
+                    ),
+                  ],
+                  const Divider(height: 20),
+                  const Text(
+                    'معايرة قراءة النقل من لوحة Firebase Console (اختياري):',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'إذا أردت أن يشمل العداد استهلاك كافة هواتف العملاء هذا الشهر، أدخل إجمالي التحميل الظاهر في Firebase Usage (بالميغابايت MB):',
+                    style: TextStyle(fontSize: 11, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: consoleBaselineMbCtrl,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    textDirection: TextDirection.ltr,
+                    decoration: const InputDecoration(
+                      labelText: 'قراءة النقل الشهرية الحالية (MB)',
+                      hintText: 'مثال: 420.5',
+                      isDense: true,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('إلغاء'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final customMb =
+                    int.tryParse(customStorageCtrl.text.trim()) ?? 1024;
+                final customGb =
+                    double.tryParse(customTransferCtrl.text.trim()) ?? 10.0;
+                final baselineMb =
+                    double.tryParse(consoleBaselineMbCtrl.text.trim()) ?? 0.0;
+                final updated = current.copyWith(
+                  planTier: tier,
+                  customStorageLimitBytes:
+                      (customMb < 10 ? 10 : customMb) * kBytesPerMiB,
+                  customTransferLimitBytes:
+                      ((customGb < 0.1 ? 10.0 : customGb) * kBytesPerGiB)
+                          .round(),
+                  consoleBaselineMonthKey: currentMonthKey(),
+                  consoleBaselineTransferBytes:
+                      baselineMb > 0 ? (baselineMb * kBytesPerMiB).round() : 0,
+                  appTransferAtBaselineBytes:
+                      baselineMb > 0 ? txStats.monthDownBytes : 0,
+                  consoleBaselineUpdatedAtMs:
+                      baselineMb > 0 ? DateTime.now().millisecondsSinceEpoch : 0,
+                );
+                await updated.save();
+                if (ctx.mounted) Navigator.pop(ctx, true);
+              },
+              child: const Text('حفظ'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    customStorageCtrl.dispose();
+    customTransferCtrl.dispose();
+    consoleBaselineMbCtrl.dispose();
+
+    if (saved == true && mounted) {
+      await _loadInitial();
+    }
+  }
+
+  Color _ratioColor(double ratio) {
+    if (ratio >= 0.90) return const Color(0xFFDC2626);
+    if (ratio >= 0.75) return const Color(0xFFD97706);
+    return const Color(0xFF0D9488);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final r = _report;
+    final hasScan = r != null && r.measuredAtMs > 0;
+    final storageRatio = r?.storageUsedRatio ?? 0.0;
+    final transferRatio = r?.transferUsedRatio ?? 0.0;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.storage_rounded,
+                  color: Color(0xFF0F766E),
+                  size: 21,
+                ),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '📊 مساحة فيرباس وحجم النقل (Firebase Quota)',
+                    style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'إعدادات الباقة ومعايرة النقل',
+                  icon: const Icon(Icons.settings_outlined, size: 19),
+                  onPressed: _openQuotaSettingsDialog,
+                ),
+              ],
+            ),
+            Text(
+              r?.settings.planTier.arabicLabel ??
+                  FirebasePlanTier.spark.arabicLabel,
+              style: const TextStyle(fontSize: 11, color: Colors.black54),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'المساحة المستخدمة والمتبقية',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      Text(
+                        hasScan
+                            ? '${(storageRatio * 100).toStringAsFixed(1)}%'
+                            : 'بانتظار الفحص',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: _ratioColor(storageRatio),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      value: hasScan ? storageRatio : 0.0,
+                      minHeight: 7,
+                      backgroundColor: const Color(0xFFE2E8F0),
+                      valueColor: AlwaysStoppedAnimation<Color>(
+                        _ratioColor(storageRatio),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _QuotaMetricBox(
+                          label: 'المساحة المستخدمة',
+                          value: hasScan
+                              ? formatStorageBytes(r.totalUsedStorageBytes)
+                              : '—',
+                          color: const Color(0xFF0F172A),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _QuotaMetricBox(
+                          label: 'المساحة المتبقية',
+                          value: hasScan
+                              ? formatStorageBytes(r.remainingStorageBytes)
+                              : formatStorageBytes(
+                                  r?.storageLimitBytes ?? kSparkStorageLimitBytes,
+                                ),
+                          color: const Color(0xFF0D9488),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (hasScan) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      'المنشآت (${r.workspaceCount}): ${formatStorageBytes(r.workspacesStorageBytes)}  •  '
+                      'الفهارس: ${formatStorageBytes(r.registryStorageBytes)}  •  '
+                      'النظام والتجارب: ${formatStorageBytes(r.systemStorageBytes + r.trialsStorageBytes)}',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        color: Colors.black54,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0F9FF),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFBAE6FD)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'حجم النقل الشهري (${r?.transferStats.monthKey ?? currentMonthKey()})',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      Text(
+                        '${(transferRatio * 100).toStringAsFixed(1)}%',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: _ratioColor(transferRatio),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      value: transferRatio,
+                      minHeight: 7,
+                      backgroundColor: const Color(0xFFE0F2FE),
+                      valueColor: AlwaysStoppedAnimation<Color>(
+                        _ratioColor(transferRatio),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _QuotaMetricBox(
+                          label: r?.hasConsoleBaseline == true
+                              ? 'حجم النقل المُعاير'
+                              : 'نقل لوحة الأدمن',
+                          value: formatStorageBytes(
+                            r?.effectiveMonthTransferBytes ?? 0,
+                          ),
+                          color: const Color(0xFF0369A1),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _QuotaMetricBox(
+                          label: 'النقل المتبقي بالشهر',
+                          value: formatStorageBytes(
+                            r?.remainingMonthlyTransferBytes ??
+                                kSparkMonthlyTransferLimitBytes,
+                          ),
+                          color: const Color(0xFF0F766E),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'استهلاك التطبيق الفعلي هذا الشهر: تنزيل ${formatStorageBytes(r?.transferStats.monthDownBytes ?? 0)} '
+                    '• رفع ${formatStorageBytes(r?.transferStats.monthUpBytes ?? 0)} '
+                    '(${r?.transferStats.monthRequests ?? 0} طلب)'
+                    '${(r?.scanConsumedBytes ?? 0) > 0 ? ' • تكلفة الفحص: ${formatStorageBytes(r!.scanConsumedBytes)}' : ''}',
+                    style: const TextStyle(fontSize: 10.5, color: Colors.black54),
+                  ),
+                ],
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: Color(0xFFDC2626),
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _scanning ? null : _runHybridScan,
+                    icon: _scanning
+                        ? const SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.radar_rounded, size: 17),
+                    label: Text(
+                      _scanning
+                          ? 'جاري الفحص الخفيف...'
+                          : (hasScan ? 'تحديث قياس المساحة' : 'فحص المساحة الآن'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: _openQuotaSettingsDialog,
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('الباقة/معايرة'),
+                ),
+              ],
+            ),
+            if (hasScan && r.topWorkspaces.isNotEmpty) ...[
+              const Divider(height: 20),
+              Text(
+                'أعلى المنشآت استهلاكاً للمساحة (إجمالي العمليات: ${r.totalOperationsCount})',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 6),
+              for (final ws in r.topWorkspaces.take(8))
+                Container(
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              ws.storeName.isNotEmpty
+                                  ? ws.storeName
+                                  : ws.workspaceId,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            Text(
+                              '${ws.workspaceId} • ${ws.operationsCount} عملية • ${ws.itemsCount} صنف',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                color: Colors.black54,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            formatStorageBytes(ws.estimatedBytes),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w900,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                          Text(
+                            ws.isExactMeasured ? 'مقاس بدقة' : 'تقدير خفيف',
+                            style: TextStyle(
+                              fontSize: 9.8,
+                              fontWeight: FontWeight.w700,
+                              color: ws.isExactMeasured
+                                  ? const Color(0xFF0D9488)
+                                  : Colors.black45,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        tooltip: 'قياس دقيق لهذه المنشأة فقط',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _exactBusyWsId != null
+                            ? null
+                            : () => _measureSingleExact(ws),
+                        icon: _exactBusyWsId == ws.workspaceId
+                            ? const SizedBox(
+                                width: 15,
+                                height: 15,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(
+                                Icons.speed_rounded,
+                                size: 17,
+                                color: Color(0xFF0284C7),
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _QuotaMetricBox extends StatelessWidget {
+  final String label;
+  final String value;
+  final Color color;
+
+  const _QuotaMetricBox({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(fontSize: 10.5, color: Colors.black54),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w900,
+              color: color,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
