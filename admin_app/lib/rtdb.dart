@@ -17,6 +17,7 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'firebase_usage.dart';
 import 'license_model.dart';
 import 'recovery_packet.dart';
 
@@ -145,6 +146,95 @@ class Rtdb {
   int _clockMs = 0;
   bool _useRegistryFallback = false;
 
+  // عداد حجم النقل الفعلي للاتصالات مع Firebase RTDB
+  static const _kTxMonth = 'rtdb_tx_month_key';
+  static const _kTxDown = 'rtdb_tx_month_down_bytes';
+  static const _kTxUp = 'rtdb_tx_month_up_bytes';
+  static const _kTxReqs = 'rtdb_tx_month_reqs';
+  String _txMonthKey = '';
+  int _sessionDownBytes = 0;
+  int _sessionUpBytes = 0;
+  int _sessionRequests = 0;
+  int _monthDownBytes = 0;
+  int _monthUpBytes = 0;
+  int _monthRequests = 0;
+  bool _txLoaded = false;
+
+  Future<void> _ensureTxLoaded() async {
+    final activeMonth = currentMonthKey();
+    if (_txLoaded && _txMonthKey == activeMonth) return;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final savedMonth = sp.getString(_kTxMonth) ?? '';
+      if (savedMonth == activeMonth) {
+        _monthDownBytes = mathMax(0, sp.getInt(_kTxDown) ?? 0);
+        _monthUpBytes = mathMax(0, sp.getInt(_kTxUp) ?? 0);
+        _monthRequests = mathMax(0, sp.getInt(_kTxReqs) ?? 0);
+      } else {
+        _monthDownBytes = 0;
+        _monthUpBytes = 0;
+        _monthRequests = 0;
+        await sp.setString(_kTxMonth, activeMonth);
+        await sp.setInt(_kTxDown, 0);
+        await sp.setInt(_kTxUp, 0);
+        await sp.setInt(_kTxReqs, 0);
+      }
+      _txMonthKey = activeMonth;
+      _txLoaded = true;
+    } catch (_) {}
+  }
+
+  static int mathMax(int a, int b) => a > b ? a : b;
+
+  Future<void> _recordHttpTraffic({
+    int sentBytes = 0,
+    int receivedBytes = 0,
+  }) async {
+    final s = sentBytes < 0 ? 0 : sentBytes;
+    final r = receivedBytes < 0 ? 0 : receivedBytes;
+    _sessionUpBytes += s;
+    _sessionDownBytes += r;
+    _sessionRequests += 1;
+    final activeMonth = currentMonthKey();
+    if (_txMonthKey != activeMonth) {
+      await _ensureTxLoaded();
+    }
+    _monthUpBytes += s;
+    _monthDownBytes += r;
+    _monthRequests += 1;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_kTxMonth, activeMonth);
+      await sp.setInt(_kTxDown, _monthDownBytes);
+      await sp.setInt(_kTxUp, _monthUpBytes);
+      await sp.setInt(_kTxReqs, _monthRequests);
+    } catch (_) {}
+  }
+
+  Future<TransferStatsSnapshot> transferStatsSnapshot() async {
+    await _ensureTxLoaded();
+    return TransferStatsSnapshot(
+      monthKey: _txMonthKey.isEmpty ? currentMonthKey() : _txMonthKey,
+      sessionDownBytes: _sessionDownBytes,
+      sessionUpBytes: _sessionUpBytes,
+      sessionRequests: _sessionRequests,
+      monthDownBytes: _monthDownBytes,
+      monthUpBytes: _monthUpBytes,
+      monthRequests: _monthRequests,
+    );
+  }
+
+  void resetTransferStatsForTest() {
+    _txMonthKey = currentMonthKey();
+    _sessionDownBytes = 0;
+    _sessionUpBytes = 0;
+    _sessionRequests = 0;
+    _monthDownBytes = 0;
+    _monthUpBytes = 0;
+    _monthRequests = 0;
+    _txLoaded = false;
+  }
+
   void resetClockCache() {
     _clockMs = 0;
     _useRegistryFallback = false;
@@ -177,6 +267,7 @@ class Rtdb {
     _useRegistryFallback = false;
     _anonAuthFailed = false;
     _adminAuthFailed = false;
+    await _ensureTxLoaded();
     final sp = await SharedPreferences.getInstance();
     baseUrl = (sp.getString(_kUrl) ?? '').trim();
     if (baseUrl.isEmpty) baseUrl = kOfficialRtdbUrl;
@@ -565,12 +656,14 @@ class Rtdb {
     var r = await _http
         .get(await _u(targetPath, q))
         .timeout(const Duration(seconds: 20));
+    await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
     if (r.statusCode == 401 || r.statusCode == 403) {
       final fresh = await _reauth();
       if (fresh.isNotEmpty) {
         r = await _http
             .get(await _u(targetPath, q, fresh))
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
       }
       if ((r.statusCode == 401 || r.statusCode == 403) &&
           _canFallbackToRegistry(path)) {
@@ -579,6 +672,7 @@ class Rtdb {
         r = await _http
             .get(await _u(regPath, q))
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
       }
     }
     if (r.statusCode == 404) return null;
@@ -592,23 +686,37 @@ class Rtdb {
     final targetPath = (_useRegistryFallback && _canFallbackToRegistry(path))
         ? _toRegistryPath(path)
         : path;
+    final encoded = jsonEncode(body);
+    final upBytes = utf8.encode(encoded).length;
     var r = await _http
-        .patch(await _u(targetPath), body: jsonEncode(body))
+        .patch(await _u(targetPath), body: encoded)
         .timeout(const Duration(seconds: 20));
+    await _recordHttpTraffic(
+      sentBytes: upBytes,
+      receivedBytes: r.bodyBytes.length,
+    );
     if (r.statusCode == 401 || r.statusCode == 403) {
       final fresh = await _reauth();
       if (fresh.isNotEmpty) {
         r = await _http
-            .patch(await _u(targetPath, null, fresh), body: jsonEncode(body))
+            .patch(await _u(targetPath, null, fresh), body: encoded)
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(
+          sentBytes: upBytes,
+          receivedBytes: r.bodyBytes.length,
+        );
       }
       if ((r.statusCode == 401 || r.statusCode == 403) &&
           _canFallbackToRegistry(path)) {
         _useRegistryFallback = true;
         final regPath = _toRegistryPath(path);
         r = await _http
-            .patch(await _u(regPath), body: jsonEncode(body))
+            .patch(await _u(regPath), body: encoded)
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(
+          sentBytes: upBytes,
+          receivedBytes: r.bodyBytes.length,
+        );
       }
     }
     if (r.statusCode != 200) {
@@ -620,23 +728,37 @@ class Rtdb {
     final targetPath = (_useRegistryFallback && _canFallbackToRegistry(path))
         ? _toRegistryPath(path)
         : path;
+    final encoded = jsonEncode(body);
+    final upBytes = utf8.encode(encoded).length;
     var r = await _http
-        .put(await _u(targetPath), body: jsonEncode(body))
+        .put(await _u(targetPath), body: encoded)
         .timeout(const Duration(seconds: 20));
+    await _recordHttpTraffic(
+      sentBytes: upBytes,
+      receivedBytes: r.bodyBytes.length,
+    );
     if (r.statusCode == 401 || r.statusCode == 403) {
       final fresh = await _reauth();
       if (fresh.isNotEmpty) {
         r = await _http
-            .put(await _u(targetPath, null, fresh), body: jsonEncode(body))
+            .put(await _u(targetPath, null, fresh), body: encoded)
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(
+          sentBytes: upBytes,
+          receivedBytes: r.bodyBytes.length,
+        );
       }
       if ((r.statusCode == 401 || r.statusCode == 403) &&
           _canFallbackToRegistry(path)) {
         _useRegistryFallback = true;
         final regPath = _toRegistryPath(path);
         r = await _http
-            .put(await _u(regPath), body: jsonEncode(body))
+            .put(await _u(regPath), body: encoded)
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(
+          sentBytes: upBytes,
+          receivedBytes: r.bodyBytes.length,
+        );
       }
     }
     if (r.statusCode != 200) {
@@ -651,12 +773,14 @@ class Rtdb {
     var r = await _http
         .delete(await _u(targetPath))
         .timeout(const Duration(seconds: 20));
+    await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
     if (r.statusCode == 401 || r.statusCode == 403) {
       final fresh = await _reauth();
       if (fresh.isNotEmpty) {
         r = await _http
             .delete(await _u(targetPath, null, fresh))
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
       }
       if ((r.statusCode == 401 || r.statusCode == 403) &&
           _canFallbackToRegistry(path)) {
@@ -665,6 +789,7 @@ class Rtdb {
         r = await _http
             .delete(await _u(regPath))
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
       }
     }
     if (r.statusCode != 200 && r.statusCode != 204) {
@@ -683,12 +808,14 @@ class Rtdb {
     var r = await _http
         .delete(await _u(targetPath))
         .timeout(const Duration(seconds: 20));
+    await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
     if (r.statusCode == 401 || r.statusCode == 403) {
       final fresh = await _reauth();
       if (fresh.isNotEmpty) {
         r = await _http
             .delete(await _u(targetPath, null, fresh))
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
       }
       if ((r.statusCode == 401 || r.statusCode == 403) &&
           allowRegistryFallback &&
@@ -698,6 +825,7 @@ class Rtdb {
         r = await _http
             .delete(await _u(regPath))
             .timeout(const Duration(seconds: 20));
+        await _recordHttpTraffic(receivedBytes: r.bodyBytes.length);
       }
     }
     if (r.statusCode != 200) {
@@ -708,6 +836,8 @@ class Rtdb {
 
   // Public CRUD operations for external callers
   Future<dynamic> getJson(String path) => _get(path);
+  Future<dynamic> getJsonQuery(String path, [Map<String, String>? query]) =>
+      _get(path, query);
   Future<void> patchJson(String path, Map<String, dynamic> data) =>
       _patch(path, data);
   Future<void> putJson(String path, dynamic data) => _put(path, data);
@@ -2035,6 +2165,19 @@ class Rtdb {
         }
       }
     } catch (_) {}
+    try {
+      final evNode = preloadedNode != null
+          ? preloadedNode['evictions']
+          : (clientOverride == null
+              ? await _get('workspaces/$enc/evictions')
+              : null);
+      if (evNode is Map) {
+        for (final k in evNode.keys) {
+          final clean = '$k'.trim().toUpperCase();
+          if (clean.isNotEmpty) revokedIds.add(clean);
+        }
+      }
+    } catch (_) {}
 
     // قراءة أجهزة المنشأة (Roster & Devices) مع منع التكرار بالـ ID أو البصمة دون طمس الأجهزة المتعددة لنفس المالك
     final rawDevices = <ConnectedDevice>[];
@@ -2042,6 +2185,8 @@ class Rtdb {
 
     void addOrMergeDevice(String rawId, Map data) {
       if (_isDeviceMapRevoked(data)) return;
+      final devWs = asStr(data['workspace_id'] ?? data['workspaceId']);
+      if (devWs.isNotEmpty && devWs != ws) return;
       final d = ConnectedDevice.fromJson(rawId, data);
       final k = d.deviceId.trim().toUpperCase();
       if (k.isEmpty || revokedIds.contains(k)) return;
@@ -2403,6 +2548,12 @@ class Rtdb {
       'is_frozen': freeze,
       'frozen_at': DateTime.now().millisecondsSinceEpoch,
     });
+    await touchSubscriberSummary(
+      wsId,
+      patch: <String, dynamic>{
+        'isFrozen': freeze,
+      },
+    );
   }
 
   /// 2. فك ارتباط المعرف (Unlink Device ID)
@@ -2454,9 +2605,20 @@ class Rtdb {
         }
       }
     } catch (_) {}
+    try {
+      final ev = await _get('workspaces/$enc/evictions');
+      if (ev is Map) {
+        for (final k in ev.keys) {
+          final clean = '$k'.trim().toUpperCase();
+          if (clean.isNotEmpty) revokedIds.add(clean);
+        }
+      }
+    } catch (_) {}
 
     void addOrMerge(String rawId, Map data) {
       if (_isDeviceMapRevoked(data)) return;
+      final devWs = asStr(data['workspace_id'] ?? data['workspaceId']);
+      if (devWs.isNotEmpty && devWs != wsId) return;
       final d = ConnectedDevice.fromJson(rawId, data);
       final k = d.deviceId.trim().toUpperCase();
       if (k.isEmpty || revokedIds.contains(k)) return;

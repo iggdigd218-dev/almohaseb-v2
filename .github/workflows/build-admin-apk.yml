@@ -90,6 +90,13 @@ jobs:
           ADMIN_SERVICE_PASSWORD: ${{ secrets.ADMIN_SERVICE_PASSWORD }}
         run: |
           EFF_ADMIN_TOKEN="${ADMIN_RTDB_REFRESH_TOKEN:-$ADMIN_REFRESH_TOKEN}"
+          if [ -z "$EFF_ADMIN_TOKEN" ] && [ -n "$ADMIN_SERVICE_EMAIL" ] && [ -n "$ADMIN_SERVICE_PASSWORD" ]; then
+            EFF_ADMIN_TOKEN=$(curl -s -X POST \
+              "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=AIzaSyAh6_kGvoPvse3Mt3Yy06dmDaCpTKHp0F4" \
+              -H "Content-Type: application/json" \
+              -d "$(python3 -c "import json,os;print(json.dumps({'email':os.environ['ADMIN_SERVICE_EMAIL'],'password':os.environ['ADMIN_SERVICE_PASSWORD'],'returnSecureToken':True}))")" \
+              | python3 -c "import json,sys;print(json.load(sys.stdin).get('refreshToken',''))" 2>/dev/null || true)
+          fi
           flutter build apk --release \
             --split-per-abi \
             --target-platform android-arm,android-arm64 \
