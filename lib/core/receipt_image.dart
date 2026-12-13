@@ -112,8 +112,8 @@ class ReceiptData {
         accountPhone: account?.phone ?? '',
         amount: tx.amount,
         currency: currency,
-        statement: tx.description,
-        notes: tx.notes,
+        statement: Fmt.stripInternalTags(tx.description),
+        notes: Fmt.stripInternalTags(tx.notes),
         date: tx.date,
         balanceAfter: balanceAfter,
         orgName: (settings['businessName'] ?? settings['org.name'] ?? '').trim(),
@@ -153,8 +153,8 @@ class ReceiptData {
         accountPhone: account?.phone ?? '',
         amount: v.amount,
         currency: currency,
-        statement: v.statement,
-        notes: v.notes,
+        statement: Fmt.stripInternalTags(v.statement),
+        notes: Fmt.stripInternalTags(v.notes),
         date: v.date,
         balanceAfter: balanceAfter,
         orgName: (settings['businessName'] ?? settings['org.name'] ?? '').trim(),
@@ -200,9 +200,8 @@ Future<String> buildReceiptImage(ReceiptData d) async {
   final paymentWayRegex = RegExp(r'^طريقة الدفع\s*:\s*(.+)$');
 
   for (final l in d.notes.split('\n')) {
-    final t = l.trim();
+    final t = Fmt.stripInternalTags(l);
     if (t.isEmpty) continue;
-    if (t.startsWith('[ORIG_TX:')) continue;
     final paidMatch = paidRegex.firstMatch(t);
     final remainMatch = remainRegex.firstMatch(t);
     final discountMatch = discountRegex.firstMatch(t);
@@ -257,7 +256,7 @@ Future<String> buildReceiptImage(ReceiptData d) async {
   }
 
   // تنظيف البيان واستخراج الخصم إن وُجد مضمناً في وصف العملية
-  var rawStmt = d.statement.trim();
+  var rawStmt = Fmt.stripInternalTags(d.statement);
   if (d.items.isNotEmpty && rawStmt.isNotEmpty) {
     final stmtParts = <String>[];
     for (final part in rawStmt.split(RegExp(r'\s*—\s*|\s*-\s*(?=الخصم|طريقة الدفع)'))) {
@@ -424,12 +423,27 @@ Future<String> buildReceiptImage(ReceiptData d) async {
     final clipPath = Path()
       ..addOval(Rect.fromCircle(center: circleCenter, radius: circleRadius - 3));
     canvas.clipPath(clipPath);
-    canvas.drawImageRect(
-      logo,
-      Rect.fromLTWH(0, 0, logo.width.toDouble(), logo.height.toDouble()),
-      Rect.fromCircle(center: circleCenter, radius: circleRadius - 3),
-      Paint()..filterQuality = ui.FilterQuality.high,
-    );
+    final double srcW = logo.width.toDouble();
+    final double srcH = logo.height.toDouble();
+    if (srcW > 0 && srcH > 0) {
+      const double maxFit = (circleRadius - 4) * 2;
+      final double scale = (srcW / srcH > 1.0) ? (maxFit / srcW) : (maxFit / srcH);
+      final double dstW = srcW * scale;
+      final double dstH = srcH * scale;
+      final dstRect = Rect.fromCenter(
+        center: circleCenter,
+        width: dstW,
+        height: dstH,
+      );
+      canvas.drawImageRect(
+        logo,
+        Rect.fromLTWH(0, 0, srcW, srcH),
+        dstRect,
+        Paint()
+          ..filterQuality = ui.FilterQuality.high
+          ..isAntiAlias = true,
+      );
+    }
     canvas.restore();
   } else {
     // أيقونة المنشأة الافتراضية داخل الدائرة في حال عدم تحديد صورة شعار

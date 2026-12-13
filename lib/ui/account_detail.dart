@@ -175,11 +175,13 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
         var totalDebit = 0.0;
         var totalCredit = 0.0;
         var totalSales = 0.0;
+        var hasSalesReturns = false;
         for (final t in txs) {
           if (t.currency != activeCur) continue;
           final isRet = t.description.trim().startsWith('مرتجع ') ||
               t.category == 'مرتجع مبيعات' ||
-              t.notes.contains('[ORIG_TX:');
+              t.notes.contains('[ORIG_TX:') ||
+              (t.originalTxId != null && t.originalTxId!.trim().isNotEmpty);
           final isSale = !isRet &&
               (t.type == OpType.revenue ||
                   (t.type == OpType.debit &&
@@ -187,6 +189,7 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
           if (isSale) {
             totalSales += t.amount;
           } else if (isRet) {
+            hasSalesReturns = true;
             totalSales -= t.amount;
           }
           final e = t.effectOn(accountId);
@@ -488,7 +491,11 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
                               if (a.kind == AccountKind.customer) ...[
                                 Expanded(
                                   child: _MiniStat(
-                                    label: context.tr('إجمالي المبيعات'),
+                                    label: context.tr(
+                                      hasSalesReturns
+                                          ? 'صافي المبيعات'
+                                          : 'إجمالي المبيعات',
+                                    ),
                                     value: hidden
                                         ? '••••'
                                         : Fmt.money(totalSales, c.decimal),
@@ -1876,6 +1883,9 @@ class _TxTile extends ConsumerWidget {
               tx.cashierName)
           .trim();
       final orgActivity = (st['businessActivity'] ?? '').trim();
+      final orgAddress =
+          (st['address'] ?? st['businessAddress'] ?? st['orgAddress'] ?? '')
+              .trim();
       bool isPaid = false;
       try {
         isPaid = (await ref.read(subscriptionProvider.future)).isSubscribed;
@@ -1886,6 +1896,7 @@ class _TxTile extends ConsumerWidget {
         lines: items,
         orgName: orgName,
         orgPhone: orgPhone,
+        orgAddress: orgAddress,
         orgActivity: orgActivity,
         footer: footer,
         sellerOrDevice: sellerIdentity,
@@ -2041,18 +2052,19 @@ class _TxTile extends ConsumerWidget {
                 ),
                 onTap: () => Navigator.pop(sheetCtx, 'share'),
               ),
-              ListTile(
-                leading: const Icon(Icons.image_outlined),
-                title: Text(
-                  sheetCtx.tr('معاينة صورة السند'),
-                  style: const TextStyle(fontWeight: FontWeight.w700),
+              if (ref.read(restaurantAccountingModeProvider))
+                ListTile(
+                  leading: const Icon(Icons.image_outlined),
+                  title: Text(
+                    sheetCtx.tr('معاينة صورة السند'),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: Text(
+                    sheetCtx.tr('معاينة سند العملية وإعادة توليده أو مشاركته'),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onTap: () => Navigator.pop(sheetCtx, 'image'),
                 ),
-                subtitle: Text(
-                  sheetCtx.tr('معاينة سند العملية وإعادة توليده أو مشاركته'),
-                  style: const TextStyle(fontSize: 12),
-                ),
-                onTap: () => Navigator.pop(sheetCtx, 'image'),
-              ),
               ListTile(
                 leading: const Icon(Icons.print_outlined),
                 title: Text(

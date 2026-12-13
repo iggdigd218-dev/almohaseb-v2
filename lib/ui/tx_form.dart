@@ -15,7 +15,7 @@ import '../core/sfx.dart';
 import '../core/receipt_image.dart';
 import '../core/theme.dart';
 import '../data/providers.dart';
-import '../data/repository.dart' show AccountCreditSuspendedException;
+import '../data/repository.dart' show AccountCreditSuspendedException, Repo;
 import 'calculator.dart';
 import 'pos_screen.dart';
 import 'tx_share.dart';
@@ -105,6 +105,7 @@ class _TxFormState extends ConsumerState<TxForm> {
 
   List<Account> _accounts = [];
   List<CurrencyDef> _currencies = [];
+  Map<String, String> _settings = const {};
 
   /// العملة الأساسية = الأولى في قائمة العملات (سعرها 1 دوماً).
   String get _baseCurrencyCode =>
@@ -113,6 +114,7 @@ class _TxFormState extends ConsumerState<TxForm> {
   bool _loading = true;
   bool _saving = false;
   bool _saveSlow = false;
+  bool _hasCompanionPayment = false;
 
   /// مسار الصورة المرفقة بالعملية (اختياري).
   String _image = '';
@@ -165,6 +167,7 @@ class _TxFormState extends ConsumerState<TxForm> {
       final repo = ref.read(repoProvider);
       final accs = await repo.accounts(includeArchived: true);
       final curs = await repo.currencies();
+      final s = await repo.settings();
       final t = widget.existing;
       final invoiceLines = t?.id == null
           ? const <InvoiceLine>[]
@@ -172,6 +175,7 @@ class _TxFormState extends ConsumerState<TxForm> {
 
       _accounts = accs;
       _currencies = curs;
+      _settings = s;
 
       if (t != null) {
         _type = t.type;
@@ -186,13 +190,36 @@ class _TxFormState extends ConsumerState<TxForm> {
         _rate.text = '${t.rate}';
         _desc.text = t.description;
         _ref.text = widget.isCopy ? '' : t.reference;
-        _notes.text = t.notes;
+        _notes.text = widget.isCopy
+            ? t.notes
+                .replaceAll(
+                  RegExp(
+                    r'\s*(?:\[ORIG_TX:[^\]]+\]|\[#(?:sale_pay|pur_pay):[^\]]+\]|\[PURCHASE_(?:PAID|MODE):[^\]]+\])',
+                  ),
+                  '',
+                )
+                .trim()
+            : t.notes;
         _invoiceLines = invoiceLines;
+        if (!widget.isCopy) {
+          var companionLinked = t.docKind == 'sale_payment' ||
+              t.docKind == 'purchase_payment' ||
+              (t.docKind == 'purchase' &&
+                  Repo.hasPositivePurchasePaidTag(t.notes)) ||
+              RegExp(r'\[#(?:sale_pay|pur_pay):\d+\]').hasMatch(t.notes);
+          if (!companionLinked && t.id != null) {
+            try {
+              companionLinked = await repo.hasCompanionPayment(t.id!);
+            } catch (_) {}
+          }
+          _hasCompanionPayment = companionLinked;
+        } else {
+          _hasCompanionPayment = false;
+        }
       } else {
         if (widget.presetType != null) {
           _type = widget.presetType!;
         } else {
-          final s = await repo.settings();
           final mapped = {
             'inflow': OpType.inflow,
             'outflow': OpType.outflow,
@@ -214,6 +241,9 @@ class _TxFormState extends ConsumerState<TxForm> {
 
       final acc = accs.where((a) => a.id == _accountId).firstOrNull;
       if (t == null && acc != null) _currency = acc.currency;
+      if (t == null && _isTransfer) {
+        _syncTransferRate();
+      }
     } catch (e) {
       if (mounted) {
         Sfx.error();
@@ -245,6 +275,54 @@ class _TxFormState extends ConsumerState<TxForm> {
   Account? get _account =>
       _accounts.where((a) => a.id == _accountId).firstOrNull;
 
+  Account? get _toAccount =>
+      _accounts.where((a) => a.id == _toId).firstOrNull;
+
+  double _rateOfCode(String code) {
+    final norm = code.trim().toUpperCase();
+    if (norm.isEmpty) return 1.0;
+    for (final c in _currencies) {
+      if (c.code.trim().toUpperCase() == norm) {
+        var r = (c.rate.isFinite && c.rate > 0) ? c.rate : 1.0;
+        if (r == 1.0) {
+          final legacy = Fmt.parseAmount(_settings['rate_$norm'] ?? '') ??
+              Fmt.parseAmount(_settings['rate_${code.trim()}'] ?? '');
+          if (legacy != null && legacy > 0) r = legacy;
+        }
+        return r;
+      }
+    }
+    final legacy = Fmt.parseAmount(_settings['rate_$norm'] ?? '') ??
+        Fmt.parseAmount(_settings['rate_${code.trim()}'] ?? '');
+    if (legacy != null && legacy > 0) return legacy;
+    return 1.0;
+  }
+
+  void _syncTransferRate() {
+    if (!_isTransfer) return;
+    if (_accounts.length >= 2 && (_toId == null || _toId == _accountId)) {
+      _toId = _accounts
+          .firstWhere((a) => a.id != _accountId, orElse: () => _accounts.first)
+          .id;
+    }
+    final fromAcc = _account;
+    final toAcc = _toAccount;
+    if (fromAcc != null && fromAcc.currency.trim().isNotEmpty) {
+      _currency = fromAcc.currency.trim();
+    }
+    if (fromAcc != null &&
+        toAcc != null &&
+        fromAcc.currency.trim().isNotEmpty &&
+        toAcc.currency.trim().isNotEmpty &&
+        fromAcc.currency.trim().toUpperCase() !=
+            toAcc.currency.trim().toUpperCase()) {
+      final ratio = _rateOfCode(fromAcc.currency) / _rateOfCode(toAcc.currency);
+      _rate.text = ratio.toStringAsFixed(4).replaceFirst(RegExp(r'\.?0+$'), '');
+    } else {
+      _rate.text = '1';
+    }
+  }
+
   bool get _isCreditSuspended {
     if (_type != OpType.debit) return false;
     final acc = _account;
@@ -269,6 +347,50 @@ class _TxFormState extends ConsumerState<TxForm> {
   /// تفاصيل فاتورة المبيعات (الأصناف) تظهر فقط لعمليات البيع (قبض أو عليه).
   bool get _hasInvoiceDetails =>
       _type == OpType.debit || _type == OpType.inflow;
+
+  bool get _isCompanionFinancialLocked =>
+      !widget.isCopy && widget.existing != null && _hasCompanionPayment;
+
+  bool get _isStructuredTypeLocked {
+    final old = widget.existing;
+    if (old == null || widget.isCopy) return false;
+    return _hasCompanionPayment ||
+        old.docKind.isNotEmpty ||
+        (old.originalTxId ?? '').trim().isNotEmpty ||
+        _invoiceLines.isNotEmpty;
+  }
+
+  void _selectType(OpType next) {
+    if (next == _type) return;
+    if (_isCompanionFinancialLocked) {
+      Sfx.reject();
+      showSnack(
+        context,
+        'الفاتورة مرتبطة بدفعة مرافقة ولا يمكن تعديل قيمها المالية أو نوعها من هنا',
+        error: true,
+        silent: true,
+      );
+      return;
+    }
+    if (_isStructuredTypeLocked) {
+      Sfx.reject();
+      showSnack(
+        context,
+        'لا يمكن تغيير نوع الفاتورة أو المرتجع بعد الإنشاء للحفاظ على سلامة المخزون',
+        error: true,
+        silent: true,
+      );
+      return;
+    }
+    setState(() {
+      _type = next;
+      if (_isTransfer) {
+        _syncTransferRate();
+      } else if (widget.existing == null && _currency == _baseCurrencyCode) {
+        _rate.text = '1';
+      }
+    });
+  }
 
   void _openPosShortcut() {
     if (_saving) return;
@@ -318,31 +440,73 @@ class _TxFormState extends ConsumerState<TxForm> {
       if (_isTransfer && (rate == null || rate <= 0)) {
         throw StateError('أدخل سعر صرف صحيحًا أكبر من صفر');
       }
+      final effectiveCurrency = (_isTransfer &&
+              _account != null &&
+              _account!.currency.trim().isNotEmpty)
+          ? _account!.currency.trim()
+          : _currency;
+      if (_isTransfer) {
+        final fromCur =
+            (_account?.currency ?? effectiveCurrency).trim().toUpperCase();
+        final toCur = (_toAccount?.currency ?? '').trim().toUpperCase();
+        if (fromCur.isNotEmpty &&
+            toCur.isNotEmpty &&
+            fromCur != toCur &&
+            (rate! - 1.0).abs() < 1e-9) {
+          final proceed = await confirmDialog(
+            context,
+            title: '⚠️ تأكيد سعر التحويل (1:1)',
+            message:
+                'حساب المصدر بعملة ($fromCur) وحساب الوجهة بعملة ($toCur)، '
+                'لكن معامل التحويل يساوي 1.\nهل تريد المتابعة بمعامل تحويل 1:1؟',
+            confirmText: 'متابعة بمعامل 1',
+          );
+          if (proceed != true || !mounted) return;
+        }
+      }
       final repo = ref.read(repoProvider);
       final now = DateTime.now();
       final old = widget.existing;
       final keepId = old != null && !widget.isCopy ? old.id : null;
-      final me = ref.read(currentUserProvider).valueOrNull;
+      final isEdit = keepId != null && old != null;
+      final me = ref.read(activeShiftOperatorProvider).valueOrNull ??
+          ref.read(currentUserProvider).valueOrNull;
+      final safeNotes = isEdit
+          ? Repo.preserveInternalTxTags(_notes.text.trim(), old.notes)
+          : _notes.text.trim();
+      final lockFin = isEdit && _isCompanionFinancialLocked;
       final tx = Tx(
         id: keepId,
-        accountId: _isTransfer ? null : _accountId,
-        accountKind: _account?.kind ?? AccountKind.general,
-        type: _type,
-        amount: amount,
-        currency: _currency,
-        sign: _type == OpType.settle ? _sign : '',
-        fromId: _isTransfer ? _accountId : null,
-        toId: _isTransfer ? _toId : null,
-        rate: rate ?? 1,
+        accountId: lockFin
+            ? old.accountId
+            : (_isTransfer ? null : _accountId),
+        accountKind: lockFin
+            ? old.accountKind
+            : (_account?.kind ??
+                (isEdit ? old.accountKind : AccountKind.general)),
+        type: lockFin ? old.type : _type,
+        amount: lockFin ? old.amount : amount,
+        currency: lockFin ? old.currency : effectiveCurrency,
+        sign: lockFin ? old.sign : (_type == OpType.settle ? _sign : ''),
+        fromId: lockFin ? old.fromId : (_isTransfer ? _accountId : null),
+        toId: lockFin ? old.toId : (_isTransfer ? _toId : null),
+        rate: lockFin ? old.rate : (rate ?? 1),
         description: _desc.text.trim(),
         reference: _ref.text.trim(),
-        notes: _notes.text.trim(),
+        notes: safeNotes,
+        category: isEdit ? old.category : '',
+        attachment: isEdit ? old.attachment : '',
+        attachmentHash: isEdit ? old.attachmentHash : '',
         image: _image,
         status: _status,
-        date: _date,
+        syncState: isEdit ? old.syncState : 'synced',
         createdByUserId: old?.createdByUserId ?? me?.id,
         cashierName: old?.cashierName ?? me?.name ?? '',
-        createdAt: keepId != null ? old!.createdAt : now,
+        originalTxId: isEdit ? old.originalTxId : null,
+        shiftId: isEdit ? old.shiftId : null,
+        docKind: isEdit ? old.docKind : '',
+        date: _date,
+        createdAt: isEdit ? old.createdAt : now,
         updatedAt: now,
       );
       if (keepId == null) {
@@ -363,16 +527,26 @@ class _TxFormState extends ConsumerState<TxForm> {
           if (proceed != true || !mounted) return;
         }
       }
-      final saleLines =
-          _hasInvoiceDetails ? _invoiceLines : const <InvoiceLine>[];
+      final canCopyInvoiceLines = !isEdit &&
+          widget.isCopy &&
+          old != null &&
+          _invoiceLines.isNotEmpty &&
+          _hasInvoiceDetails &&
+          old.docKind != 'purchase' &&
+          old.docKind != 'purchase_payment' &&
+          old.docKind != 'sale_payment' &&
+          (old.originalTxId ?? '').trim().isEmpty &&
+          old.category != 'مرتجع مبيعات' &&
+          !old.notes.contains('[ORIG_TX:');
+      final List<InvoiceLine>? saleLines =
+          canCopyInvoiceLines ? _invoiceLines : null;
       if (!Sfx.muted) {
         slowWarning = Timer(const Duration(seconds: 10), () {
           if (mounted) setState(() => _saveSlow = true);
         });
       }
-      final shouldDeduct =
-          (_type == OpType.inflow || _type == OpType.debit) &&
-              saleLines.isNotEmpty;
+      final shouldDeduct = canCopyInvoiceLines &&
+          (_type == OpType.inflow || _type == OpType.debit);
       savedId = await repo.saveTx(
         tx,
         items: saleLines,
@@ -390,8 +564,12 @@ class _TxFormState extends ConsumerState<TxForm> {
             saved;
       } catch (_) {}
       final targetAcc = _account;
-      final autoShare =
-          !_isTransfer && keepId == null && TxShare.isAutoShareConfigured(targetAcc);
+      final sub = ref.read(subscriptionProvider).valueOrNull;
+      final isLocalMode = sub?.status == 'none';
+      final autoShare = !isLocalMode &&
+          !_isTransfer &&
+          keepId == null &&
+          TxShare.isAutoShareConfigured(targetAcc);
       var share = TxShareOutcome.skipped;
       if (autoShare && targetAcc != null && mounted) {
         try {
@@ -425,7 +603,7 @@ class _TxFormState extends ConsumerState<TxForm> {
       Navigator.pop(context, true);
       if (widget.existing == null || widget.isCopy) {
         Sfx.opCreated();
-        if (!autoShare && !Sfx.muted && rootNavContext.mounted) {
+        if (!isLocalMode && !autoShare && !Sfx.muted && rootNavContext.mounted) {
           unawaited(
             showTxSuccessDialog(
               rootNavContext,
@@ -568,6 +746,11 @@ class _TxFormState extends ConsumerState<TxForm> {
                     _compactTypeBar(),
                     const SizedBox(height: 8),
 
+                    if (_isCompanionFinancialLocked) ...[
+                      _companionLockedBanner(),
+                      const SizedBox(height: 8),
+                    ],
+
                     // ══ الصف 2: الحساب + التاريخ في صف واحد ══
                     _accountAndDateRow(),
                     if (_isCreditSuspended) ...[
@@ -668,7 +851,7 @@ class _TxFormState extends ConsumerState<TxForm> {
               Expanded(
                 flex: 4,
                 child: InkWell(
-                  onTap: () => setState(() => _type = OpType.debit),
+                  onTap: () => _selectType(OpType.debit),
                   borderRadius: BorderRadius.circular(10),
                   child: Container(
                     alignment: Alignment.center,
@@ -707,7 +890,7 @@ class _TxFormState extends ConsumerState<TxForm> {
               Expanded(
                 flex: 4,
                 child: InkWell(
-                  onTap: () => setState(() => _type = OpType.credit),
+                  onTap: () => _selectType(OpType.credit),
                   borderRadius: BorderRadius.circular(10),
                   child: Container(
                     alignment: Alignment.center,
@@ -747,7 +930,7 @@ class _TxFormState extends ConsumerState<TxForm> {
                 flex: 3,
                 child: PopupMenuButton<OpType>(
                   tooltip: 'أنواع عمليات أخرى',
-                  onSelected: (t) => setState(() => _type = t),
+                  onSelected: _selectType,
                   itemBuilder: (_) => [
                     for (final t in otherTypes)
                       PopupMenuItem<OpType>(
@@ -860,16 +1043,20 @@ class _TxFormState extends ConsumerState<TxForm> {
                       ),
                     )
                     .toList(),
-                onChanged: (v) {
-                  setState(() {
-                    _accountId = v;
-                    if (_toId == v) _toId = null;
-                    final acc = _account;
-                    if (acc != null && widget.existing == null) {
-                      _currency = acc.currency;
-                    }
-                  });
-                },
+                onChanged: _isCompanionFinancialLocked
+                    ? null
+                    : (v) {
+                        setState(() {
+                          _accountId = v;
+                          if (_toId == v) _toId = null;
+                          final acc = _account;
+                          if (_isTransfer) {
+                            _syncTransferRate();
+                          } else if (acc != null && widget.existing == null) {
+                            _currency = acc.currency;
+                          }
+                        });
+                      },
                 validator: (v) => v == null ? 'اختر الحساب' : null,
               ),
             ),
@@ -946,7 +1133,12 @@ class _TxFormState extends ConsumerState<TxForm> {
                   ),
                 )
                 .toList(),
-            onChanged: (v) => setState(() => _toId = v),
+            onChanged: _isCompanionFinancialLocked
+                ? null
+                : (v) => setState(() {
+                      _toId = v;
+                      _syncTransferRate();
+                    }),
             validator: (v) => v == null ? 'اختر حساب الوجهة' : null,
           ),
         ],
@@ -963,6 +1155,8 @@ class _TxFormState extends ConsumerState<TxForm> {
           flex: 6,
           child: TextFormField(
             controller: _amount,
+            enabled: !_isCompanionFinancialLocked,
+            readOnly: _isCompanionFinancialLocked,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             inputFormatters: const [ThousandsFormatter()],
             style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
@@ -980,17 +1174,19 @@ class _TxFormState extends ConsumerState<TxForm> {
                 constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
                 tooltip: 'آلة حاسبة',
                 icon: const Icon(Icons.calculate_outlined, size: 18),
-                onPressed: () async {
-                  final v = await openCalculator(
-                    context,
-                    initial: _amount.text,
-                  );
-                  if (v == null) return;
-                  setState(() {
-                    _amount.text =
-                        v == v.roundToDouble() ? '${v.toInt()}' : '$v';
-                  });
-                },
+                onPressed: _isCompanionFinancialLocked
+                    ? null
+                    : () async {
+                        final v = await openCalculator(
+                          context,
+                          initial: _amount.text,
+                        );
+                        if (v == null) return;
+                        setState(() {
+                          _amount.text =
+                              v == v.roundToDouble() ? '${v.toInt()}' : '$v';
+                        });
+                      },
               ),
             ),
             validator: (v) {
@@ -1004,6 +1200,7 @@ class _TxFormState extends ConsumerState<TxForm> {
         Expanded(
           flex: 4,
           child: DropdownButtonFormField<String>(
+            key: ValueKey('cur_${_currency}_${_isTransfer}_$_isCompanionFinancialLocked'),
             initialValue: _currencies.any((c) => c.code == _currency)
                 ? _currency
                 : (_currencies.isNotEmpty ? _currencies.first.code : null),
@@ -1025,18 +1222,20 @@ class _TxFormState extends ConsumerState<TxForm> {
                   ),
                 )
                 .toList(),
-            onChanged: (v) async {
-              setState(() => _currency = v ?? _currency);
-              if (!_isTransfer && _currency != _baseCurrencyCode) {
-                try {
-                  final st = await ref.read(repoProvider).settings();
-                  final r = st['rate_$_currency'];
-                  if (r != null && mounted) {
-                    setState(() => _rate.text = r);
-                  }
-                } catch (_) {}
-              }
-            },
+            onChanged: (_isTransfer || _isCompanionFinancialLocked)
+                ? null
+                : (v) async {
+                    setState(() => _currency = v ?? _currency);
+                    if (_currency != _baseCurrencyCode) {
+                      try {
+                        final st = await ref.read(repoProvider).settings();
+                        final r = st['rate_$_currency'];
+                        if (r != null && mounted) {
+                          setState(() => _rate.text = r);
+                        }
+                      } catch (_) {}
+                    }
+                  },
           ),
         ),
         if (_isTransfer || _currency != _baseCurrencyCode) ...[
@@ -1045,6 +1244,8 @@ class _TxFormState extends ConsumerState<TxForm> {
             flex: 3,
             child: TextFormField(
               controller: _rate,
+              enabled: !_isCompanionFinancialLocked,
+              readOnly: _isCompanionFinancialLocked,
               keyboardType: const TextInputType.numberWithOptions(
                 decimal: true,
               ),
@@ -1245,6 +1446,53 @@ class _TxFormState extends ConsumerState<TxForm> {
     } catch (e) {
       if (mounted) showSnack(context, 'تعذّر فتح الكاميرا', error: true);
     }
+  }
+
+  Widget _companionLockedBanner() {
+    final warn = AppColors.accentOf(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: warn.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: warn.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(Icons.lock_outline_rounded, color: warn, size: 18),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'الفاتورة مرتبطة بدفعة مرافقة',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: warn,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'لا يمكن تعديل المبلغ الإجمالي أو العملة أو الحساب من هنا؛ '
+                  'يمكنك تعديل الوصف أو التاريخ أو المرفق فقط.',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: AppColors.text2Of(context),
+                    height: 1.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _creditSuspendedBanner() {

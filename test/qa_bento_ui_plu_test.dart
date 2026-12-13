@@ -28,6 +28,7 @@ import 'package:nexora_app/ui/profile_dialog.dart';
 import 'package:nexora_app/ui/trial_ui.dart';
 import 'package:nexora_app/data/sync/subscription_guard.dart';
 import 'package:nexora_app/core/rbac.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _TestPosRepo extends Repo {
@@ -198,8 +199,9 @@ void main() {
   // 2. إعادة هيكلة قسم المبيعات وشبكة الأصناف (POS Workflow & Responsive Grid)
   // =========================================================================
   group('POS — بوابة الأقسام وشبكة الأصناف المتجاوبة', () {
-    testWidgets('POS-01 شاشة المبيعات تفتح افتراضياً وقائمة الأقسام مطوية مع إمكانية فتحها',
+    testWidgets('POS-01 شاشة المبيعات تفتح افتراضياً في وضع عدم عرض الأصناف ثم تعرض الأقسام عند التحويل',
         (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
       final testRepo = _TestPosRepo(databaseProvider: () async => db);
       final posContainer = ProviderContainer(overrides: [
         repoProvider.overrideWithValue(testRepo),
@@ -237,7 +239,15 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      // قائمة الأقسام مطوية افتراضياً لتوفير مساحة لشبكة الأصناف
+      // الوضع الافتراضي: وضع عدم عرض الأصناف (الشاشة نظيفة وقائمة الأقسام مخفية)
+      expect(find.byKey(const ValueKey('pos_toggle_show_items_btn')), findsOneWidget);
+      expect(find.byType(PosSectionsGate), findsNothing);
+      expect(find.text('كل الأقسام'), findsNothing);
+
+      // التحويل إلى «وضع عرض الأصناف» يظهر شريط الأقسام مطوياً مع إمكانية فتحه
+      await tester.tap(find.byKey(const ValueKey('pos_toggle_show_items_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(PosSectionsGate), findsNothing);
       expect(find.text('كل الأقسام'), findsWidgets);
 
@@ -492,6 +502,93 @@ void main() {
       final div = theme.dividerTheme;
       expect(div.thickness, 1);
       expect(div.space, 1);
+    });
+  });
+
+  group('POS-IMG — معاينة صورة الصنف بالضغط المستمر في نقطة البيع', () {
+    testWidgets('يفتح نافذة المعاينة للصنف ذي الصورة ويغلق باللمس خارجها ويتجاهل عديم الصورة',
+        (tester) async {
+      final tmpDir = Directory.systemTemp.createTempSync('pos_img_preview_');
+      addTearDown(() {
+        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      });
+      final imgFile = File('${tmpDir.path}/sample.png');
+      // 1x1 valid transparent PNG bytes
+      imgFile.writeAsBytesSync(const <int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00,
+        0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63,
+        0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
+        0x82,
+      ]);
+
+      final now = DateTime.now();
+      final itemWithImage = Item(
+        id: 101,
+        name: 'خازن أصفر قوة 20 الف',
+        sellPrice: 7500,
+        quantity: 4,
+        image: imgFile.path,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final itemWithoutImage = Item(
+        id: 102,
+        name: 'سماعة بدون صورة',
+        sellPrice: 1800,
+        quantity: 3,
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      expect(PosItemTile.hasDisplayableImage(itemWithImage), isTrue);
+      expect(PosItemTile.hasDisplayableImage(itemWithoutImage), isFalse);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('ar'),
+          theme: AppTheme.light(),
+          home: Directionality(
+            textDirection: TextDirection.rtl,
+            child: Scaffold(
+              body: Builder(
+                builder: (ctx) => PosItemsGrid(
+                  items: [itemWithImage, itemWithoutImage],
+                  symbol: 'ر.ي',
+                  quantityInCart: (_) => 0,
+                  canAdd: (_) => true,
+                  onAdd: (_) {},
+                  canLongPress: PosItemTile.hasDisplayableImage,
+                  onLongPress: (it) =>
+                      showPosItemImagePreviewDialog(ctx, item: it),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) الضغط المستمر على الصنف بدون صورة لا يفتح أي نافذة
+      await tester.longPress(find.text('سماعة بدون صورة'));
+      await tester.pumpAndSettle();
+      expect(find.byType(Dialog), findsNothing);
+      expect(find.byType(InteractiveViewer), findsNothing);
+
+      // 2) الضغط المستمر على الصنف المزود بصورة يفتح نافذة المعاينة مع الاسم والتكبير
+      await tester.longPress(find.text('خازن أصفر قوة 20 الف'));
+      await tester.pumpAndSettle();
+      expect(find.byType(Dialog), findsOneWidget);
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      expect(find.text('خازن أصفر قوة 20 الف'), findsNWidgets(2));
+      expect(find.byIcon(Icons.zoom_in_rounded), findsOneWidget);
+
+      // 3) لمس أي مكان خارج النافذة يغلقها فوراً
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      expect(find.byType(Dialog), findsNothing);
     });
   });
 }

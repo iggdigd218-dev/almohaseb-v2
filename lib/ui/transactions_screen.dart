@@ -29,19 +29,7 @@ class TransactionsScreen extends ConsumerWidget {
 
     return Column(
       children: [
-        const _TxFilterBar(),
-        if (canAdd)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
-            child: Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: FilledButton.icon(
-                onPressed: () => openTxForm(context, ref),
-                icon: const Icon(Icons.add, size: 18),
-                label: Text(context.tr('إضافة عملية')),
-              ),
-            ),
-          ),
+        _TxFilterBar(canAdd: canAdd),
         Expanded(
           child: page.when(
             skipLoadingOnReload: true,
@@ -136,7 +124,8 @@ class TransactionsScreen extends ConsumerWidget {
 
 /// شريط البحث والمرشّحات — يطابق أدوات نسخة الويب.
 class _TxFilterBar extends ConsumerStatefulWidget {
-  const _TxFilterBar();
+  final bool canAdd;
+  const _TxFilterBar({required this.canAdd});
 
   @override
   ConsumerState<_TxFilterBar> createState() => _TxFilterBarState();
@@ -165,92 +154,119 @@ class _TxFilterBarState extends ConsumerState<_TxFilterBar> {
     final accounts = ref.watch(allAccountsProvider).valueOrNull ?? [];
     final currencies = ref.watch(currenciesProvider).valueOrNull ?? [];
 
+    final activeFilters = _activeCount(f);
     return Container(
       color: AppColors.surfaceOf(context),
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-      child: Column(
+      child: Row(
         children: [
-          TextField(
-            controller: _q,
-            decoration: InputDecoration(
-              hintText: context.tr('بحث بالبيان أو المرجع أو الحساب...'),
-              prefixIcon: const Icon(Icons.search),
-              isDense: true,
-              suffixIcon: f.query.isEmpty
-                  ? null
-                  : IconButton(
-                      icon: const Icon(Icons.clear, size: 18),
-                      onPressed: () {
-                        _q.clear();
-                        _set(f.copyWith(query: ''));
-                      },
+          Expanded(
+            child: TextField(
+              controller: _q,
+              decoration: InputDecoration(
+                hintText: context.tr('بحث بالبيان أو المرجع أو الحساب...'),
+                prefixIcon: const Icon(Icons.search),
+                isDense: true,
+                suffixIconConstraints: const BoxConstraints(minHeight: 38),
+                suffixIcon: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (f.query.isNotEmpty)
+                      IconButton(
+                        tooltip: context.tr('مسح نص البحث'),
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.clear, size: 18),
+                        onPressed: () {
+                          _q.clear();
+                          _set(f.copyWith(query: ''));
+                        },
+                      ),
+                    if (f.isActive)
+                      IconButton(
+                        tooltip: context.tr('مسح كل الفلاتر'),
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.filter_alt_off_outlined, size: 19),
+                        color: AppColors.dangerOf(context),
+                        onPressed: () {
+                          _q.clear();
+                          _set(const TxFilter());
+                        },
+                      ),
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(end: 4),
+                      child: IconButton(
+                        key: const ValueKey('tx_embedded_filter_btn'),
+                        tooltip: context.tr('تصفية وبحث متقدّم'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () async {
+                          final ok = await ensureFeatureUnlocked(context, ref,
+                              featureKey: 'advanced_search',
+                              featureName: context.tr('البحث الشامل المتقدم'),
+                              description:
+                                  'فلترة عميقة بالحساب والعملة والنوع والفترة '
+                                  'الزمنية للوصول لأي عملية في ثوانٍ.');
+                          if (ok) _openFilters(f, accounts, currencies);
+                        },
+                        icon: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            Icon(
+                              Icons.tune_rounded,
+                              size: 20,
+                              color: f.isActive
+                                  ? AppColors.primaryOf(context)
+                                  : AppColors.text2Of(context),
+                            ),
+                            if (f.isActive && activeFilters > 0)
+                              PositionedDirectional(
+                                top: -5,
+                                end: -6,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.primaryOf(context),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    '$activeFilters',
+                                    style: TextStyle(
+                                      color: Theme.of(context).colorScheme.onPrimary,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
-            ),
-            onChanged: (v) => _set(f.copyWith(query: v)),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () async {
-                    final ok = await ensureFeatureUnlocked(context, ref,
-                        featureKey: 'advanced_search',
-                        featureName: context.tr('البحث الشامل المتقدم'),
-                        description:
-                            'فلترة عميقة بالحساب والعملة والنوع والفترة '
-                            'الزمنية للوصول لأي عملية في ثوانٍ.');
-                    if (ok) _openFilters(f, accounts, currencies);
-                  },
-                  icon: Icon(
-                    Icons.tune,
-                    size: 18,
-                    color: f.isActive
-                        ? AppColors.primaryOf(context)
-                        : AppColors.text2Of(context),
-                  ),
-                  label: Text(
-                    f.isActive
-                        ? '${context.tr('الفلاتر مفعّلة')} (${_activeCount(f)})'
-                        : context.tr('تصفية وبحث متقدّم'),
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: f.isActive
-                          ? AppColors.primaryOf(context)
-                          : AppColors.text2Of(context),
-                    ),
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    side: BorderSide(
-                      color: f.isActive
-                          ? AppColors.primaryOf(context)
-                          : AppColors.borderOf(context),
-                    ),
-                    backgroundColor: f.isActive
-                        ? AppColors.primarySoftOf(context)
-                        : AppColors.surface2Of(context),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                  ),
+                  ],
                 ),
               ),
-              if (f.isActive) ...[
-                const SizedBox(width: 8),
-                IconButton(
-                  tooltip: context.tr('مسح كل الفلاتر'),
-                  icon: const Icon(Icons.filter_alt_off_outlined, size: 20),
-                  color: AppColors.dangerOf(context),
-                  onPressed: () {
-                    _q.clear();
-                    _set(const TxFilter());
-                  },
-                ),
-              ],
-            ],
+              onChanged: (v) => _set(f.copyWith(query: v)),
+            ),
           ),
+          if (widget.canAdd) ...[
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              key: const ValueKey('tx_add_btn'),
+              onPressed: () => openTxForm(context, ref),
+              icon: const Icon(Icons.add, size: 18),
+              label: Text(context.tr('إضافة عملية')),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                visualDensity: VisualDensity.compact,
+                textStyle: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -264,7 +280,7 @@ class _TxFilterBarState extends ConsumerState<_TxFilterBar> {
         items: [
           const _SheetItem(value: '', label: 'كل الأنواع'),
           ...OpType.values.map(
-            (t) => _SheetItem(value: t, label: '${t.icon}  ${t.label}'),
+            (t) => _SheetItem(value: t, label: t.label),
           ),
         ],
       ),
@@ -281,7 +297,7 @@ class _TxFilterBarState extends ConsumerState<_TxFilterBar> {
         items: [
           const _SheetItem(value: '', label: 'كل الحسابات'),
           ...accounts.map(
-            (a) => _SheetItem(value: a.id!, label: '${a.kind.icon}  ${a.name}'),
+            (a) => _SheetItem(value: a.id!, label: '${a.name} (${a.kind.label})'),
           ),
         ],
       ),
@@ -719,11 +735,13 @@ class _TxCard extends ConsumerWidget {
         ? (isDark ? const Color(0xFF1E293B) : Colors.white)
         : (isDark ? const Color(0xFF132A2E) : const Color(0xFFE6F7F5));
 
-    final hasItemsSummary = itemsSummary.trim().isNotEmpty;
+    final cleanItemsSummary = Fmt.stripInternalTags(itemsSummary);
+    final cleanDescription = Fmt.stripInternalTags(tx.description);
+    final hasItemsSummary = cleanItemsSummary.isNotEmpty;
     final detailsLine = hasItemsSummary
-        ? itemsSummary.trim()
-        : (tx.description.trim().isNotEmpty
-            ? tx.description.trim()
+        ? cleanItemsSummary
+        : (cleanDescription.isNotEmpty
+            ? cleanDescription
             : context.tr(tx.type.label));
     final cleanExecutor = executorName.trim();
 
@@ -1016,7 +1034,7 @@ class _TxCard extends ConsumerWidget {
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: Text(
-                        '👥 ${badge.delivered}/${badge.total}',
+                        '${badge.delivered}/${badge.total}',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w800,
@@ -1043,8 +1061,8 @@ class _TxCard extends ConsumerWidget {
                           ? Fmt.clock(parsedReceived)
                           : '';
                       final statusLabel = p.delivered
-                          ? '✅ تم الاستلام${timeText.isNotEmpty ? ' $timeText' : ''}'
-                          : '⏳ بانتظار الاتصال';
+                          ? 'تم الاستلام${timeText.isNotEmpty ? ' $timeText' : ''}'
+                          : 'بانتظار الاتصال';
                       final statusColor = p.delivered
                           ? Colors.green.shade700
                           : Colors.amber.shade900;
@@ -1130,8 +1148,10 @@ class _TxCard extends ConsumerWidget {
       user: me,
       deviceRole: devRole,
     );
+    final perms = ref.read(effectivePermissionsProvider).valueOrNull;
     final canEditTx = !restrictedMember;
-    final canDeleteTx = !restrictedMember && (isOwner || (me?.can('delete_tx') ?? true));
+    final canDeleteTx = !restrictedMember &&
+        (perms?.canDeleteTx ?? (me?.can('delete_tx') ?? false));
     final action = await showModalBottomSheet<String>(
       context: context,
       builder: (_) => SafeArea(
@@ -1164,12 +1184,13 @@ class _TxCard extends ConsumerWidget {
               subtitle: const Text('يفتح محادثة العميل بالصورة والنص'),
               onTap: () => Navigator.pop(context, 'send'),
             ),
-            ListTile(
-              leading: const Icon(Icons.image_outlined),
-              title: const Text('صورة الإيصال'),
-              subtitle: const Text('معاينة وإعادة التوليد'),
-              onTap: () => Navigator.pop(context, 'image'),
-            ),
+            if (ref.read(restaurantAccountingModeProvider))
+              ListTile(
+                leading: const Icon(Icons.image_outlined),
+                title: const Text('صورة الإيصال'),
+                subtitle: const Text('معاينة الإيصال'),
+                onTap: () => Navigator.pop(context, 'image'),
+              ),
             if (canDeleteTx)
               ListTile(
                 leading: Icon(
@@ -1258,7 +1279,8 @@ Future<void> showTxDetails(
   String? remainValStr;
   String? discountValStr;
   for (final l in tx.notes.split('\n')) {
-    final t = l.trim();
+    final t = Fmt.stripInternalTags(l);
+    if (t.isEmpty) continue;
     if (t.startsWith('المبلغ المدفوع:')) {
       paidValStr = t.substring('المبلغ المدفوع:'.length).trim();
     } else if (t.startsWith('المبلغ المتبقي:')) {
@@ -1338,6 +1360,9 @@ Future<void> showTxDetails(
               tx.cashierName)
           .trim();
       final orgActivity = (st['businessActivity'] ?? '').trim();
+      final orgAddress =
+          (st['address'] ?? st['businessAddress'] ?? st['orgAddress'] ?? '')
+              .trim();
       bool isPaid = false;
       try {
         isPaid = (await ref.read(subscriptionProvider.future)).isSubscribed;
@@ -1348,6 +1373,7 @@ Future<void> showTxDetails(
         lines: items,
         orgName: orgName,
         orgPhone: orgPhone,
+        orgAddress: orgAddress,
         orgActivity: orgActivity,
         footer: footer,
         sellerOrDevice: sellerIdentity,
@@ -1698,8 +1724,8 @@ Future<void> showTxDetails(
                       ],
 
                       // 4. البيان والملاحظات الإضافية
-                      if (tx.description.trim().isNotEmpty ||
-                          tx.notes.trim().isNotEmpty) ...[
+                      if (Fmt.stripInternalTags(tx.description).isNotEmpty ||
+                          Fmt.stripInternalTags(tx.notes).isNotEmpty) ...[
                         const SizedBox(height: 10),
                         Container(
                           padding: const EdgeInsets.all(10),
@@ -1714,11 +1740,18 @@ Future<void> showTxDetails(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              if (tx.description.trim().isNotEmpty)
+                              if (Fmt.stripInternalTags(tx.description).isNotEmpty)
                                 _detailKvRow(
-                                    ctx, 'البيان', tx.description.trim()),
-                              if (tx.notes.trim().isNotEmpty)
-                                _detailKvRow(ctx, 'ملاحظات', tx.notes.trim()),
+                                  ctx,
+                                  'البيان',
+                                  Fmt.stripInternalTags(tx.description),
+                                ),
+                              if (Fmt.stripInternalTags(tx.notes).isNotEmpty)
+                                _detailKvRow(
+                                  ctx,
+                                  'ملاحظات',
+                                  Fmt.stripInternalTags(tx.notes),
+                                ),
                             ],
                           ),
                         ),
@@ -1757,14 +1790,15 @@ Future<void> showTxDetails(
                         size: 17, color: AppColors.greenOf(context)),
                     label: const Text('مشاركة واتساب'),
                   ),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      Navigator.pop(ctx);
-                      await showReceiptPreview(context, ref, tx: tx);
-                    },
-                    icon: const Icon(Icons.image_outlined, size: 17),
-                    label: const Text('عرض الإيصال كصورة'),
-                  ),
+                  if (ref.read(restaurantAccountingModeProvider))
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        Navigator.pop(ctx);
+                        await showReceiptPreview(context, ref, tx: tx);
+                      },
+                      icon: const Icon(Icons.image_outlined, size: 17),
+                      label: const Text('عرض الإيصال كصورة'),
+                    ),
                 ],
               ),
               const SizedBox(height: 8),

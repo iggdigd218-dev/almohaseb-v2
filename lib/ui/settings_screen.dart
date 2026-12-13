@@ -4,15 +4,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/app_version.dart';
+import '../core/business_activity.dart';
 import '../core/db_init.dart' show isDesktop;
 import '../core/factory_reset.dart';
+import '../core/keep_alive_service.dart';
 import '../core/l10n.dart';
 import '../core/models.dart';
 import '../core/security.dart';
 import '../core/sfx.dart';
 import '../core/theme.dart';
+import '../data/daily_harvest_service.dart';
 import '../data/providers.dart';
 import '../data/repository.dart';
+import '../data/sync/account_workspace.dart';
 import '../data/sync/auto_backup.dart';
 import '../data/sync/cloud_join.dart';
 import '../data/sync/device_id.dart';
@@ -84,6 +88,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   /// (استرداد طارئ — 1) المالك الحالي يعيد الإدارة للمالك السابق طواعية
   /// بنقرة واحدة — يعمل حتى لو كانت أزرار الإدارة الأخرى لا تظهر.
   Future<void> _handbackOwnership(BuildContext context, String prevName) async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لإجراء التعديلات', error: true);
+      return;
+    }
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -134,6 +142,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   /// (استرداد طارئ — 2) منشئ المساحة يسترد الملكية سيادياً: تحقق سحابي
   /// من creator.json ثم استعادة فورية + بث لكل الأجهزة وتحديث roster.
   Future<void> _creatorRecover(BuildContext context) async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لإجراء التعديلات', error: true);
+      return;
+    }
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -186,6 +198,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   /// (صمام أمان) المدير السابق يسترجع الإدارة خلال 24 ساعة من تسليم
   /// متعثر — تأكيد صريح ثم استعادة محلية + بث سيادي لكل الأجهزة.
   Future<void> _reclaimOwnership(BuildContext context) async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لإجراء التعديلات', error: true);
+      return;
+    }
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -235,6 +251,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   /// الطلب للسحابة — المدير يوافق فيُطرد الجهاز نظيفاً (شاهدة إبطال تصل
   /// عبر SSE فيعيد الجهاز نفسه مستقلاً تلقائياً).
   Future<void> _requestLeaveGroup(BuildContext context) async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لإجراء التعديلات', error: true);
+      return;
+    }
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -347,6 +367,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _saveAll() async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      if (mounted) {
+        showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لحفظ الإعدادات', error: true);
+      }
+      return;
+    }
     setState(() => _saving = true);
     try {
       final repo = ref.read(repoProvider);
@@ -377,6 +403,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     ref.watch(appLocaleProvider);
+    final isVisit = ref.watch(isVisitModeProvider);
     final settings = ref.watch(settingsProvider);
     final currencies = ref.watch(currenciesProvider).valueOrNull ?? [];
 
@@ -418,6 +445,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ),
       data: (st) {
         _hydrate(st);
+        final isRestaurant =
+            isRestaurantBusinessActivity(st['businessActivity']);
         // جهاز العضو داخل مجموعة لا يعدّل بيانات المؤسسة — المجموعة حساب
         // واحد وبياناتها بيد المدير فقط، لذا نخفي القسم بالكامل.
         final wsMode =
@@ -461,6 +490,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     padding: const EdgeInsets.only(bottom: 10),
                                     child: TextField(
                                       controller: _ctrls[f.$1],
+                                      enabled: !isVisit,
                                       keyboardType: f.$4,
                                       maxLines: f.$5,
                                       decoration: InputDecoration(
@@ -519,35 +549,40 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             children: [
                               ListTile(
                                 contentPadding: EdgeInsets.zero,
+                                enabled: !isVisit,
                                 leading: const Icon(Icons.currency_exchange),
                                 title: const Text('العملة الافتراضية'),
                                 subtitle: Text(st['defaultCurrency'] ?? 'YER'),
                                 trailing: const Icon(Icons.chevron_left),
-                                onTap: () async {
-                                  final v = await showModalBottomSheet<String>(
-                                    context: context,
-                                    builder: (_) => SafeArea(
-                                      child: ListView(
-                                        shrinkWrap: true,
-                                        children: [
-                                          for (final c in currencies)
-                                            ListTile(
-                                              title: Text(
-                                                  '${c.symbol}  ${c.name}'),
-                                              onTap: () => Navigator.pop(
-                                                  context, c.code),
+                                onTap: isVisit
+                                    ? null
+                                    : () async {
+                                        final v =
+                                            await showModalBottomSheet<String>(
+                                          context: context,
+                                          builder: (_) => SafeArea(
+                                            child: ListView(
+                                              shrinkWrap: true,
+                                              children: [
+                                                for (final c in currencies)
+                                                  ListTile(
+                                                    title: Text(
+                                                        '${c.symbol}  ${c.name}'),
+                                                    onTap: () => Navigator.pop(
+                                                        context, c.code),
+                                                  ),
+                                              ],
                                             ),
-                                        ],
-                                      ),
-                                    ),
-                                  );
-                                  if (v != null) {
-                                    await ref
-                                        .read(repoProvider)
-                                        .setSyncedSetting('defaultCurrency', v);
-                                    bump(ref);
-                                  }
-                                },
+                                          ),
+                                        );
+                                        if (v != null) {
+                                          await ref
+                                              .read(repoProvider)
+                                              .setSyncedSetting(
+                                                  'defaultCurrency', v);
+                                          bump(ref);
+                                        }
+                                      },
                               ),
                             ],
                           ),
@@ -555,9 +590,122 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           _Collapsible(
                             title: 'المبيعات والسندات',
                             icon: Icons.receipt_long_outlined,
-                            color: const Color(0xFF0EA5E9),
+                            color: isRestaurant
+                                ? AppColors.primaryOf(context)
+                                : const Color(0xFF0EA5E9),
                             initiallyExpanded: true,
                             children: [
+                              if (isRestaurant && canEditOrg) ...[
+                                SwitchListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  secondary: Icon(
+                                    Icons.account_balance_wallet_outlined,
+                                    color: AppColors.primaryOf(context),
+                                  ),
+                                  title: const Text('تفعيل وضع المحاسبة'),
+                                  subtitle: const Text(
+                                    'إظهار القوائم والدفاتر المحاسبية والتقارير التفصيلية وسندات القبض والصرف بجانب نقطة البيع (مخفي افتراضياً لنشاط المأكولات)',
+                                  ),
+                                  value: (st[kRestaurantAccountingModeKey] ?? '0') == '1',
+                                  onChanged: isVisit
+                                      ? null
+                                      : (v) async {
+                                          await ref
+                                              .read(repoProvider)
+                                              .setSyncedSetting(
+                                                kRestaurantAccountingModeKey,
+                                                v ? '1' : '0',
+                                              );
+                                          bump(ref);
+                                          if (context.mounted) {
+                                            showSnack(
+                                              context,
+                                              v
+                                                  ? 'تم تفعيل وضع المحاسبة وإظهار القوائم المحاسبية'
+                                                  : 'تم إخفاء وضع المحاسبة والعودة لوضع نقطة البيع',
+                                            );
+                                          }
+                                        },
+                                ),
+                                const Divider(height: 1),
+                                SwitchListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  secondary: Icon(
+                                    Icons.receipt_long_rounded,
+                                    color: AppColors.primaryOf(context),
+                                  ),
+                                  title: const Text(
+                                    'تقسيم الفواتير الحرارية حسب الأقسام + فاتورة الزبون',
+                                  ),
+                                  subtitle: const Text(
+                                    'عند وجود أصناف من أكثر من قسم في الفاتورة، يتم إصدار تذكرة مستقلة لكل قسم مع إرفاق فاتورة الزبون المجمّعة بشكل تسلسلي دون تكرار خصم المخزون',
+                                  ),
+                                  value: (st[kRestaurantSplitPrintBySectionKey] ?? '1') != '0',
+                                  onChanged: isVisit
+                                      ? null
+                                      : (v) async {
+                                          await ref
+                                              .read(repoProvider)
+                                              .setSyncedSetting(
+                                                kRestaurantSplitPrintBySectionKey,
+                                                v ? '1' : '0',
+                                              );
+                                          bump(ref);
+                                          if (context.mounted) {
+                                            showSnack(
+                                              context,
+                                              v
+                                                  ? 'تم تفعيل التقسيم التلقائي للفواتير حسب الأقسام'
+                                                  : 'تم إيقاف التقسيم والاكتفاء بفاتورة الزبون المجمّعة',
+                                            );
+                                          }
+                                        },
+                                ),
+                                if ((st[kRestaurantSplitPrintBySectionKey] ?? '1') != '0') ...[
+                                  const Divider(height: 1),
+                                  ListTile(
+                                    contentPadding: EdgeInsets.zero,
+                                    leading: const Icon(Icons.low_priority_rounded),
+                                    title: const Text('ترتيب الطباعة التسلسلية'),
+                                    subtitle: Text(
+                                      (st[kRestaurantSplitPrintOrderKey] ?? 'sections_first') ==
+                                              'customer_first'
+                                          ? 'الترتيب المعتمد: تُطبع فاتورة الزبون المجمّعة أولاً ثم تذاكر الأقسام بالتتابع'
+                                          : 'الترتيب المعتمد: تُطبع تذاكر الأقسام أولاً بالتتابع ثم فاتورة الزبون المجمّعة في النهاية',
+                                    ),
+                                    trailing: DropdownButton<String>(
+                                      value: (st[kRestaurantSplitPrintOrderKey] ?? 'sections_first') ==
+                                              'customer_first'
+                                          ? 'customer_first'
+                                          : 'sections_first',
+                                      underline: const SizedBox.shrink(),
+                                      items: const [
+                                        DropdownMenuItem(
+                                          value: 'sections_first',
+                                          child: Text('الأقسام أولاً ثم الزبون'),
+                                        ),
+                                        DropdownMenuItem(
+                                          value: 'customer_first',
+                                          child: Text('الزبون أولاً ثم الأقسام'),
+                                        ),
+                                      ],
+                                      onChanged: isVisit
+                                          ? null
+                                          : (v) async {
+                                              if (v == null) return;
+                                              await ref
+                                                  .read(repoProvider)
+                                                  .setSyncedSetting(
+                                                    kRestaurantSplitPrintOrderKey,
+                                                    v,
+                                                  );
+                                              bump(ref);
+                                            },
+                                    ),
+                                  ),
+                                ],
+                                const Divider(height: 1),
+                              ],
                               ListTile(
                                 contentPadding: EdgeInsets.zero,
                                 leading: const Icon(Icons.swap_horiz),
@@ -594,52 +742,66 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       child: Text('مصروف'),
                                     ),
                                   ],
-                                  onChanged: (v) async {
-                                    if (v == null) return;
-                                    await ref
-                                        .read(repoProvider)
-                                        .setSetting('defaultOp', v);
-                                    bump(ref);
-                                  },
+                                  onChanged: isVisit
+                                      ? null
+                                      : (v) async {
+                                          if (v == null) return;
+                                          await ref
+                                              .read(repoProvider)
+                                              .setSetting('defaultOp', v);
+                                          bump(ref);
+                                        },
                                 ),
                               ),
-                              const Divider(height: 1),
-                              SwitchListTile(
-                                contentPadding: EdgeInsets.zero,
-                                secondary:
-                                    const Icon(Icons.inventory_2_outlined),
-                                title: const Text('تنبيه انخفاض المخزون'),
-                                subtitle: const Text(
-                                  'تحذير عند بيع صنف وصل لحد إعادة الطلب',
+                              if (!isRestaurant) ...[
+                                const Divider(height: 1),
+                                SwitchListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  secondary:
+                                      const Icon(Icons.inventory_2_outlined),
+                                  title: const Text('تنبيه انخفاض المخزون'),
+                                  subtitle: const Text(
+                                    'تحذير عند بيع صنف وصل لحد إعادة الطلب',
+                                  ),
+                                  value: (st['warnLowStock'] ?? '1') == '1',
+                                  onChanged: isVisit
+                                      ? null
+                                      : (v) async {
+                                          await ref
+                                              .read(repoProvider)
+                                              .setSyncedSetting(
+                                                  'warnLowStock', v ? '1' : '0');
+                                          bump(ref);
+                                        },
                                 ),
-                                value: (st['warnLowStock'] ?? '1') == '1',
-                                onChanged: (v) async {
-                                  await ref.read(repoProvider).setSyncedSetting(
-                                      'warnLowStock', v ? '1' : '0');
-                                  bump(ref);
-                                },
-                              ),
-                              SwitchListTile(
-                                contentPadding: EdgeInsets.zero,
-                                secondary:
-                                    const Icon(Icons.trending_down_rounded),
-                                title: const Text(
-                                    'السماح بالبيع عند نفاد الرصيد الدفتري'),
-                                subtitle: const Text(
-                                  'تفعيل: يسمح ببيع صنف نفد رصيده (حركة سالبة مع '
-                                  'تنبيه). تعطيل: نقطة البيع تمنع الإضافة عند النفاد.',
+                                SwitchListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  secondary:
+                                      const Icon(Icons.trending_down_rounded),
+                                  title: const Text(
+                                      'السماح بالبيع عند نفاد الرصيد الدفتري'),
+                                  subtitle: const Text(
+                                    'تفعيل: يسمح ببيع صنف نفد رصيده (حركة سالبة مع '
+                                    'تنبيه). تعطيل: نقطة البيع تمنع الإضافة عند النفاد.',
+                                  ),
+                                  value:
+                                      (st['allowNegativeStock'] ?? '0') == '1',
+                                  onChanged: isVisit
+                                      ? null
+                                      : (v) async {
+                                          await ref
+                                              .read(repoProvider)
+                                              .setSyncedSetting(
+                                                  'allowNegativeStock', v ? '1' : '0');
+                                          bump(ref);
+                                        },
                                 ),
-                                value: (st['allowNegativeStock'] ?? '0') == '1',
-                                onChanged: (v) async {
-                                  await ref.read(repoProvider).setSyncedSetting(
-                                      'allowNegativeStock', v ? '1' : '0');
-                                  bump(ref);
-                                },
-                              ),
+                              ],
                               // القفل التاريخي للتدقيق: منع غير المدير من تعديل/حذف
                               // سجلات مالية أقدم من المدة المحددة (0 = معطل).
                               ListTile(
                                 contentPadding: EdgeInsets.zero,
+                                enabled: !isVisit,
                                 leading: const Icon(Icons.lock_clock_outlined),
                                 title:
                                     const Text('قفل السجلات المالية القديمة'),
@@ -652,24 +814,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                           'مقفلة ضد التعديل والحذف لغير المدير',
                                 ),
                                 trailing: const Icon(Icons.chevron_left),
-                                onTap: () async {
-                                  final v = await showQuickAmountPad(
-                                    context,
-                                    title: 'مدة القفل بالأيام (0 = تعطيل)',
-                                    initial: double.tryParse(
-                                        st['auditLockDays'] ?? '0'),
-                                    hint: 'مثال: 30',
-                                  );
-                                  if (v == null) return;
-                                  await ref.read(repoProvider).setSyncedSetting(
-                                      'auditLockDays',
-                                      '${v.toInt().clamp(0, 3650)}');
-                                  bump(ref);
-                                },
+                                onTap: isVisit
+                                    ? null
+                                    : () async {
+                                        final v = await showQuickAmountPad(
+                                          context,
+                                          title: 'مدة القفل بالأيام (0 = تعطيل)',
+                                          initial: double.tryParse(
+                                              st['auditLockDays'] ?? '0'),
+                                          hint: 'مثال: 30',
+                                        );
+                                        if (v == null) return;
+                                        await ref
+                                            .read(repoProvider)
+                                            .setSyncedSetting(
+                                                'auditLockDays',
+                                                '${v.toInt().clamp(0, 3650)}');
+                                        bump(ref);
+                                      },
                               ),
                               const Divider(height: 1),
                               ListTile(
                                 contentPadding: EdgeInsets.zero,
+                                enabled: !isVisit,
                                 leading: const Icon(Icons.pin_outlined),
                                 title: const Text('رمز مشرف نقطة البيع (POS Master PIN)'),
                                 subtitle: Text(
@@ -678,86 +845,88 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       : 'مُعيّن ومحفوظ بأمان (أرقام سرية للمشرف)',
                                 ),
                                 trailing: const Icon(Icons.chevron_left),
-                                onTap: () async {
-                                  final repo = ref.read(repoProvider);
-                                  if (!await repo.isWorkspaceOwner()) {
-                                    if (!context.mounted) return;
-                                    showSnack(
-                                      context,
-                                      'تعيين رمز مشرف نقطة البيع متاح لمالك المنشأة فقط',
-                                      error: true,
-                                    );
-                                    return;
-                                  }
-                                  if (!context.mounted) return;
-                                  final hasExistingPin =
-                                      (st['pos.master_pin'] ?? '').trim().isNotEmpty;
-                                  final ctrl = TextEditingController();
-                                  final saved = await showDialog<String>(
-                                    context: context,
-                                    builder: (ctx) => AlertDialog(
-                                      title: const Text('رمز مشرف نقطة البيع (PIN)'),
-                                      content: TextField(
-                                        controller: ctrl,
-                                        obscureText: true,
-                                        keyboardType: TextInputType.number,
-                                        maxLength: 8,
-                                        autofocus: true,
-                                        decoration: InputDecoration(
-                                          labelText: hasExistingPin
-                                              ? 'رمز سري جديد (4–8 أرقام)'
-                                              : 'الرمز السري الجديد (4 أرقام على الأقل)',
-                                          hintText: hasExistingPin
-                                              ? 'محفوظ ومشفّر — أدخل رمزاً جديداً للتغيير'
-                                              : null,
-                                          border: const OutlineInputBorder(),
-                                        ),
-                                      ),
-                                      actions: [
-                                        TextButton(
-                                          onPressed: () => Navigator.pop(ctx),
-                                          child: const Text('إلغاء'),
-                                        ),
-                                        if (hasExistingPin)
-                                          TextButton(
-                                            onPressed: () => Navigator.pop(ctx, ''),
-                                            style: TextButton.styleFrom(
-                                              foregroundColor: Colors.redAccent,
+                                onTap: isVisit
+                                    ? null
+                                    : () async {
+                                        final repo = ref.read(repoProvider);
+                                        if (!await repo.isWorkspaceOwner()) {
+                                          if (!context.mounted) return;
+                                          showSnack(
+                                            context,
+                                            'تعيين رمز مشرف نقطة البيع متاح لمالك المنشأة فقط',
+                                            error: true,
+                                          );
+                                          return;
+                                        }
+                                        if (!context.mounted) return;
+                                        final hasExistingPin =
+                                            (st['pos.master_pin'] ?? '').trim().isNotEmpty;
+                                        final ctrl = TextEditingController();
+                                        final saved = await showDialog<String>(
+                                          context: context,
+                                          builder: (ctx) => AlertDialog(
+                                            title: const Text('رمز مشرف نقطة البيع (PIN)'),
+                                            content: TextField(
+                                              controller: ctrl,
+                                              obscureText: true,
+                                              keyboardType: TextInputType.number,
+                                              maxLength: 8,
+                                              autofocus: true,
+                                              decoration: InputDecoration(
+                                                labelText: hasExistingPin
+                                                    ? 'رمز سري جديد (4–8 أرقام)'
+                                                    : 'الرمز السري الجديد (4 أرقام على الأقل)',
+                                                hintText: hasExistingPin
+                                                    ? 'محفوظ ومشفّر — أدخل رمزاً جديداً للتغيير'
+                                                    : null,
+                                                border: const OutlineInputBorder(),
+                                              ),
                                             ),
-                                            child: const Text('إيقاف الرمز'),
+                                            actions: [
+                                              TextButton(
+                                                onPressed: () => Navigator.pop(ctx),
+                                                child: const Text('إلغاء'),
+                                              ),
+                                              if (hasExistingPin)
+                                                TextButton(
+                                                  onPressed: () => Navigator.pop(ctx, ''),
+                                                  style: TextButton.styleFrom(
+                                                    foregroundColor: Colors.redAccent,
+                                                  ),
+                                                  child: const Text('إيقاف الرمز'),
+                                                ),
+                                              FilledButton(
+                                                onPressed: () {
+                                                  final val = ctrl.text.trim();
+                                                  if (val.length < 4) {
+                                                    showSnack(
+                                                      ctx,
+                                                      'يجب أن يتكون الرمز من 4 أرقام على الأقل',
+                                                      error: true,
+                                                    );
+                                                    return;
+                                                  }
+                                                  Navigator.pop(ctx, val);
+                                                },
+                                                child: const Text('حفظ'),
+                                              ),
+                                            ],
                                           ),
-                                        FilledButton(
-                                          onPressed: () {
-                                            final val = ctrl.text.trim();
-                                            if (val.length < 4) {
-                                              showSnack(
-                                                ctx,
-                                                'يجب أن يتكون الرمز من 4 أرقام على الأقل',
-                                                error: true,
-                                              );
-                                              return;
-                                            }
-                                            Navigator.pop(ctx, val);
-                                          },
-                                          child: const Text('حفظ'),
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                  ctrl.dispose();
-                                  if (saved != null) {
-                                    await repo.setPosMasterPin(saved);
-                                    bump(ref);
-                                    if (context.mounted) {
-                                      showSnack(
-                                        context,
-                                        saved.isEmpty
-                                            ? 'تم إيقاف رمز مشرف نقطة البيع'
-                                            : 'تم تحديث رمز مشرف نقطة البيع وتشفيره بنجاح ✅',
-                                      );
-                                    }
-                                  }
-                                },
+                                        );
+                                        ctrl.dispose();
+                                        if (saved != null) {
+                                          await repo.setPosMasterPin(saved);
+                                          bump(ref);
+                                          if (context.mounted) {
+                                            showSnack(
+                                              context,
+                                              saved.isEmpty
+                                                  ? 'تم إيقاف رمز مشرف نقطة البيع'
+                                                  : 'تم تحديث رمز مشرف نقطة البيع وتشفيره بنجاح ✅',
+                                            );
+                                          }
+                                        }
+                                      },
                               ),
                             ],
                           ),
@@ -780,7 +949,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 ),
                                 value: _bioSupported &&
                                     (st['biometric'] ?? '0') == '1',
-                                onChanged: !_bioSupported
+                                onChanged: (!_bioSupported || isVisit)
                                     ? null
                                     : (v) async {
                                         if (v) {
@@ -810,13 +979,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 subtitle:
                                     const Text('يُطلب التحقق بعد كل تصغير'),
                                 value: (st['autoLock'] ?? '0') == '1',
-                                onChanged: (st['biometric'] ?? '0') != '1'
+                                onChanged: (isVisit || (st['biometric'] ?? '0') != '1')
                                     ? null
                                     : (v) async {
                                         await ref.read(repoProvider).setSetting(
                                             'autoLock', v ? '1' : '0');
                                         bump(ref);
                                       },
+                              ),
+                              const Divider(height: 1),
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                enabled: !isVisit,
+                                leading: const Icon(Icons.password_rounded, color: Color(0xFF0284C7)),
+                                title: const Text('تغيير كلمة مرور الحساب', style: TextStyle(fontWeight: FontWeight.w700)),
+                                subtitle: const Text('تحديث كلمة المرور لحسابك في السحابة والقاعدة المحلية'),
+                                trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
+                                onTap: isVisit
+                                    ? null
+                                    : () => _showChangePasswordDialog(context),
                               ),
                             ],
                           ),
@@ -891,6 +1072,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               color: const Color(0xFFB45309)
                                   .withValues(alpha: .08),
                               child: ListTile(
+                                enabled: !isVisit,
                                 leading: const Icon(
                                     Icons.assignment_return_outlined,
                                     color: Color(0xFFB45309)),
@@ -905,12 +1087,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       fontSize: 11.5, height: 1.5),
                                 ),
                                 trailing: const Icon(Icons.chevron_left),
-                                onTap: () =>
-                                    _handbackOwnership(context, prevName),
+                                onTap: isVisit
+                                    ? null
+                                    : () => _handbackOwnership(context, prevName),
                               ),
                             ),
                             const SizedBox(height: 12),
                           ],
+                          const _Collapsible(
+                            title: 'إشعارات المبيعات والورديات وجاهزية الخلفية',
+                            icon: Icons.notifications_active_outlined,
+                            color: Color(0xFF0284C7),
+                            children: [_DailyAndShiftNotificationsSection()],
+                          ),
+                          const SizedBox(height: 18),
                           // (الزر العائم) أندرويد فقط: فقاعة الاستعلام والبيع
                           // السريع فوق التطبيقات الأخرى + بلاطة الستارة.
                           if (PlatformInfo.isAndroid) ...[
@@ -961,6 +1151,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               children: [
                                 Card(
                                   child: ListTile(
+                                    enabled: !isVisit,
                                     leading: const Icon(
                                       Icons.fact_check_outlined,
                                       color: Color(0xFF0284C7),
@@ -972,8 +1163,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                           fontSize: 11.5, height: 1.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_left),
-                                    onTap: () =>
-                                        showLogoutRequestsSheet(ref),
+                                    onTap: isVisit
+                                        ? null
+                                        : () => showLogoutRequestsSheet(ref),
                                   ),
                                 ),
                                 if (wsOwner) ...[
@@ -994,14 +1186,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       value: (st['notify.ownerAllPeerOps'] ??
                                               '1') ==
                                           '1',
-                                      onChanged: (v) async {
-                                        await ref
-                                            .read(repoProvider)
-                                            .setSetting(
-                                                'notify.ownerAllPeerOps',
-                                                v ? '1' : '0');
-                                        bump(ref);
-                                      },
+                                      onChanged: isVisit
+                                          ? null
+                                          : (v) async {
+                                              await ref
+                                                  .read(repoProvider)
+                                                  .setSetting(
+                                                      'notify.ownerAllPeerOps',
+                                                      v ? '1' : '0');
+                                              bump(ref);
+                                            },
                                     ),
                                   ),
                                 ],
@@ -1119,6 +1313,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               children: [
                                 Card(
                                   child: ListTile(
+                                    enabled: !isVisit,
                                     leading: const Icon(
                                       Icons.cloud_upload_rounded,
                                       color: Color(0xFF0284C7),
@@ -1133,13 +1328,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                           fontSize: 11.5, height: 1.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_left),
-                                    onTap: () =>
-                                        showAccountProfileDialog(context, ref),
+                                    onTap: isVisit
+                                        ? null
+                                        : () => showAccountProfileDialog(
+                                            context, ref),
                                   ),
                                 ),
                                 const SizedBox(height: 8),
                                 Card(
                                   child: ListTile(
+                                    enabled: !isVisit,
                                     leading: const Icon(
                                         Icons.group_add_outlined,
                                         color: Color(0xFF7C3AED)),
@@ -1152,8 +1350,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                           fontSize: 11.5, height: 1.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_left),
-                                    onTap: () =>
-                                        startJoinApprovalFlow(context, ref),
+                                    onTap: isVisit
+                                        ? null
+                                        : () => startJoinApprovalFlow(
+                                            context, ref),
                                   ),
                                 ),
                               ],
@@ -1171,6 +1371,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               children: [
                                 ListTile(
                                   contentPadding: EdgeInsets.zero,
+                                  enabled: !isVisit,
                                   leading: const Icon(Icons.logout,
                                       color: Color(0xFFEA580C)),
                                   title: const Text('طلب مغادرة المجموعة'),
@@ -1181,7 +1382,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                         TextStyle(fontSize: 11.5, height: 1.5),
                                   ),
                                   trailing: const Icon(Icons.chevron_left),
-                                  onTap: () => _requestLeaveGroup(context),
+                                  onTap: isVisit
+                                      ? null
+                                      : () => _requestLeaveGroup(context),
                                 ),
                               ],
                             ),
@@ -1200,6 +1403,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 children: [
                                   ListTile(
                                     contentPadding: EdgeInsets.zero,
+                                    enabled: !isVisit,
                                     leading: const Icon(Icons.workspace_premium,
                                         color: Color(0xFF7C3AED)),
                                     title:
@@ -1212,7 +1416,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                           fontSize: 11.5, height: 1.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_left),
-                                    onTap: () => _creatorRecover(context),
+                                    onTap: isVisit
+                                        ? null
+                                        : () => _creatorRecover(context),
                                   ),
                                 ],
                               ),
@@ -1232,6 +1438,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 children: [
                                   ListTile(
                                     contentPadding: EdgeInsets.zero,
+                                    enabled: !isVisit,
                                     leading: const Icon(
                                         Icons.admin_panel_settings_outlined,
                                         color: Color(0xFFB45309)),
@@ -1244,7 +1451,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                           fontSize: 11.5, height: 1.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_left),
-                                    onTap: () => _reclaimOwnership(context),
+                                    onTap: isVisit
+                                        ? null
+                                        : () => _reclaimOwnership(context),
                                   ),
                                 ],
                               ),
@@ -1252,8 +1461,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           ],
                           // (PR-2) صيانة المخزون — للمالك/المدير أو الوضع
                           // المستقل: إعادة مطابقة الأرصدة من السجل التاريخي
-                          // ودفع التصحيحات للسحابة فوراً.
-                          if (canEditOrg) ...[
+                          // ودفع التصحيحات للسحابة فوراً (مخفي لنشاط المطاعم).
+                          if (canEditOrg && !isRestaurant) ...[
                             const SizedBox(height: 18),
                             const _Collapsible(
                               title: 'صيانة المخزون',
@@ -1300,9 +1509,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ];
         return Stack(
           children: [
-            _SettingsHome(pages: pageBodies, onSave: _saveAll, saving: _saving),
+            _SettingsHome(
+              pages: pageBodies,
+              onSave: isVisit ? null : _saveAll,
+              saving: _saving,
+            ),
               // شريط حفظ عائم يظهر فور أي تعديل غير محفوظ.
-              if (_dirty)
+              if (_dirty && !isVisit)
                 Positioned(
                   left: 12,
                   right: 12,
@@ -1371,6 +1584,378 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           : children,
     );
   }
+
+  Future<void> _showChangePasswordDialog(BuildContext context) async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لتغيير كلمة المرور', error: true);
+      return;
+    }
+    final currentCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    bool obscureCurrent = true;
+    bool obscureNew = true;
+    bool obscureConfirm = true;
+    bool saving = false;
+    String? errMsg;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDState) => AlertDialog(
+          titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+          contentPadding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+          title: const Row(
+            children: [
+              Icon(Icons.lock_reset_rounded, color: Color(0xFF0284C7), size: 22),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'تغيير كلمة مرور الحساب',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 340,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'أدخل كلمة المرور الحالية لتأكيد هويتك، ثم حدد كلمة المرور الجديدة.',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: Colors.black54,
+                      height: 1.45,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: currentCtrl,
+                    obscureText: obscureCurrent,
+                    enabled: !saving,
+                    textDirection: TextDirection.ltr,
+                    decoration: InputDecoration(
+                      labelText: 'كلمة المرور الحالية *',
+                      prefixIcon:
+                          const Icon(Icons.lock_outline_rounded, size: 19),
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          obscureCurrent
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                          size: 19,
+                        ),
+                        onPressed: () =>
+                            setDState(() => obscureCurrent = !obscureCurrent),
+                      ),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: newCtrl,
+                    obscureText: obscureNew,
+                    enabled: !saving,
+                    textDirection: TextDirection.ltr,
+                    decoration: InputDecoration(
+                      labelText: 'كلمة المرور الجديدة *',
+                      hintText: '6 أحرف على الأقل',
+                      prefixIcon: const Icon(Icons.key_rounded, size: 19),
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          obscureNew
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                          size: 19,
+                        ),
+                        onPressed: () =>
+                            setDState(() => obscureNew = !obscureNew),
+                      ),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: confirmCtrl,
+                    obscureText: obscureConfirm,
+                    enabled: !saving,
+                    textDirection: TextDirection.ltr,
+                    decoration: InputDecoration(
+                      labelText: 'تأكيد كلمة المرور الجديدة *',
+                      prefixIcon:
+                          const Icon(Icons.verified_user_outlined, size: 19),
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          obscureConfirm
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                          size: 19,
+                        ),
+                        onPressed: () =>
+                            setDState(() => obscureConfirm = !obscureConfirm),
+                      ),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  if (errMsg != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      errMsg!,
+                      style: const TextStyle(
+                        color: Color(0xFFDC2626),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(ctx),
+              child: const Text('إلغاء'),
+            ),
+            FilledButton.icon(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final cur = currentCtrl.text.trim();
+                      final p1 = newCtrl.text.trim();
+                      final p2 = confirmCtrl.text.trim();
+                      if (cur.isEmpty) {
+                        setDState(
+                            () => errMsg = 'يرجى إدخال كلمة المرور الحالية.');
+                        return;
+                      }
+                      if (p1.length < 6) {
+                        setDState(() => errMsg =
+                            'كلمة المرور الجديدة يجب ألا تقل عن 6 أحرف.');
+                        return;
+                      }
+                      if (p1 == cur) {
+                        setDState(() => errMsg =
+                            'كلمة المرور الجديدة يجب أن تختلف عن كلمة المرور الحالية.');
+                        return;
+                      }
+                      if (p1 != p2) {
+                        setDState(
+                            () => errMsg = 'كلمتا المرور الجديدتان غير متطابقتين.');
+                        return;
+                      }
+                      setDState(() {
+                        saving = true;
+                        errMsg = null;
+                      });
+
+                      try {
+                        final repo = ref.read(repoProvider);
+                        final st = await repo.settings();
+                        final wsId = (st['cloudWorkspaceId'] ??
+                                st['workspaceId'] ??
+                                repo.requireWorkspaceId)
+                            .trim();
+                        final localHashes = <String>[
+                          (st['password_hash'] ?? '').trim(),
+                          (st['account.passwordHash'] ?? '').trim(),
+                        ].where((h) => h.isNotEmpty).toList();
+                        final cloudUrl =
+                            effectiveBackendUrl(st['cloudBackendUrl']);
+                        final email = (st['account.email'] ??
+                                st['email'] ??
+                                st['managerEmail'] ??
+                                '')
+                            .trim()
+                            .toLowerCase();
+                        final phone =
+                            (st['account.phone'] ?? st['phone'] ?? '').trim();
+                        final emailOrPhone =
+                            email.isNotEmpty ? email : phone;
+
+                        var valid = false;
+                        bool? localWsCheck;
+                        for (final h in localHashes) {
+                          if (Security.verify(cur, h)) {
+                            valid = true;
+                            break;
+                          }
+                        }
+                        if (!valid && wsId.isNotEmpty && wsId != 'default') {
+                          localWsCheck = await AccountWorkspace
+                              .verifyLocalWorkspacePassword(wsId, cur);
+                          if (localWsCheck == true) {
+                            valid = true;
+                          }
+                        }
+                        if (!valid) {
+                          try {
+                            final me = await repo.currentUser();
+                            if (me != null &&
+                                me.password.trim().isNotEmpty &&
+                                Security.verify(cur, me.password.trim())) {
+                              valid = true;
+                            }
+                          } catch (_) {}
+                        }
+
+                        if (!valid &&
+                            cloudUrl.isNotEmpty &&
+                            emailOrPhone.isNotEmpty) {
+                          final cloudCheck = await AccountWorkspace
+                              .verifyWorkspacePasswordInCloud(
+                            backendUrl: cloudUrl,
+                            emailOrPhone: emailOrPhone,
+                            password: cur,
+                          );
+                          if (cloudCheck != null) valid = true;
+                        }
+
+                        final authCandidates = <String>{
+                          if (email.contains('@')) email,
+                          if (phone.isNotEmpty)
+                            ...AccountWorkspace.phoneLoginEmailCandidates(phone),
+                        }.toList();
+                        var matchedAuthEmail =
+                            authCandidates.isNotEmpty ? authCandidates.first : '';
+                        if (authCandidates.isNotEmpty) {
+                          for (final candEmail in authCandidates) {
+                            try {
+                              await FirebaseAuthRest.signInWithEmailPassword(
+                                email: candEmail,
+                                password: cur,
+                              );
+                              valid = true;
+                              matchedAuthEmail = candEmail;
+                              break;
+                            } catch (_) {}
+                          }
+                        }
+
+                        // إذا لم يكن هناك أي كلمة مرور مضبوطة لا محلياً ولا سحابياً (حساب محلي بكر)
+                        if (!valid &&
+                            localHashes.isEmpty &&
+                            localWsCheck == null &&
+                            cloudUrl.isEmpty) {
+                          valid = true;
+                        }
+
+                        if (!valid) {
+                          setDState(() {
+                            saving = false;
+                            errMsg =
+                                'كلمة المرور الحالية غير صحيحة. يرجى التأكد وإعادة المحاولة.';
+                          });
+                          Sfx.error();
+                          return;
+                        }
+
+                        final newHash = Security.hash(p1);
+                        await repo.setSetting('password_hash', newHash);
+                        await repo.setSetting('account.passwordHash', newHash);
+                        if (wsId.isNotEmpty && wsId != 'default') {
+                          await AccountWorkspace
+                              .updateLocalWorkspacePasswordCache(
+                            workspaceId: wsId,
+                            newHash: newHash,
+                            repo: repo,
+                          );
+                        }
+
+                        var authUpdated = false;
+                        if (matchedAuthEmail.isNotEmpty ||
+                            FirebaseAuthRest.activeAccount?.idToken.isNotEmpty ==
+                                true) {
+                          authUpdated =
+                              await FirebaseAuthRest.updateAccountPassword(
+                            newPassword: p1,
+                            email: matchedAuthEmail,
+                            currentPassword: cur,
+                            repo: repo,
+                          );
+                        }
+
+                        var cloudUpdated = true;
+                        if (cloudUrl.isNotEmpty &&
+                            wsId.isNotEmpty &&
+                            wsId != 'default') {
+                          cloudUpdated =
+                              await AccountWorkspace.applyRecoveredPassword(
+                            backendUrl: cloudUrl,
+                            workspaceId: wsId,
+                            newPassword: p1,
+                            phone: phone,
+                            email: email,
+                            repo: repo,
+                          );
+                        }
+
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (cloudUpdated && authUpdated) {
+                          Sfx.success();
+                          if (context.mounted) {
+                            showSnack(
+                              context,
+                              'تم تغيير كلمة المرور ومزامنتها محلياً وسحابياً ✓',
+                            );
+                          }
+                        } else {
+                          Sfx.warning();
+                          final authErr =
+                              FirebaseAuthRest.lastPasswordUpdateError ?? '';
+                          final cloudErr = AccountWorkspace.lastApplyErrorCode;
+                          final notes = <String>[
+                            if (!cloudUpdated)
+                              'تعذّر تحديث السحابة ($cloudErr)',
+                            if (!authUpdated && authErr.isNotEmpty)
+                              'تم التحديث محلياً وسحابياً ولكن تعذّر تحديث مصادقة البريد ($authErr) — سيبقى الدخول بكلمة المرور الجديدة متاحاً عبر تحقق المنشأة السحابي',
+                          ];
+                          if (context.mounted) {
+                            showSnack(
+                              context,
+                              notes.isNotEmpty
+                                  ? notes.join(' · ')
+                                  : 'تم الحفظ محلياً مع تنبيه جزئي في المزامنة السحابية',
+                              error: !cloudUpdated,
+                            );
+                          }
+                        }
+                      } catch (e) {
+                        setDState(() {
+                          saving = false;
+                          errMsg = 'حدث خطأ أثناء تغيير كلمة المرور: $e';
+                        });
+                        Sfx.error();
+                      }
+                    },
+              icon: saving
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.check_circle_outline, size: 16),
+              label: Text(saving ? 'جارٍ الحفظ...' : 'حفظ التغييرات'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      currentCtrl.dispose();
+      newCtrl.dispose();
+      confirmCtrl.dispose();
+    });
+  }
 }
 
 /// (3.98.34) الشاشة الرئيسية للإعدادات: قائمة بطاقات عمودية، كل بطاقة
@@ -1423,7 +2008,7 @@ class _SettingsHome extends ConsumerWidget {
     ),
     (
       'النظام والمزامنة',
-      'المزامنة وربط الأجهزة والاشتراك والدعم والتحديث',
+      'الإشعارات اليومية والورديات والمزامنة وربط الأجهزة والتحديث',
       Icons.hub_outlined,
       Color(0xFFEA580C),
       3,
@@ -1702,6 +2287,10 @@ class _GroupWipeTileState extends ConsumerState<_GroupWipeTile> {
   }
 
   Future<void> _wipe() async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لإجراء التهيئة', error: true);
+      return;
+    }
     // 1) تأكيد نصي واضح.
     final sure = await confirmDialog(
       context,
@@ -1764,6 +2353,7 @@ class _GroupWipeTileState extends ConsumerState<_GroupWipeTile> {
 
   @override
   Widget build(BuildContext context) {
+    final isVisit = ref.watch(isVisitModeProvider);
     final locked = _lockedUntil != null;
     final lockLabel = locked
         ? 'مقفل حتى ${_lockedUntil!.toIso8601String().substring(0, 10)} — '
@@ -1771,7 +2361,7 @@ class _GroupWipeTileState extends ConsumerState<_GroupWipeTile> {
         : 'يتطلب بصمة أو رمز قفل الشاشة للتنفيذ';
     return Card(
       child: ListTile(
-        enabled: !locked && !_busy,
+        enabled: !locked && !_busy && !isVisit,
         leading: _busy
             ? const SizedBox(
                 width: 24,
@@ -1780,14 +2370,14 @@ class _GroupWipeTileState extends ConsumerState<_GroupWipeTile> {
               )
             : Icon(
                 locked ? Icons.lock_clock : Icons.delete_forever,
-                color: locked ? AppColors.text3Of(context) : Colors.red,
+                color: (locked || isVisit) ? AppColors.text3Of(context) : Colors.red,
               ),
         title: Text(
           'حذف كامل البيانات وتهيئة المجموعة من الصفر',
           style: TextStyle(
             fontSize: 13.5,
             fontWeight: FontWeight.w800,
-            color: locked ? AppColors.text3Of(context) : Colors.red,
+            color: (locked || isVisit) ? AppColors.text3Of(context) : Colors.red,
           ),
         ),
         subtitle: Text(
@@ -1795,7 +2385,7 @@ class _GroupWipeTileState extends ConsumerState<_GroupWipeTile> {
           'والصلاحيات.\n$lockLabel',
           style: const TextStyle(fontSize: 11.5, height: 1.5),
         ),
-        onTap: locked || _busy ? null : _wipe,
+        onTap: (locked || _busy || isVisit) ? null : _wipe,
       ),
     );
   }
@@ -1817,6 +2407,10 @@ class _FactoryResetTileState extends ConsumerState<_FactoryResetTile> {
   bool _busy = false;
 
   Future<void> _reset() async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لإعادة الضبط', error: true);
+      return;
+    }
     // 1) تأكيد صريح بالنص المطلوب.
     final sure = await showDialog<bool>(
       context: context,
@@ -1879,6 +2473,7 @@ class _FactoryResetTileState extends ConsumerState<_FactoryResetTile> {
 
   @override
   Widget build(BuildContext context) {
+    final isVisit = ref.watch(isVisitModeProvider);
     return Card(
       color: Colors.red.withValues(alpha: .05),
       shape: RoundedRectangleBorder(
@@ -1886,7 +2481,7 @@ class _FactoryResetTileState extends ConsumerState<_FactoryResetTile> {
         side: BorderSide(color: Colors.red.withValues(alpha: .35)),
       ),
       child: ListTile(
-        enabled: !_busy,
+        enabled: !_busy && !isVisit,
         leading: _busy
             ? const SizedBox(
                 width: 24,
@@ -1908,7 +2503,7 @@ class _FactoryResetTileState extends ConsumerState<_FactoryResetTile> {
           'القديمة يدوياً.',
           style: TextStyle(fontSize: 11.5, height: 1.5),
         ),
-        onTap: _busy ? null : _reset,
+        onTap: (_busy || isVisit) ? null : _reset,
       ),
     );
   }
@@ -1931,6 +2526,10 @@ class _DissolveGroupTileState extends ConsumerState<_DissolveGroupTile> {
   bool _busy = false;
 
   Future<void> _dissolve() async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لحل المجموعة', error: true);
+      return;
+    }
     final repo = ref.read(repoProvider);
     final engine = ref.read(syncEngineProvider);
     // عدد الأجهزة المرتبطة (غير جهازنا) لعرضه في التأكيد.
@@ -2027,6 +2626,7 @@ class _DissolveGroupTileState extends ConsumerState<_DissolveGroupTile> {
 
   @override
   Widget build(BuildContext context) {
+    final isVisit = ref.watch(isVisitModeProvider);
     return Card(
       color: Colors.red.withValues(alpha: .05),
       shape: RoundedRectangleBorder(
@@ -2034,7 +2634,7 @@ class _DissolveGroupTileState extends ConsumerState<_DissolveGroupTile> {
         side: BorderSide(color: Colors.red.withValues(alpha: .35)),
       ),
       child: ListTile(
-        enabled: !_busy,
+        enabled: !_busy && !isVisit,
         leading: _busy
             ? const SizedBox(
                 width: 24,
@@ -2056,7 +2656,7 @@ class _DissolveGroupTileState extends ConsumerState<_DissolveGroupTile> {
           'مع الاحتفاظ بدفاترك — لإعادة الربط من الصفر.',
           style: TextStyle(fontSize: 11.5, height: 1.5),
         ),
-        onTap: _busy ? null : _dissolve,
+        onTap: (_busy || isVisit) ? null : _dissolve,
       ),
     );
   }
@@ -2078,6 +2678,10 @@ class _DeleteAccountTileState extends ConsumerState<_DeleteAccountTile> {
   bool _busy = false;
 
   Future<void> _delete() async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لحذف الحساب', error: true);
+      return;
+    }
     final sure = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -2169,6 +2773,7 @@ class _DeleteAccountTileState extends ConsumerState<_DeleteAccountTile> {
 
   @override
   Widget build(BuildContext context) {
+    final isVisit = ref.watch(isVisitModeProvider);
     return Card(
       color: Colors.red.withValues(alpha: .05),
       shape: RoundedRectangleBorder(
@@ -2176,7 +2781,7 @@ class _DeleteAccountTileState extends ConsumerState<_DeleteAccountTile> {
         side: BorderSide(color: Colors.red.withValues(alpha: .35)),
       ),
       child: ListTile(
-        enabled: !_busy,
+        enabled: !_busy && !isVisit,
         leading: _busy
             ? const SizedBox(
                 width: 22,
@@ -2192,7 +2797,7 @@ class _DeleteAccountTileState extends ConsumerState<_DeleteAccountTile> {
           style: TextStyle(fontSize: 11.5, height: 1.5),
         ),
         trailing: const Icon(Icons.chevron_left),
-        onTap: _busy ? null : _delete,
+        onTap: (_busy || isVisit) ? null : _delete,
       ),
     );
   }
@@ -2253,10 +2858,21 @@ class _AutoBackupControlsState extends ConsumerState<_AutoBackupControls> {
     });
   }
 
-  Future<void> _set(String key, String value) =>
-      ref.read(repoProvider).setSetting(key, value);
+  Future<void> _set(String key, String value) async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      if (mounted) {
+        showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لتعديل الجدولة', error: true);
+      }
+      return;
+    }
+    await ref.read(repoProvider).setSetting(key, value);
+  }
 
   Future<void> _runNow() async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة للنسخ الاحتياطي', error: true);
+      return;
+    }
     setState(() => _busy = true);
     try {
       await AutoBackupService.runScheduled(ref.read(repoProvider));
@@ -2271,6 +2887,7 @@ class _AutoBackupControlsState extends ConsumerState<_AutoBackupControls> {
   @override
   Widget build(BuildContext context) {
     if (!_loaded) return const SizedBox(height: 40);
+    final isVisit = ref.watch(isVisitModeProvider);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2283,22 +2900,27 @@ class _AutoBackupControlsState extends ConsumerState<_AutoBackupControls> {
             DropdownMenuItem(value: 'every2h', child: Text('كل ساعتين')),
             DropdownMenuItem(value: 'daily', child: Text('يومياً في وقت محدد')),
           ],
-          onChanged: (v) {
-            if (v == null) return;
-            setState(() => _mode = v);
-            _set(AutoBackupService.kModeKey, v);
-          },
+          onChanged: isVisit
+              ? null
+              : (v) {
+                  if (v == null) return;
+                  setState(() => _mode = v);
+                  _set(AutoBackupService.kModeKey, v);
+                },
         ),
         if (_mode == 'daily') ...[
           const SizedBox(height: 10),
           TextField(
             controller: _timeCtl,
+            enabled: !isVisit,
             decoration: const InputDecoration(
               labelText: 'الوقت يومياً (HH:MM — 24 ساعة)',
               isDense: true,
             ),
             keyboardType: TextInputType.datetime,
-            onSubmitted: (v) => _set(AutoBackupService.kTimeKey, v.trim()),
+            onSubmitted: isVisit
+                ? null
+                : (v) => _set(AutoBackupService.kTimeKey, v.trim()),
           ),
         ],
         SwitchListTile(
@@ -2310,14 +2932,16 @@ class _AutoBackupControlsState extends ConsumerState<_AutoBackupControls> {
             style: TextStyle(fontSize: 11),
           ),
           value: _drive,
-          onChanged: (v) {
-            setState(() => _drive = v);
-            _set(AutoBackupService.kDriveKey, v ? '1' : '0');
-          },
+          onChanged: isVisit
+              ? null
+              : (v) {
+                  setState(() => _drive = v);
+                  _set(AutoBackupService.kDriveKey, v ? '1' : '0');
+                },
         ),
         const SizedBox(height: 4),
         FilledButton.icon(
-          onPressed: _busy ? null : _runNow,
+          onPressed: (_busy || isVisit) ? null : _runNow,
           icon: _busy
               ? const SizedBox(
                   width: 14,
@@ -2628,6 +3252,10 @@ class _InventoryMaintenanceCard extends ConsumerWidget {
   const _InventoryMaintenanceCard();
 
   Future<void> _run(BuildContext context, WidgetRef ref) async {
+    if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
+      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لصيانة المخزون', error: true);
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -2670,8 +3298,10 @@ class _InventoryMaintenanceCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final isVisit = ref.watch(isVisitModeProvider);
     return Card(
       child: ListTile(
+        enabled: !isVisit,
         leading: const Icon(Icons.fact_check_outlined,
             color: Color(0xFF0284C7)),
         title: const Text('إعادة مطابقة المخزون'),
@@ -2682,7 +3312,369 @@ class _InventoryMaintenanceCard extends ConsumerWidget {
           style: TextStyle(fontSize: 11.5, height: 1.5),
         ),
         trailing: const Icon(Icons.chevron_left),
-        onTap: () => _run(context, ref),
+        onTap: isVisit ? null : () => _run(context, ref),
+      ),
+    );
+  }
+}
+
+/// قسم إعدادات إشعارات المبيعات اليومية والورديات وجاهزية العمل في الخلفية.
+class _DailyAndShiftNotificationsSection extends ConsumerStatefulWidget {
+  const _DailyAndShiftNotificationsSection();
+
+  @override
+  ConsumerState<_DailyAndShiftNotificationsSection> createState() =>
+      _DailyAndShiftNotificationsSectionState();
+}
+
+class _DailyAndShiftNotificationsSectionState
+    extends ConsumerState<_DailyAndShiftNotificationsSection> {
+  bool _notifPerm = true;
+  bool _batteryExempt = true;
+  bool _exactAlarmOk = true;
+  bool _checkingOs = false;
+  bool _testingNow = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshOsReadiness();
+  }
+
+  Future<void> _refreshOsReadiness() async {
+    if (!PlatformInfo.isAndroid) return;
+    if (mounted) setState(() => _checkingOs = true);
+    try {
+      final hasN = await NexKeepAlive.hasPermission(NexKeepAlive.permNotifications);
+      final batt = await NexKeepAlive.isBatteryExempt();
+      final exact = await NexKeepAlive.canScheduleExactAlarms();
+      if (mounted) {
+        setState(() {
+          _notifPerm = hasN;
+          _batteryExempt = batt;
+          _exactAlarmOk = exact;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _checkingOs = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cfgAsync = ref.watch(dailyNotifyConfigProvider);
+    final cfg = cfgAsync.valueOrNull ?? const DailyNotifyConfig();
+    final repo = ref.read(repoProvider);
+    final isVisit = ref.watch(isVisitModeProvider);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SwitchListTile(
+          key: const ValueKey('settings_daily_notify_switch'),
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.trending_up_rounded, color: Color(0xFF10B981)),
+          title: const Text('إشعار إجمالي المبيعات اليومية'),
+          subtitle: Text(
+            cfg.dailyEnabled
+                ? 'مفعّل — يُرسل ملخص المبيعات عند ${cfg.arabicDailyTimeLabel} بالتوقيت المحلي (لا يظهر إذا كانت المبيعات صفراً)'
+                : 'معطّل حالياً — لن يتم إرسال ملخص المبيعات اليومي',
+            style: const TextStyle(fontSize: 11.5, height: 1.45),
+          ),
+          value: cfg.dailyEnabled,
+          onChanged: isVisit
+              ? null
+              : (v) async {
+                  await DailyHarvestService.saveConfig(repo, dailyEnabled: v);
+                  await DailyHarvestService.syncNativeSchedule(repo);
+                  ref.invalidate(dailyNotifyConfigProvider);
+                  bump(ref);
+                  Sfx.tap();
+                },
+        ),
+        if (cfg.dailyEnabled) ...[
+          ListTile(
+            key: const ValueKey('settings_daily_notify_time_tile'),
+            contentPadding: EdgeInsets.zero,
+            enabled: !isVisit,
+            leading: const Icon(Icons.nightlight_round, color: Color(0xFF6366F1)),
+            title: const Text('وقت إشعار المبيعات اليومية'),
+            subtitle: Text(
+              'الموعد الحالي: ${cfg.arabicDailyTimeLabel} (${cfg.formattedDailyTime}) • '
+              'الافتراضي 12:00 منتصف الليل لإغلاق اليوم كاملاً دون تبكير.',
+              style: const TextStyle(fontSize: 11.5, height: 1.45),
+            ),
+            trailing: const Icon(Icons.chevron_left),
+            onTap: isVisit
+                ? null
+                : () async {
+                    final picked = await showTimePicker(
+                      context: context,
+                      initialTime: TimeOfDay(hour: cfg.hour, minute: cfg.minute),
+                    );
+                    if (picked == null) return;
+                    final formatted =
+                        '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+                    await DailyHarvestService.saveConfig(repo, dailyTime: formatted);
+                    await DailyHarvestService.syncNativeSchedule(repo);
+                    ref.invalidate(dailyNotifyConfigProvider);
+                    bump(ref);
+                    Sfx.success();
+                    if (context.mounted) {
+                      showSnack(
+                        context,
+                        'تم ضبط إشعار المبيعات اليومية عند ${DailyHarvestService.formatArabicClock(picked.hour, picked.minute)} ✅',
+                      );
+                    }
+                  },
+          ),
+          if (cfg.hour != 0 || cfg.minute != 0)
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                onPressed: isVisit
+                    ? null
+                    : () async {
+                        await DailyHarvestService.saveConfig(
+                          repo,
+                          dailyTime: DailyHarvestService.kDefaultDailyTime,
+                        );
+                        await DailyHarvestService.syncNativeSchedule(repo);
+                        ref.invalidate(dailyNotifyConfigProvider);
+                        bump(ref);
+                        Sfx.tap();
+                      },
+                icon: const Icon(Icons.restore_rounded, size: 17),
+                label: const Text('إعادة للوقت الافتراضي (12:00 منتصف الليل)'),
+              ),
+            ),
+        ],
+        const Divider(height: 1),
+        if (ref.watch(subscriptionProvider).valueOrNull?.isSubscribed == true) ...[
+          SwitchListTile(
+            key: const ValueKey('settings_shift_notify_switch'),
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.schedule_rounded, color: Color(0xFF0284C7)),
+            title: const Text('تنبيهات موعد انتهاء الدوام (إعداد ثانوي اختياري)'),
+            subtitle: const Text(
+              'الوضع الأساسي يعتمد إغلاق الوردية عند تسليمها أو تبديل المستخدم؛ فعّل هذا الخيار فقط للتذكير التلقائي عند وقت محدد.',
+              style: TextStyle(fontSize: 11.5, height: 1.45),
+            ),
+            value: cfg.shiftEnabled,
+            onChanged: isVisit
+                ? null
+                : (v) async {
+                    await DailyHarvestService.saveConfig(repo, shiftEnabled: v);
+                    await DailyHarvestService.syncNativeSchedule(repo);
+                    ref.invalidate(dailyNotifyConfigProvider);
+                    bump(ref);
+                    Sfx.tap();
+                  },
+          ),
+          if (cfg.shiftEnabled)
+            ListTile(
+              key: const ValueKey('settings_shift_default_end_tile'),
+              contentPadding: EdgeInsets.zero,
+              enabled: !isVisit,
+              leading: const Icon(Icons.access_time_filled_rounded, color: Color(0xFF0EA5E9)),
+              title: const Text('الوقت الاختياري لتنبيه نهاية الدوام'),
+              subtitle: Text(
+                'الموعد الاختياري: ${cfg.arabicShiftTimeLabel} (${cfg.formattedShiftDefaultTime}) '
+                '— ويمكن تخصيصه لكل مستخدم من شاشة المستخدمين.',
+                style: const TextStyle(fontSize: 11.5, height: 1.45),
+              ),
+              trailing: const Icon(Icons.chevron_left),
+              onTap: isVisit
+                  ? null
+                  : () async {
+                      final picked = await showTimePicker(
+                        context: context,
+                        initialTime: TimeOfDay(
+                          hour: cfg.shiftDefaultHour,
+                          minute: cfg.shiftDefaultMinute,
+                        ),
+                      );
+                      if (picked == null) return;
+                      final formatted =
+                          '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+                      await DailyHarvestService.saveConfig(
+                        repo,
+                        shiftDefaultEnd: formatted,
+                      );
+                      await DailyHarvestService.syncNativeSchedule(repo);
+                      ref.invalidate(dailyNotifyConfigProvider);
+                      bump(ref);
+                      Sfx.success();
+                    },
+            ),
+        ],
+        const SizedBox(height: 6),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: _testingNow
+                ? null
+                : () async {
+                    setState(() => _testingNow = true);
+                    try {
+                      final summary = await DailyHarvestService.checkAndNotify(
+                        repo,
+                        force: true,
+                      );
+                      if (!context.mounted) return;
+                      if (summary == null || !summary.shouldShow) {
+                        showSnack(
+                          context,
+                          'لا توجد مبيعات مسجلة لليوم بعد (أو لا توجد أصناف) — لن يظهر الإشعار عند تساوي الصفر.',
+                        );
+                      } else {
+                        ref.invalidate(notificationsProvider);
+                        ref.invalidate(unreadCountProvider);
+                        await DailyHarvestService.showHarvestDialog(context, summary);
+                      }
+                    } finally {
+                      if (mounted) setState(() => _testingNow = false);
+                    }
+                  },
+            icon: const Icon(Icons.notifications_none_rounded, size: 18),
+            label: Text(
+              _testingNow ? 'جارٍ التقييم…' : 'معاينة ملخص المبيعات اليومي الآن',
+            ),
+          ),
+        ),
+        if (PlatformInfo.isAndroid) ...[
+          const SizedBox(height: 14),
+          const Divider(height: 1),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              const Icon(Icons.verified_user_outlined,
+                  size: 18, color: Color(0xFF059669)),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'جاهزية وصول الإشعارات حتى عند إغلاق التطبيق',
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                ),
+              ),
+              IconButton(
+                tooltip: 'تحديث الحالة',
+                onPressed: _checkingOs ? null : _refreshOsReadiness,
+                icon: _checkingOs
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 18),
+              ),
+            ],
+          ),
+          _OsReadinessRow(
+            title: 'إذن إشعارات النظام',
+            granted: _notifPerm,
+            actionLabel: 'منح الإذن',
+            onAction: () async {
+              final granted = await NexKeepAlive.requestPermission(
+                NexKeepAlive.permNotifications,
+              );
+              if (!granted) {
+                await NexKeepAlive.openAppNotificationSettings();
+              }
+              await Future<void>.delayed(const Duration(milliseconds: 400));
+              await _refreshOsReadiness();
+            },
+          ),
+          _OsReadinessRow(
+            title: 'إعفاء تحسينات البطارية (توفير الطاقة)',
+            granted: _batteryExempt,
+            actionLabel: 'استثناء البطارية',
+            onAction: () async {
+              await NexKeepAlive.requestBatteryExempt();
+              await Future<void>.delayed(const Duration(milliseconds: 500));
+              await _refreshOsReadiness();
+            },
+          ),
+          _OsReadinessRow(
+            title: 'المنبّهات الدقيقة في الخلفية',
+            granted: _exactAlarmOk,
+            actionLabel: 'تفعيل من النظام',
+            onAction: () async {
+              await NexKeepAlive.openExactAlarmSettings();
+              await Future<void>.delayed(const Duration(milliseconds: 500));
+              await _refreshOsReadiness();
+            },
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'ملاحظة للأجهزة ذات إدارة الطاقة الصارمة (شاومي، هواوي، سامسونج، أوبو): تفعيل استثناء البطارية والسماح بالتشغيل التلقائي يضمن وصول إشعار منتصف الليل ونهاية الدوام حتى بعد إغلاق التطبيق.',
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.45,
+              color: AppColors.text3Of(context),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _OsReadinessRow extends StatelessWidget {
+  final String title;
+  final bool granted;
+  final String actionLabel;
+  final VoidCallback onAction;
+
+  const _OsReadinessRow({
+    required this.title,
+    required this.granted,
+    required this.actionLabel,
+    required this.onAction,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    const okColor = Color(0xFF059669);
+    const warnColor = Color(0xFFD97706);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Icon(
+            granted ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+            size: 18,
+            color: granted ? okColor : warnColor,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              title,
+              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+            ),
+          ),
+          if (granted)
+            const Text(
+              'مفعّل',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: okColor,
+              ),
+            )
+          else
+            TextButton(
+              onPressed: onAction,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+              ),
+              child: Text(
+                actionLabel,
+                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
+              ),
+            ),
+        ],
       ),
     );
   }

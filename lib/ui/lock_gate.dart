@@ -47,9 +47,10 @@ class _LockGateState extends ConsumerState<LockGate>
   Future<bool> _detectPasswordFallback(Repo repo) async {
     try {
       final st = await repo.settings();
-      final accHash = (st['account.passwordHash'] ?? st['password_hash'] ?? '')
-          .trim();
-      if (accHash.isNotEmpty) return true;
+      if ((st['password_hash'] ?? '').trim().isNotEmpty ||
+          (st['account.passwordHash'] ?? '').trim().isNotEmpty) {
+        return true;
+      }
       final wsId = repo.requireWorkspaceId.trim();
       if (wsId.isNotEmpty) {
         final prefs = await SharedPreferences.getInstance();
@@ -75,10 +76,11 @@ class _LockGateState extends ConsumerState<LockGate>
         if (localOk == true) return true;
       }
       final st = await repo.settings();
-      final accHash =
-          (st['account.passwordHash'] ?? st['password_hash'] ?? '').trim();
-      if (accHash.isNotEmpty && Security.verify(clean, accHash)) {
-        return true;
+      for (final key in const ['password_hash', 'account.passwordHash']) {
+        final h = (st[key] ?? '').trim();
+        if (h.isNotEmpty && Security.verify(clean, h)) {
+          return true;
+        }
       }
       final me = await repo.currentUser();
       if (me != null &&
@@ -98,10 +100,10 @@ class _LockGateState extends ConsumerState<LockGate>
     try {
       // نستخدم نفس الـ Repo المُهيّأ في main.dart عبر Riverpod — لا ننشئ اتصالاً جديدًا.
       final repo = ref.read(repoProvider);
-      if (await repo.amIExpelled()) {
+      if (await repo.amIPermanentlyExpelled()) {
         await repo.resetToStandaloneAfterExpulsion();
         expelled = true;
-      } else if (await repo.isWorkspaceExpelledOrRevoked()) {
+      } else if (await repo.isWorkspacePermanentlyExpelled()) {
         expelled = true;
       } else {
         final st = await repo.settings().timeout(const Duration(seconds: 4));

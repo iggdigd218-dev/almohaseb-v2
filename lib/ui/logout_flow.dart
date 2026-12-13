@@ -38,6 +38,12 @@ void _invalidateAfterLogout(WidgetRef ref, ProviderContainer? container) {
     try {
       container.invalidate(googleLinkedProvider);
       container.invalidate(currentUserProvider);
+      container.invalidate(activeShiftOperatorProvider);
+      container.invalidate(isVisitModeProvider);
+      container.invalidate(visitModeUserProvider);
+      container.invalidate(deviceUsersProvider);
+      container.invalidate(activeShiftProvider);
+      container.invalidate(shiftsHistoryProvider);
       container.invalidate(deviceRoleProvider);
       container.invalidate(effectivePermissionsProvider);
       container.invalidate(canManageGroupProvider);
@@ -54,6 +60,12 @@ void _invalidateAfterLogout(WidgetRef ref, ProviderContainer? container) {
     if (!ref.context.mounted) return;
     ref.invalidate(googleLinkedProvider);
     ref.invalidate(currentUserProvider);
+    ref.invalidate(activeShiftOperatorProvider);
+    ref.invalidate(isVisitModeProvider);
+    ref.invalidate(visitModeUserProvider);
+    ref.invalidate(deviceUsersProvider);
+    ref.invalidate(activeShiftProvider);
+    ref.invalidate(shiftsHistoryProvider);
     ref.invalidate(deviceRoleProvider);
     ref.invalidate(effectivePermissionsProvider);
     ref.invalidate(canManageGroupProvider);
@@ -91,6 +103,17 @@ Future<void> showSecuredLogout(WidgetRef ref) async {
   final repo = container != null
       ? container.read(repoProvider)
       : ref.read(repoProvider);
+  if (repo.isVisitMode) {
+    final c0 = rootNavigatorKey.currentContext;
+    if (c0 != null && c0.mounted) {
+      showSnack(
+        c0,
+        'أنت في وضع الزيارة للمعاينة فقط — اخرج من وضع الزيارة أولاً',
+        error: true,
+      );
+    }
+    return;
+  }
   final st = await repo.settings();
   final wsMode = await repo.workspaceMode();
   final individual = (st[Repo.accountModeKey] ?? '') == 'individual' ||
@@ -98,14 +121,27 @@ Future<void> showSecuredLogout(WidgetRef ref) async {
           (st['cloudWorkspaceProvisioned'] ?? '') != '1' &&
           (st[Repo.accountEmailKey] ?? '').trim().isEmpty);
   final email = (st[Repo.accountEmailKey] ?? '').trim().toLowerCase();
-  final me = await repo.currentUser();
+  final me = await repo.activeShiftOperatorUser();
   final isOwner = await repo.isWorkspaceOwner();
   final canManage = await repo.canManageGroup();
+  if ((isOwner || individual) &&
+      me != null &&
+      me.role != UserRole.admin &&
+      me.role != UserRole.agent) {
+    final c0 = rootNavigatorKey.currentContext;
+    if (c0 != null && c0.mounted) {
+      showSnack(
+        c0,
+        'تسجيل الخروج محصور بالمدير أو الوكيل — سلّم الوردية للمدير أولاً',
+        error: true,
+      );
+    }
+    return;
+  }
   final adminSide = individual ||
-      isOwner ||
-      canManage ||
       me?.role == UserRole.admin ||
-      me?.role == UserRole.agent;
+      me?.role == UserRole.agent ||
+      ((isOwner || canManage) && me == null);
   if (adminSide) {
     await _adminLogout(
       ref,
@@ -148,21 +184,23 @@ Future<void> _adminLogout(
       return;
     }
   } else {
-    String storedHash = '';
+    final storedHashes = <String>[];
     try {
       final st = await repo.settings();
-      storedHash =
-          (st['account.passwordHash'] ?? st['password_hash'] ?? '').trim();
+      for (final k in const ['password_hash', 'account.passwordHash']) {
+        final h = (st[k] ?? '').trim();
+        if (h.isNotEmpty) storedHashes.add(h);
+      }
     } catch (_) {}
-    if (storedHash.isEmpty && me != null && me.password.trim().isNotEmpty) {
-      storedHash = me.password.trim();
+    if (me != null && me.password.trim().isNotEmpty) {
+      storedHashes.add(me.password.trim());
     }
     final wsId = repo.requireWorkspaceId.trim();
-    if (storedHash.isNotEmpty || wsId.isNotEmpty) {
+    if (storedHashes.isNotEmpty || wsId.isNotEmpty) {
       final hasLocalWsPw = wsId.isNotEmpty &&
           (await AccountWorkspace.verifyLocalWorkspacePassword(wsId, '__probe__')) !=
               null;
-      if (storedHash.isNotEmpty || hasLocalWsPw) {
+      if (storedHashes.isNotEmpty || hasLocalWsPw) {
         final c0 = rootNavigatorKey.currentContext;
         if (c0 != null && c0.mounted) {
           final pwCtrl = TextEditingController();
@@ -192,10 +230,14 @@ Future<void> _adminLogout(
                       final entered = pwCtrl.text.trim();
                       var ok = false;
                       if (entered.isNotEmpty) {
-                        if (storedHash.isNotEmpty &&
-                            Security.verify(entered, storedHash)) {
-                          ok = true;
-                        } else if (wsId.isNotEmpty &&
+                        for (final h in storedHashes) {
+                          if (Security.verifySecret(entered, h)) {
+                            ok = true;
+                            break;
+                          }
+                        }
+                        if (!ok &&
+                            wsId.isNotEmpty &&
                             await AccountWorkspace.verifyLocalWorkspacePassword(
                                     wsId, entered) ==
                                 true) {
@@ -431,7 +473,8 @@ Future<void> performCompleteSessionPurge(
   ProviderContainer? container,
   String? redirectNotice,
 }) async {
-  // 0) إيقاف محرك المزامنة النشط فوراً لمنع تسريب أي عمليات خلفية
+  // 0) إنهاء وضع الزيارة (إن وجد) وإيقاف محرك المزامنة النشط فوراً لمنع تسريب أي عمليات خلفية
+  repo.exitVisitMode();
   try {
     final engine = container != null
         ? container.read(syncEngineProvider)

@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/accounting.dart';
+import '../core/business_activity.dart';
 import '../core/device_names.dart';
 import '../core/format.dart';
 import '../core/item_conflict.dart';
@@ -13,6 +14,8 @@ import '../core/media_paths.dart';
 import '../core/models.dart';
 import '../core/rbac.dart';
 import 'repository.dart';
+import 'daily_harvest_service.dart';
+import 'shift_service.dart';
 import 'device_license.dart';
 import 'sync/subscription_guard.dart';
 import 'sync/sync_engine.dart';
@@ -48,6 +51,38 @@ final settingsProvider = FutureProvider<Map<String, String>>((ref) async {
       .read(repoProvider)
       .settings()
       .timeout(const Duration(seconds: 8), onTimeout: () => <String, String>{});
+});
+
+/// مفتاح الإعداد الذي يتحكم في إظهار/تفعيل «وضع المحاسبة» لنشاط المطاعم والمأكولات.
+const String kRestaurantAccountingModeKey = 'restaurant.accountingMode';
+
+/// مفتاح تفعيل طباعة فواتير الأقسام المقسّمة + الفاتورة المجمّعة في المطاعم والكافيهات.
+const String kRestaurantSplitPrintBySectionKey = 'restaurant.splitPrintBySection';
+
+/// مفتاح ترتيب طباعة فواتير الأقسام ('sections_first' أو 'customer_first').
+const String kRestaurantSplitPrintOrderKey = 'restaurant.splitPrintOrder';
+
+/// هل النشاط التجاري الحالي ينتمي لقالب المطاعم والكافيهات والمأكولات؟
+final isRestaurantActivityProvider = Provider<bool>((ref) {
+  final st = ref.watch(settingsProvider).valueOrNull;
+  return isRestaurantBusinessActivity(st?['businessActivity']);
+});
+
+/// هل يدعم النشاط التجاري الحالي نظام الوحدات المتعددة ومعامل التحويل؟
+final supportsMultiUnitProvider = Provider<bool>((ref) {
+  final st = ref.watch(settingsProvider).valueOrNull;
+  return supportsMultiUnitBusinessActivity(st?['businessActivity']);
+});
+
+/// هل «وضع المحاسبة» مفعّل؟
+/// - في الأنشطة التجارية العادية: مفعّل دائماً (`true`) دون تغيير.
+/// - في نشاط المطاعم والكافيهات والمأكولات: مخفي ومعطّل افتراضياً (`false`)
+///   ولا يتفعّل إلا عند اختياره من الإعدادات أو القائمة الجانبية في الثلاث نقاط (⋮).
+final restaurantAccountingModeProvider = Provider<bool>((ref) {
+  final isRestaurant = ref.watch(isRestaurantActivityProvider);
+  if (!isRestaurant) return true;
+  final st = ref.watch(settingsProvider).valueOrNull;
+  return (st?[kRestaurantAccountingModeKey] ?? '0') == '1';
 });
 
 /// وضع السمة (الافتراضي: النهاري الثابت غير المتأثر بإعدادات الجهاز).
@@ -250,6 +285,8 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
   List<Tx> txs = const [];
   Map<int, double> balances = const {};
   Set<int> posTxIds = const {};
+  List<CurrencyDef> currencies = kDefaultCurrencies;
+  var defCurrency = 'YER';
   try {
     accounts = await repo.accounts().timeout(const Duration(seconds: 6));
     balances = await repo
@@ -257,7 +294,20 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
         .timeout(const Duration(seconds: 6));
     txs = await repo.transactions().timeout(const Duration(seconds: 6));
     posTxIds = await repo.posInvoiceTxIds().timeout(const Duration(seconds: 6));
+    currencies = await repo.currencies().timeout(const Duration(seconds: 6));
+    final st = await repo.settings().timeout(const Duration(seconds: 6));
+    final dc = (st['defaultCurrency'] ?? '').trim();
+    if (dc.isNotEmpty) defCurrency = dc;
   } catch (_) {}
+
+  final curRates = <String, double>{
+    for (final c in kDefaultCurrencies)
+      c.code.trim().toUpperCase():
+          (c.rate.isFinite && c.rate > 0) ? c.rate : 1.0,
+    for (final c in currencies)
+      c.code.trim().toUpperCase():
+          (c.rate.isFinite && c.rate > 0) ? c.rate : 1.0,
+  };
 
   final toUs = <String, double>{};
   final byUs = <String, double>{};
@@ -278,14 +328,27 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
   var outflow = 0.0;
   var totalSales = 0.0;
   for (final t in txs) {
+    final converted = ShiftService.convertToDefaultCurrency(
+      amount: t.amount,
+      txCurrency: t.currency,
+      txRate: t.rate,
+      defaultCurrencyCode: defCurrency,
+      currencyRates: curRates,
+    );
     final g = opGroup(t.type);
-    if (g == 'inflow') inflow += t.amount;
-    if (g == 'outflow') outflow += t.amount;
+    if (g == 'inflow') inflow += converted;
+    if (g == 'outflow') outflow += converted;
 
+    if (t.docKind == 'purchase' ||
+        t.docKind == 'purchase_payment' ||
+        t.docKind == 'sale_payment') {
+      continue;
+    }
     final desc = t.description.trim();
     if (desc.startsWith('دفعة مقدمة من فاتورة')) continue;
     final isRet = desc.startsWith('مرتجع ') ||
         t.category == 'مرتجع مبيعات' ||
+        (t.originalTxId ?? '').trim().isNotEmpty ||
         t.notes.contains('[ORIG_TX:');
     final isPosInvoice = (t.id != null && posTxIds.contains(t.id)) ||
         desc.startsWith('فاتورة نقدية مدفوعة') ||
@@ -296,10 +359,10 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
             (t.type == OpType.debit && t.accountKind != AccountKind.supplier));
     if (isSale) {
       salesByCur[t.currency] = (salesByCur[t.currency] ?? 0) + t.amount;
-      totalSales += t.amount;
+      totalSales += converted;
     } else if (isRet) {
       salesByCur[t.currency] = (salesByCur[t.currency] ?? 0) - t.amount;
-      totalSales -= t.amount;
+      totalSales -= converted;
     }
   }
   for (final cur in salesByCur.keys.toList()) {
@@ -334,6 +397,61 @@ final accountTxProvider = FutureProvider.family<List<Tx>, int>((ref, id) async {
       .read(repoProvider)
       .transactions(accountId: id)
       .timeout(const Duration(seconds: 8), onTimeout: () => []);
+});
+
+/// أحدث تاريخ نشاط (عملية) لكل حساب — لترتيب «الأحدث نشاطاً» بدقة.
+final accountLatestTxDatesProvider =
+    FutureProvider<Map<int, DateTime>>((ref) async {
+  ref.watch(refreshProvider);
+  final repo = ref.read(repoProvider);
+  final txs = await repo.transactions().timeout(
+    const Duration(seconds: 8),
+    onTimeout: () => [],
+  );
+  final map = <int, DateTime>{};
+  void touch(int? id, DateTime dt) {
+    if (id == null) return;
+    final prev = map[id];
+    if (prev == null || dt.isAfter(prev)) {
+      map[id] = dt;
+    }
+  }
+
+  for (final tx in txs) {
+    final dt = tx.date.isAfter(tx.updatedAt) ? tx.date : tx.updatedAt;
+    touch(tx.accountId, dt);
+    touch(tx.fromId, dt);
+    touch(tx.toId, dt);
+  }
+  return map;
+});
+
+/// تصنيفات الحسابات المخصصة المحفوظة + المستخدمة حالياً.
+final customAccountCategoriesProvider = Provider<List<String>>((ref) {
+  final st = ref.watch(settingsProvider).valueOrNull ?? const <String, String>{};
+  final raw = (st['account.customCategories'] ?? '').trim();
+  final out = <String>[];
+  final seen = <String>{};
+  void addClean(String s) {
+    final c = s.trim();
+    if (c.isNotEmpty && seen.add(c)) out.add(c);
+  }
+
+  if (raw.isNotEmpty) {
+    try {
+      final dec = jsonDecode(raw);
+      if (dec is List) {
+        for (final v in dec) {
+          addClean('$v');
+        }
+      }
+    } catch (_) {}
+  }
+  final accounts = ref.watch(allAccountsProvider).valueOrNull ?? const <Account>[];
+  for (final a in accounts) {
+    addClean(a.category);
+  }
+  return out;
 });
 
 /// عدد عمليات كل حساب.
@@ -604,10 +722,16 @@ final txPageProvider = FutureProvider<TxPage>((ref) async {
     } else if (g == 'outflow') {
       outflow[t.currency] = (outflow[t.currency] ?? 0) + t.amount;
     }
+    if (t.docKind == 'purchase' ||
+        t.docKind == 'purchase_payment' ||
+        t.docKind == 'sale_payment') {
+      continue;
+    }
     final desc = t.description.trim();
     if (desc.startsWith('دفعة مقدمة من فاتورة')) continue;
     final isRet = desc.startsWith('مرتجع ') ||
         t.category == 'مرتجع مبيعات' ||
+        (t.originalTxId ?? '').trim().isNotEmpty ||
         t.notes.contains('[ORIG_TX:');
     final isPosInvoice = (t.id != null && posTxIds.contains(t.id)) ||
         desc.startsWith('فاتورة نقدية مدفوعة') ||
@@ -1152,6 +1276,67 @@ final effectivePermissionsProvider =
   ref.watch(refreshProvider);
   ref.watch(currentUserProvider);
   return ref.watch(repoProvider).effectivePermissions();
+});
+
+/// حالة وضع الزيارة المؤقت (معاينة بدون إغلاق وردية المشغّل أو السماح بالتعديل).
+final isVisitModeProvider = Provider<bool>((ref) {
+  ref.watch(refreshProvider);
+  return ref.read(repoProvider).isVisitMode;
+});
+
+/// بيانات المستخدم الزائر في وضع المعاينة (إن كان نشطاً).
+final visitModeUserProvider = Provider<AppUser?>((ref) {
+  ref.watch(refreshProvider);
+  return ref.read(repoProvider).visitUser;
+});
+
+/// المشغّل الفعلي صاحب الوردية المفتوحة على هذا الجهاز (يتجاوز هوية الزائر).
+final activeShiftOperatorProvider = FutureProvider<AppUser?>((ref) async {
+  ref.watch(refreshProvider);
+  return ref.watch(repoProvider).activeShiftOperatorUser();
+});
+
+/// قائمة المستخدمين المخصصين أو المتاحين للجهاز الحالي.
+final deviceUsersProvider = FutureProvider<List<AppUser>>((ref) async {
+  ref.watch(refreshProvider);
+  return ref.watch(repoProvider).usersForDevice();
+});
+
+/// الوردية المفتوحة الحالية للمشغّل النشط على هذا الجهاز.
+final activeShiftProvider = FutureProvider<WorkShift?>((ref) async {
+  ref.watch(refreshProvider);
+  final repo = ref.read(repoProvider);
+  final db = await repo.database;
+  if (repo.isVisitMode) {
+    final op = await repo.activeShiftOperatorUser();
+    return ShiftService.getOpenShift(
+      db,
+      workspaceId: repo.requireWorkspaceId,
+      deviceId: repo.deviceId ?? '',
+      userId: op?.id,
+    );
+  }
+  final user = await ref.watch(currentUserProvider.future);
+  if (user == null) return null;
+  return ShiftService.ensureOpenShift(
+    db,
+    workspaceId: repo.requireWorkspaceId,
+    deviceId: repo.deviceId ?? '',
+    user: user,
+  );
+});
+
+/// سجل الورديات الأخيرة في المنشأة.
+final shiftsHistoryProvider = FutureProvider<List<WorkShift>>((ref) async {
+  ref.watch(refreshProvider);
+  final repo = ref.read(repoProvider);
+  return ShiftService.listShifts(repo, limit: 80);
+});
+
+/// إعدادات إشعار المبيعات اليومية ونهاية الدوام.
+final dailyNotifyConfigProvider = FutureProvider<DailyNotifyConfig>((ref) async {
+  ref.watch(refreshProvider);
+  return DailyHarvestService.loadConfig(ref.read(repoProvider));
 });
 
 // ---------- شاشة العمليات المتزامنة ----------

@@ -26,7 +26,7 @@ class AppDatabase {
   static Future<Database>? _opening;
   static String _activeWorkspaceId = defaultWorkspaceIdConst;
   static bool _isTestOverride = false;
-  static const int _version = 32;
+  static const int _version = 34;
 
   /// مفتاح التخزين الدائم للمنشأة النشطة في SharedPreferences
   static const String kPrefActiveWorkspaceId = 'nexora_active_workspace_id';
@@ -358,9 +358,9 @@ class AppDatabase {
                   ? 'YER'
                   : (st['defaultCurrency'] ?? 'YER').trim(),
               'phone': (st['phone'] ?? st['whatsapp'] ?? '').trim(),
-              'passwordHash':
-                  (st['account.passwordHash'] ?? st['password_hash'] ?? '')
-                      .trim(),
+              'passwordHash': (st['password_hash'] ?? '').trim().isNotEmpty
+                  ? (st['password_hash'] ?? '').trim()
+                  : (st['account.passwordHash'] ?? '').trim(),
               'accountsCount': '$accountsCount',
               'hasCompletedOnboarding':
                   (st['has_completed_onboarding'] ?? st['onboardingCompleted'] ?? '0')
@@ -524,6 +524,29 @@ class AppDatabase {
     if (!await sourceDbFile.exists()) {
       throw StateError('ملف قاعدة البيانات المستخرج غير موجود.');
     }
+    Database? probeDb;
+    try {
+      probeDb = await databaseFactory.openDatabase(
+        sourceDbFile.path,
+        options: OpenDatabaseOptions(readOnly: true),
+      );
+      final vRows = await probeDb.rawQuery('PRAGMA user_version');
+      final srcVersion = vRows.isNotEmpty
+          ? ((vRows.first.values.first as num?)?.toInt() ?? 0)
+          : 0;
+      if (srcVersion > _version) {
+        throw StateError(
+          'نسخة قاعدة البيانات ($srcVersion) أحدث من إصدار التطبيق الحالي ($_version). '
+          'يرجى تحديث التطبيق أولاً قبل الاستعادة.',
+        );
+      }
+    } finally {
+      if (probeDb != null && probeDb.isOpen) {
+        try {
+          await probeDb.close();
+        } catch (_) {}
+      }
+    }
     final requestedWs = (workspaceId ?? '').trim();
     final targetWs =
         requestedWs.isNotEmpty ? requestedWs : _activeWorkspaceId;
@@ -649,6 +672,7 @@ class AppDatabase {
         created_by_user_id INTEGER,
         cashier_name TEXT DEFAULT '',
         original_tx_id TEXT,
+        shift_id     INTEGER,
         doc_kind     TEXT DEFAULT '',
         date         TEXT NOT NULL,
         deleted_at   TEXT DEFAULT '',
@@ -673,11 +697,17 @@ class AppDatabase {
     // قواعد قديمة أنشأت الجدول قبل v20 بدون عمود التجزئة — أضفه (idempotent).
     await _addColumn(db, 'transactions', 'attachment_hash', "TEXT DEFAULT ''");
     await _addColumn(db, 'transactions', 'original_tx_id', 'TEXT');
+    await _addColumn(db, 'transactions', 'shift_id', 'INTEGER');
     await _addColumn(db, 'transactions', 'doc_kind', "TEXT DEFAULT ''");
     await _tryCreateIndex(
       db,
       'idx_tx_original_tx_id',
       'CREATE INDEX IF NOT EXISTS idx_tx_original_tx_id ON transactions(original_tx_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_tx_shift_id',
+      'CREATE INDEX IF NOT EXISTS idx_tx_shift_id ON transactions(shift_id)',
     );
     await _tryCreateIndex(
       db,
@@ -701,6 +731,7 @@ class AppDatabase {
         status      TEXT NOT NULL DEFAULT 'draft',
         created_by_user_id INTEGER,
         cashier_name TEXT DEFAULT '',
+        shift_id    INTEGER,
         date        TEXT NOT NULL,
         deleted_at  TEXT DEFAULT '',
         deleted_by   INTEGER,
@@ -768,6 +799,9 @@ class AppDatabase {
         is_me       INTEGER NOT NULL DEFAULT 0,
         active      INTEGER NOT NULL DEFAULT 1,
         can_apply_discount INTEGER NOT NULL DEFAULT 1,
+        device_id   TEXT DEFAULT '',
+        shift_end_time TEXT DEFAULT '',
+        shift_notify INTEGER NOT NULL DEFAULT 1,
         deleted_at  TEXT DEFAULT '',
         deleted_by   INTEGER,
         restore_op_id TEXT DEFAULT '',
@@ -775,8 +809,20 @@ class AppDatabase {
         updated_at  TEXT NOT NULL
       )''');
 
-    // (اجتثاث الورديات والمستخدمين المحليين) كل جهاز يعمل بحساب مستخدم واحد
     await db.execute('DROP TABLE IF EXISTS local_staff');
+
+    // ---------- الورديات وجلسات العمل (v34) ----------
+    await db.execute(createWorkShiftsSql);
+    await _tryCreateIndex(
+      db,
+      'idx_work_shifts_ws_dev',
+      'CREATE INDEX IF NOT EXISTS idx_work_shifts_ws_dev ON work_shifts(workspace_id, device_id, status)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_work_shifts_user_open',
+      'CREATE INDEX IF NOT EXISTS idx_work_shifts_user_open ON work_shifts(user_id, opened_at)',
+    );
 
     // ---------- الدردشة ----------
     await db.execute('''
@@ -991,6 +1037,14 @@ class AppDatabase {
     try {
       // (v32) فهارس مركّبة لجدول stock_moves لتسريع سجل حركات الصنف.
       await migrateToV32(db);
+    } catch (_) {}
+    try {
+      // (v33) الوحدات المتعددة ومعامل التحويل: units_json + unit_factor.
+      await migrateToV33(db);
+    } catch (_) {}
+    try {
+      // (v34) تعدد المستخدمين لكل جهاز + الورديات + إشعارات الدوام.
+      await migrateToV34(db);
     } catch (_) {}
     try {
       // (2026-09-26) أعمدة حالة الحذف والنشاط للأصناف (is_deleted, is_active)
@@ -1468,6 +1522,7 @@ class AppDatabase {
         is_active     INTEGER NOT NULL DEFAULT 1,
         exclude_from_shortages INTEGER NOT NULL DEFAULT 0,
         expiry_date   TEXT DEFAULT '',
+        units_json    TEXT NOT NULL DEFAULT '[]',
         deleted_at    TEXT DEFAULT '',
         deleted_by    INTEGER,
         restore_op_id TEXT DEFAULT '',
@@ -1507,6 +1562,7 @@ class AppDatabase {
         total         REAL NOT NULL CHECK (total >= 0),
         cost_price    REAL NOT NULL DEFAULT 0,
         cost_currency TEXT DEFAULT '',
+        unit_factor   REAL NOT NULL DEFAULT 1,
         FOREIGN KEY (tx_id) REFERENCES transactions (id) ON DELETE CASCADE,
         FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE SET NULL
       )''';
@@ -1530,6 +1586,28 @@ class AppDatabase {
         created_at         TEXT NOT NULL,
         updated_at         TEXT NOT NULL,
         FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE SET NULL
+      )''';
+
+  static const createWorkShiftsSql = '''
+      CREATE TABLE IF NOT EXISTS work_shifts (
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id          TEXT NOT NULL DEFAULT 'default',
+        device_id             TEXT NOT NULL DEFAULT '',
+        user_id               INTEGER,
+        user_name             TEXT NOT NULL DEFAULT '',
+        opened_at             TEXT NOT NULL,
+        closed_at             TEXT DEFAULT '',
+        planned_end_at        TEXT DEFAULT '',
+        status                TEXT NOT NULL DEFAULT 'open',
+        sales_total           REAL NOT NULL DEFAULT 0,
+        returns_total         REAL NOT NULL DEFAULT 0,
+        net_sales             REAL NOT NULL DEFAULT 0,
+        invoice_count         INTEGER NOT NULL DEFAULT 0,
+        handover_to_user_id   INTEGER,
+        handover_to_user_name TEXT DEFAULT '',
+        notes                 TEXT DEFAULT '',
+        notified_at           TEXT DEFAULT '',
+        updated_at            TEXT NOT NULL
       )''';
 
   /// ترقية المخطط مع الحفاظ على كل البيانات القائمة.
@@ -1755,6 +1833,14 @@ class AppDatabase {
     if (s.isNotEmpty) out.add(s);
     return out;
   }
+
+  /// ترقية مخطط قاعدة بيانات مستعادة من إصدار أقدم إلى أحدث مخطط بأمان.
+  static Future<void> upgradeSchemaForRestore(
+    Database db,
+    int from,
+    int to,
+  ) =>
+      _migrate(db, from, to);
 
   static Future<void> _migrate(Database db, int from, int to) async {
     // هذا يُصلح الحالات التي كانت فيها قواعد البيانات القديمة مفقودة لبعض الجداول
@@ -2058,6 +2144,14 @@ class AppDatabase {
     if (from < 32) {
       await migrateToV32(db);
     }
+    // ====== v33: نظام الوحدات المتعددة ومعامل التحويل ======
+    if (from < 33) {
+      await migrateToV33(db);
+    }
+    // ====== v34: تعدد المستخدمين لكل جهاز + الورديات + إشعارات الدوام ======
+    if (from < 34) {
+      await migrateToV34(db);
+    }
     // ====== v17: ضمان المخطط الكامل عند كل فتح (إصلاح قواعد ويندوز الناقصة) ======
     // أي جدول ناقص من بناء سابق يُنشأ، والبذرة idempotent. هذا يغلق نهائيًا
     // خطأ "table workspaces already exists" و"تعذّر تحميل الفئات/الإعدادات".
@@ -2355,7 +2449,7 @@ class AppDatabase {
   }
 
   /// أول رقم PLU متاح (MAX الحالي + 1) مقيداً بـ workspace_id الفعّال — لا يُعاد استخدام رقم محذوف أبداً.
-  static Future<int> nextPlu(Database db, {String? workspaceId}) async {
+  static Future<int> nextPlu(DatabaseExecutor db, {String? workspaceId}) async {
     try {
       final rawWs = (workspaceId ?? _activeWorkspaceId).trim();
       final effectiveWs = rawWs.isEmpty ? defaultWorkspaceIdConst : rawWs;
@@ -2554,6 +2648,58 @@ class AppDatabase {
     } catch (_) {}
   }
 
+  /// (v33) نظام الوحدات المتعددة ومعامل التحويل:
+  /// - `items.units_json`: مصفوفة JSON لوحدات التعبئة الإضافية ومعامل التحويل والباركود.
+  /// - `transaction_items.unit_factor`: معامل التحويل اللحظي وقت الحركة (تاريخي محصّن).
+  static Future<void> migrateToV33(Database db) async {
+    await _addColumn(db, 'items', 'units_json', "TEXT NOT NULL DEFAULT '[]'");
+    await _addColumn(
+      db,
+      'transaction_items',
+      'unit_factor',
+      'REAL NOT NULL DEFAULT 1',
+    );
+    try {
+      await db.insert(
+        'sync_meta',
+        {'key': 'schema_ensured_v', 'value': '33'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (_) {}
+  }
+
+  /// (v34) تعدد المستخدمين لكل جهاز وإدارة الورديات وإشعارات نهاية الدوام.
+  static Future<void> migrateToV34(Database db) async {
+    await _addColumn(db, 'users', 'device_id', "TEXT DEFAULT ''");
+    await _addColumn(db, 'users', 'shift_end_time', "TEXT DEFAULT ''");
+    await _addColumn(db, 'users', 'shift_notify', 'INTEGER NOT NULL DEFAULT 1');
+    await _addColumn(db, 'transactions', 'shift_id', 'INTEGER');
+    await _addColumn(db, 'vouchers', 'shift_id', 'INTEGER');
+    await db.execute(createWorkShiftsSql);
+    await _tryCreateIndex(
+      db,
+      'idx_tx_shift_id',
+      'CREATE INDEX IF NOT EXISTS idx_tx_shift_id ON transactions(shift_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_work_shifts_ws_dev',
+      'CREATE INDEX IF NOT EXISTS idx_work_shifts_ws_dev ON work_shifts(workspace_id, device_id, status)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_work_shifts_user_open',
+      'CREATE INDEX IF NOT EXISTS idx_work_shifts_user_open ON work_shifts(user_id, opened_at)',
+    );
+    try {
+      await db.insert(
+        'sync_meta',
+        {'key': 'schema_ensured_v', 'value': '34'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (_) {}
+  }
+
   /// (3.98.39) شبكة أمان دائمة تُستدعى عند **كل فتح** خارج بوابة
   /// `schema_ensured_v`: تضيف أي عمود حرج أُضيف للمخطط بعد إصدار قاعدة
   /// المستخدم، فلا يبقى جهاز مُرقّى عاجزاً عن الحفظ أو عن استقبال المزامنة.
@@ -2566,6 +2712,12 @@ class AppDatabase {
     } catch (_) {}
     try {
       await migrateToV32(db);
+    } catch (_) {}
+    try {
+      await migrateToV33(db);
+    } catch (_) {}
+    try {
+      await migrateToV34(db);
     } catch (_) {}
     await _addColumn(
       db,
@@ -2749,15 +2901,19 @@ class AppDatabase {
 
     // 2) Workspace افتراضي.
     final now = DateTime.now().toIso8601String();
-    await db.insert('workspaces', {
-      'id': 'default',
-      'name': 'متجري',
-      'owner_google_id': '',
-      'owner_email': '',
-      'owner_name': '',
-      'created_at': now,
-      'updated_at': now,
-    });
+    await db.insert(
+      'workspaces',
+      {
+        'id': 'default',
+        'name': 'متجري',
+        'owner_google_id': '',
+        'owner_email': '',
+        'owner_name': '',
+        'created_at': now,
+        'updated_at': now,
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
 
     // 3) إضافة أعمدة workspace_id / deleted_at للجداول الموجودة (إن لم تكن موجودة).
     const entityTables = [

@@ -27,6 +27,23 @@ class ThermalInvoiceDoc {
   final Uint8List bytes;
 }
 
+/// مهمة طباعة حرارية واحدة ضمن سلسلة الطباعة المقسمة (تذكرة قسم أو فاتورة الزبون المجمّعة).
+class SplitThermalJob {
+  const SplitThermalJob({
+    required this.jobName,
+    required this.sectionTitle,
+    required this.isCustomerCopy,
+    required this.lines,
+    required this.bytes,
+  });
+
+  final String jobName;
+  final String sectionTitle;
+  final bool isCustomerCopy;
+  final List<InvoiceLine> lines;
+  final Uint8List bytes;
+}
+
 /// يرسم إشارة السهم الصاعد المنحني/المتعرج المستوحى من أيقونة التطبيق
 /// باللون الأسود الصافي (`PdfColors.black`) بدون خلفية أو إطار، لتوافق
 /// الطابعات الحرارية أحادية اللون (Monochrome Thermal Printers).
@@ -134,6 +151,8 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
   String? currencySymbol,
   bool stamp = false,
   bool isPaidSubscription = false,
+  String sectionSlipTitle = '',
+  bool isSectionSlip = false,
 }) async {
   // (بند 2) تحميل الخط العربي قبل إنشاء المستند — مرة واحدة ومخبّأة.
   final fonts = await PdfFonts.load();
@@ -141,8 +160,8 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
   // تطهير كافة الحقول النصية من محارف التحكم وعلامات الاتجاه غير المرئية
   final cleanOrgName = PdfFonts.sanitize(orgName.trim());
   final cleanOrgAddress = PdfFonts.sanitize(orgAddress.trim());
-  final cleanOrgActivity = PdfFonts.sanitize(orgActivity.trim());
   final cleanOrgPhone = PdfFonts.sanitize(orgPhone.trim());
+  final cleanSectionSlipTitle = PdfFonts.sanitize(sectionSlipTitle.trim());
   final cleanRef = PdfFonts.sanitize(
     tx.reference
         .trim()
@@ -165,8 +184,11 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
   String? paidVal;
   String? remainVal;
   String? discountVal;
+  String? orderTypeVal;
+  String? paymentMethodVal;
   for (final l in tx.notes.split('\n')) {
-    final t = l.trim();
+    final t = Fmt.stripInternalTags(l);
+    if (t.isEmpty) continue;
     if (t.startsWith('المبلغ المدفوع:')) {
       paidVal = PdfFonts.sanitize(
           t.substring('المبلغ المدفوع:'.length).trim());
@@ -176,6 +198,12 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
     } else if (t.startsWith('الخصم:')) {
       discountVal = PdfFonts.sanitize(
           t.substring('الخصم:'.length).trim());
+    } else if (t.startsWith('نوع الطلب:')) {
+      orderTypeVal = PdfFonts.sanitize(
+          t.substring('نوع الطلب:'.length).trim());
+    } else if (t.startsWith('طريقة الدفع:')) {
+      paymentMethodVal = PdfFonts.sanitize(
+          t.substring('طريقة الدفع:'.length).trim());
     }
   }
 
@@ -212,11 +240,11 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
           child: pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.stretch,
             children: [
-              // 1) ترويسة الفاتورة الحرارية: شعار وهوية النظام في المنتصف، وبيانات المنشأة موزعة على الجوانب
+              // 1) ترويسة الفاتورة الحرارية: شعار وهوية النظام في المنتصف، وبيانات المنشأة موزعة بتوازن على الجانبين (بدون عرض نوع النشاط التجاري)
               pw.Row(
                 crossAxisAlignment: pw.CrossAxisAlignment.start,
                 children: [
-                  // الجانب الأيمن: اسم المنشأة وعنوانها
+                  // الجانب الأيمن: اسم المنشأة وعنوانها أسفله مباشرة
                   pw.Expanded(
                     flex: 3,
                     child: pw.Column(
@@ -225,27 +253,21 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                         if (cleanOrgName.isNotEmpty)
                           pw.Text(
                             cleanOrgName,
+                            textAlign: pw.TextAlign.right,
                             style: pw.TextStyle(
                               fontSize: 9.5,
                               font: fonts.bold,
                               fontWeight: pw.FontWeight.bold,
                             ),
                           ),
-                        if (cleanOrgActivity.isNotEmpty)
-                          pw.Text(
-                            cleanOrgActivity,
-                            style: pw.TextStyle(
-                              fontSize: 7.5,
-                              font: fonts.bold,
-                              fontWeight: pw.FontWeight.normal,
-                            ),
-                            textAlign: pw.TextAlign.right,
-                          ),
-                        if (cleanOrgAddress.isNotEmpty)
+                        if (cleanOrgAddress.isNotEmpty) ...[
+                          pw.SizedBox(height: 1.5),
                           pw.Text(
                             cleanOrgAddress,
+                            textAlign: pw.TextAlign.right,
                             style: const pw.TextStyle(fontSize: 7.5),
                           ),
+                        ],
                       ],
                     ),
                   ),
@@ -299,7 +321,7 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                     ),
                   ),
                   pw.SizedBox(width: 4),
-                  // الجانب الأيسر: هاتف المنشأة والتاريخ
+                  // الجانب الأيسر: هاتف المنشأة والتاريخ بمحاذاتين متوازنتين إلى اليسار
                   pw.Expanded(
                     flex: 3,
                     child: pw.Column(
@@ -310,12 +332,14 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                             textDirection: pw.TextDirection.ltr,
                             child: pw.Text(
                               cleanOrgPhone,
+                              textAlign: pw.TextAlign.left,
                               style: pw.TextStyle(
                                 fontSize: 8,
                                 font: fonts.bold,
                               ),
                             ),
                           ),
+                        if (cleanOrgPhone.isNotEmpty) pw.SizedBox(height: 1.5),
                         pw.Text(
                           dateStr,
                           textAlign: pw.TextAlign.left,
@@ -334,9 +358,11 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                 children: [
                   pw.Text(
                     PdfFonts.sanitize(
-                      tx.type == OpType.revenue
-                          ? 'فاتورة نقدية مدفوعة'
-                          : 'فاتورة مبيعات',
+                      paymentMethodVal != null && paymentMethodVal.contains('إلكتروني')
+                          ? paymentMethodVal
+                          : (tx.type == OpType.revenue
+                              ? 'فاتورة نقدية مدفوعة'
+                              : 'فاتورة مبيعات'),
                     ),
                     style: pw.TextStyle(
                       fontSize: 9,
@@ -358,14 +384,59 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                     ),
                 ],
               ),
-              if (cleanAccountName.isNotEmpty)
-                pw.Align(
-                  alignment: pw.Alignment.centerRight,
+              if (cleanAccountName.isNotEmpty || (orderTypeVal != null && orderTypeVal.isNotEmpty))
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    if (cleanAccountName.isNotEmpty)
+                      pw.Text(
+                        'العميل: $cleanAccountName',
+                        style: const pw.TextStyle(fontSize: 8.5),
+                      )
+                    else
+                      pw.SizedBox(),
+                    if (orderTypeVal != null && orderTypeVal.isNotEmpty)
+                      pw.Container(
+                        padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                        decoration: pw.BoxDecoration(
+                          border: pw.Border.all(color: PdfColors.black, width: 0.6),
+                          borderRadius: const pw.BorderRadius.all(pw.Radius.circular(3)),
+                        ),
+                        child: pw.Text(
+                          'الطلب: $orderTypeVal',
+                          style: pw.TextStyle(
+                            fontSize: 8,
+                            font: fonts.bold,
+                            fontWeight: pw.FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              if (cleanSectionSlipTitle.isNotEmpty) ...[
+                pw.SizedBox(height: 3),
+                pw.Container(
+                  padding: const pw.EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  decoration: pw.BoxDecoration(
+                    color: PdfColors.grey200,
+                    border: pw.Border.all(color: PdfColors.black, width: 0.7),
+                    borderRadius:
+                        const pw.BorderRadius.all(pw.Radius.circular(3)),
+                  ),
                   child: pw.Text(
-                    'العميل: $cleanAccountName',
-                    style: const pw.TextStyle(fontSize: 8.5),
+                    'تذكرة قسم: $cleanSectionSlipTitle',
+                    textAlign: pw.TextAlign.center,
+                    style: pw.TextStyle(
+                      fontSize: 9,
+                      font: fonts.bold,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
                   ),
                 ),
+              ],
               pw.SizedBox(height: 3),
               // 3) جدول المبيعات الفعلي المقسم بأعمدة (م، الصنف، الكمية، السعر، الإجمالي)
               if (lines.isNotEmpty)
@@ -377,8 +448,8 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                   columnWidths: const {
                     0: pw.FlexColumnWidth(1.6), // الإجمالي (أقصى اليسار في RTL)
                     1: pw.FlexColumnWidth(1.5), // السعر
-                    2: pw.FlexColumnWidth(1.1), // الكمية
-                    3: pw.FlexColumnWidth(3.2), // الصنف
+                    2: pw.FlexColumnWidth(1.3), // الكمية + الوحدة
+                    3: pw.FlexColumnWidth(3.0), // الصنف
                     4: pw.FlexColumnWidth(0.7), // م (أقصى اليمين في RTL)
                   },
                   children: [
@@ -407,8 +478,12 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                             fontSize: 8,
                           ),
                           _thermalTableCell(
-                            _thermalQty(lines[i].quantity),
-                            fontSize: 8,
+                            lines[i].unit.trim().isNotEmpty &&
+                                    (lines[i].unit.trim() != 'حبة' ||
+                                        lines[i].normalizedUnitFactor > 1.0001)
+                                ? '${_thermalQty(lines[i].quantity)} ${lines[i].unit.trim()}'
+                                : _thermalQty(lines[i].quantity),
+                            fontSize: 7.5,
                           ),
                           _thermalTableCell(
                             lines[i].name,
@@ -425,134 +500,162 @@ Future<ThermalInvoiceDoc> buildThermalInvoiceDocument({
                 ),
               pw.SizedBox(height: 4),
               // 4) قسم الإجماليات والخصم بعملة المنشأة المعتمدة
-              if (discountVal != null && discountVal.isNotEmpty) ...[
+              if (isSectionSlip) ...[
                 pw.Row(
                   mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                   children: [
                     pw.Text(
-                      'إجمالي قيمة الأصناف:',
-                      style: const pw.TextStyle(fontSize: 8.5),
+                      'إجمالي القسم:',
+                      style: pw.TextStyle(
+                        fontSize: 9.5,
+                        font: fonts.bold,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
                     ),
                     pw.Text(
                       '${Fmt.money(itemsTotal)} $currSymbol',
                       style: pw.TextStyle(
-                        fontSize: 8.5,
                         font: fonts.bold,
+                        fontWeight: pw.FontWeight.bold,
+                        fontSize: 10,
                       ),
                     ),
                   ],
                 ),
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text(
-                      'الخصم:',
-                      style: const pw.TextStyle(fontSize: 8.5),
-                    ),
-                    pw.Text(
-                      discountVal.contains(currSymbol)
-                          ? discountVal
-                          : '$discountVal $currSymbol',
-                      style: pw.TextStyle(
-                        fontSize: 8.5,
-                        font: fonts.bold,
+              ] else ...[
+                if (discountVal != null && discountVal.isNotEmpty) ...[
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'إجمالي قيمة الأصناف:',
+                        style: const pw.TextStyle(fontSize: 8.5),
                       ),
-                    ),
-                  ],
-                ),
-              ],
-              pw.Row(
-                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                children: [
-                  pw.Text(
-                    'الإجمالي المطلوب:',
-                    style: pw.TextStyle(
-                      fontSize: 9.5,
-                      font: fonts.bold,
-                      fontWeight: pw.FontWeight.bold,
-                    ),
+                      pw.Text(
+                        '${Fmt.money(itemsTotal)} $currSymbol',
+                        style: pw.TextStyle(
+                          fontSize: 8.5,
+                          font: fonts.bold,
+                        ),
+                      ),
+                    ],
                   ),
-                  pw.Text(
-                    '${Fmt.money(tx.amount)} $currSymbol',
-                    style: pw.TextStyle(
-                      font: fonts.bold,
-                      fontWeight: pw.FontWeight.bold,
-                      fontSize: 10.5,
-                    ),
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'الخصم:',
+                        style: const pw.TextStyle(fontSize: 8.5),
+                      ),
+                      pw.Text(
+                        discountVal.contains(currSymbol)
+                            ? discountVal
+                            : '$discountVal $currSymbol',
+                        style: pw.TextStyle(
+                          fontSize: 8.5,
+                          font: fonts.bold,
+                        ),
+                      ),
+                    ],
                   ),
                 ],
-              ),
-              if (paidVal != null && paidVal.isNotEmpty) ...[
-                pw.SizedBox(height: 2),
                 pw.Row(
                   mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                   children: [
                     pw.Text(
-                      PdfFonts.sanitize('المبلغ المدفوع مقدماً:'),
-                      style: const pw.TextStyle(fontSize: 8.5),
+                      'الإجمالي المطلوب:',
+                      style: pw.TextStyle(
+                        fontSize: 9.5,
+                        font: fonts.bold,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
                     ),
                     pw.Text(
-                      paidVal.replaceAll('YER', currSymbol),
+                      '${Fmt.money(tx.amount)} $currSymbol',
                       style: pw.TextStyle(
                         font: fonts.bold,
-                        fontSize: 8.5,
+                        fontWeight: pw.FontWeight.bold,
+                        fontSize: 10.5,
                       ),
                     ),
                   ],
                 ),
-              ],
-              if (remainVal != null && remainVal.isNotEmpty) ...[
-                pw.SizedBox(height: 2),
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text(
-                      'المبلغ المتبقي (آجل):',
-                      style: const pw.TextStyle(fontSize: 8.5),
-                    ),
-                    pw.Text(
-                      remainVal.replaceAll('YER', currSymbol),
-                      style: pw.TextStyle(
-                        font: fonts.bold,
-                        fontSize: 8.5,
+                if (paidVal != null && paidVal.isNotEmpty) ...[
+                  pw.SizedBox(height: 2),
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        PdfFonts.sanitize('المبلغ المدفوع مقدماً:'),
+                        style: const pw.TextStyle(fontSize: 8.5),
                       ),
-                    ),
-                  ],
-                ),
-              ] else if (tx.type == OpType.revenue) ...[
-                pw.SizedBox(height: 2),
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text(
-                      'المتبقي:',
-                      style: const pw.TextStyle(fontSize: 8.5),
-                    ),
-                    pw.Text(
-                      '0 $currSymbol',
-                      style: pw.TextStyle(
-                        font: fonts.bold,
-                        fontSize: 8.5,
+                      pw.Text(
+                        paidVal.replaceAll('YER', currSymbol),
+                        style: pw.TextStyle(
+                          font: fonts.bold,
+                          fontSize: 8.5,
+                        ),
                       ),
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
+                ],
+                if (remainVal != null && remainVal.isNotEmpty) ...[
+                  pw.SizedBox(height: 2),
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'المبلغ المتبقي (آجل):',
+                        style: const pw.TextStyle(fontSize: 8.5),
+                      ),
+                      pw.Text(
+                        remainVal.replaceAll('YER', currSymbol),
+                        style: pw.TextStyle(
+                          font: fonts.bold,
+                          fontSize: 8.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else if (tx.type == OpType.revenue) ...[
+                  pw.SizedBox(height: 2),
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'المتبقي:',
+                        style: const pw.TextStyle(fontSize: 8.5),
+                      ),
+                      pw.Text(
+                        '0 $currSymbol',
+                        style: pw.TextStyle(
+                          font: fonts.bold,
+                          fontSize: 8.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
               pw.SizedBox(height: 4),
               pw.Divider(thickness: 0.5),
               // 5) التذييل النظيف (بدون رقم هاتف مكرر وبدون عبارة الشكر)
               pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: pw.CrossAxisAlignment.center,
                 children: [
-                  if (cleanSeller.isNotEmpty)
+                  if (cleanSeller.isNotEmpty) ...[
                     pw.Text(
                       'الموظف: $cleanSeller',
+                      textAlign: pw.TextAlign.right,
                       style: pw.TextStyle(
                         fontSize: 8,
                         font: fonts.bold,
                         fontWeight: pw.FontWeight.bold,
                       ),
                     ),
+                    pw.SizedBox(width: 8),
+                  ],
                   pw.Expanded(
                     child: pw.Text(
                       cleanFooter,
@@ -601,6 +704,8 @@ Future<Uint8List> buildThermalInvoicePdf({
   String? currencySymbol,
   bool stamp = false,
   bool isPaidSubscription = false,
+  String sectionSlipTitle = '',
+  bool isSectionSlip = false,
 }) async =>
     (await buildThermalInvoiceDocument(
       tx: tx,
@@ -617,5 +722,118 @@ Future<Uint8List> buildThermalInvoicePdf({
       currencySymbol: currencySymbol,
       stamp: stamp,
       isPaidSubscription: isPaidSubscription,
+      sectionSlipTitle: sectionSlipTitle,
+      isSectionSlip: isSectionSlip,
     ))
         .bytes;
+
+/// يبني سلسلة مهام الطباعة الحرارية لنشاط المأكولات والمطاعم:
+/// عند وجود أصناف من قسمين فأكثر وتفعيل خيار التقسيم، يُنشئ تذكرة مستقلة
+/// لكل قسم بالإضافة إلى فاتورة الزبون المجمّعة بترتيب تسلسلي قابل للضبط
+/// (`sections_first` أو `customer_first`)، دون أي تعديل على المخزون أو القيد المالي.
+Future<List<SplitThermalJob>> buildSplitThermalPrintJobs({
+  required Tx tx,
+  required Account? account,
+  required List<InvoiceLine> lines,
+  required Map<int, Item> itemsById,
+  required Map<int, ItemCategory> categoriesById,
+  required Map<int, Section> sectionsById,
+  required bool splitEnabled,
+  required String splitOrder,
+  required String orgName,
+  required String orgPhone,
+  required String footer,
+  String orgAddress = '',
+  String orgActivity = '',
+  String sellerOrDevice = '',
+  String logoPath = '',
+  String logoBase64 = '',
+  String? currencySymbol,
+  bool stamp = false,
+  bool isPaidSubscription = false,
+}) async {
+  final refSlug = PdfFonts.sanitize(tx.reference.trim());
+  final cleanRef = refSlug.isEmpty ? 'receipt' : refSlug;
+
+  final customerBytes = await buildThermalInvoicePdf(
+    tx: tx,
+    account: account,
+    lines: lines,
+    orgName: orgName,
+    orgPhone: orgPhone,
+    orgActivity: orgActivity,
+    footer: footer,
+    orgAddress: orgAddress,
+    sellerOrDevice: sellerOrDevice,
+    logoPath: logoPath,
+    logoBase64: logoBase64,
+    currencySymbol: currencySymbol,
+    stamp: stamp,
+    isPaidSubscription: isPaidSubscription,
+  );
+  final customerJob = SplitThermalJob(
+    jobName: 'invoice-$cleanRef.pdf',
+    sectionTitle: 'فاتورة الزبون',
+    isCustomerCopy: true,
+    lines: lines,
+    bytes: customerBytes,
+  );
+
+  if (!splitEnabled || lines.isEmpty) {
+    return <SplitThermalJob>[customerJob];
+  }
+
+  final grouped = <String, List<InvoiceLine>>{};
+  for (final line in lines) {
+    final item = line.itemId != null ? itemsById[line.itemId!] : null;
+    final cat = item?.categoryId != null ? categoriesById[item!.categoryId!] : null;
+    final secId = item?.sectionId ?? cat?.sectionId;
+    final sec = (secId != null && secId > 0) ? sectionsById[secId] : null;
+    final secName = (sec != null && sec.name.trim().isNotEmpty)
+        ? sec.name.trim()
+        : 'عام';
+    grouped.putIfAbsent(secName, () => <InvoiceLine>[]).add(line);
+  }
+
+  if (grouped.length < 2) {
+    return <SplitThermalJob>[customerJob];
+  }
+
+  final sectionJobs = <SplitThermalJob>[];
+  var secIdx = 1;
+  for (final entry in grouped.entries) {
+    final secBytes = await buildThermalInvoicePdf(
+      tx: tx,
+      account: account,
+      lines: entry.value,
+      orgName: orgName,
+      orgPhone: orgPhone,
+      orgActivity: orgActivity,
+      footer: footer,
+      orgAddress: orgAddress,
+      sellerOrDevice: sellerOrDevice,
+      logoPath: logoPath,
+      logoBase64: logoBase64,
+      currencySymbol: currencySymbol,
+      stamp: stamp,
+      isPaidSubscription: isPaidSubscription,
+      sectionSlipTitle: entry.key,
+      isSectionSlip: true,
+    );
+    sectionJobs.add(
+      SplitThermalJob(
+        jobName: 'invoice-$cleanRef-sec-$secIdx.pdf',
+        sectionTitle: entry.key,
+        isCustomerCopy: false,
+        lines: entry.value,
+        bytes: secBytes,
+      ),
+    );
+    secIdx++;
+  }
+
+  if (splitOrder == 'customer_first') {
+    return <SplitThermalJob>[customerJob, ...sectionJobs];
+  }
+  return <SplitThermalJob>[...sectionJobs, customerJob];
+}
