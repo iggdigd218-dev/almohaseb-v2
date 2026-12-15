@@ -1,9 +1,9 @@
 {
   "version": "1.8.17+67",
-  "sha256": "5269d9bda55a16d6504a31bf24b2b7a1d4dfe7cbe728086a434f18c0a7fe6bae",
+  "sha256": "edd9b71e41bb8fa09c7b2ce44c497048ce3fab2259c6346bbead988fdf359cda",
   "sha256Variants": {
-    "arm64": "5269d9bda55a16d6504a31bf24b2b7a1d4dfe7cbe728086a434f18c0a7fe6bae",
-    "armv7": "481696ab8e6a337048a2c7f76bef9b9eb1561a312ba5fa3c5c5b0cb080db19c7"
+    "arm64": "edd9b71e41bb8fa09c7b2ce44c497048ce3fab2259c6346bbead988fdf359cda",
+    "armv7": "fd5fddbb24d4f3b0e57e4f3e6ca138665cb3d4c5d1adf56b300ab76a59b1e025"
   },
   "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/admin-latest",
   "downloads": {
@@ -20,6 +20,6 @@
       "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/admin-latest/license-admin-armv7.apk"
     }
   },
-  "publishedAt": "2026-12-13T18:17:47Z",
+  "publishedAt": "2026-12-15T13:29:48Z",
   "notes": "• استعادة لوحة مراقبة مساحة فيرباس وحجم النقل التفصيلية (Firebase Quota) مع فحص تلقائي أولي عند غياب الكاش.\n• مزامنة إصلاحات عزل الأجهزة بالمنشأة والتحقق من الطرد (evictions) وتحديث حالة التجميد في فهرس المشتركين السريع.\n• مواءمة رقم الإصدار (v1.8.17+67) لضمان التحديث السلس فوق جميع الإصدارات السابقة دون تعارض."
 }
