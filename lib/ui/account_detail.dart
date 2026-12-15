@@ -1058,9 +1058,6 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
                   'مشاركة كشف الحساب كملف PDF',
                   style: TextStyle(fontWeight: FontWeight.w700),
                 ),
-                subtitle: const Text(
-                  'إرسال كشف حساب رسمي منسق عبر واتساب أو أي تطبيق',
-                ),
                 onTap: () => Navigator.pop(ctx, 'pdf_share'),
               ),
               ListTile(
@@ -1074,11 +1071,6 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
                 title: const Text(
                   'إرسال سجل العمليات نصياً عبر واتساب',
                   style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: Text(
-                  account.contactNumber.isNotEmpty
-                      ? 'إرسال مباشر إلى رقم العميل (${account.contactNumber})'
-                      : 'مشاركة نص كشف الحساب والرصيد النهائي',
                 ),
                 onTap: () => Navigator.pop(ctx, 'wa_text'),
               ),
@@ -1094,9 +1086,6 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
                 title: const Text(
                   'طباعة / معاينة / حفظ PDF',
                   style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: const Text(
-                  'فتح معاينة الطباعة أو الحفظ المباشر على الجهاز',
                 ),
                 onTap: () => Navigator.pop(ctx, 'pdf_print'),
               ),
@@ -2013,10 +2002,6 @@ class _TxTile extends ConsumerWidget {
                   sheetCtx.tr('عرض التفاصيل الكاملة / الفاتورة'),
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
-                subtitle: Text(
-                  sheetCtx.tr('عرض البيان الكامل وتفاصيل الأصناف والفاتورة'),
-                  style: const TextStyle(fontSize: 12),
-                ),
                 onTap: () => Navigator.pop(sheetCtx, 'view'),
               ),
               if (canEdit)
@@ -2029,12 +2014,6 @@ class _TxTile extends ConsumerWidget {
                     sheetCtx.tr('تعديل العملية'),
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
-                  subtitle: Text(
-                    sheetCtx.tr(
-                      'تعديل المبلغ أو البيان أو التاريخ وتحديث الرصيد فوراً',
-                    ),
-                    style: const TextStyle(fontSize: 12),
-                  ),
                   onTap: () => Navigator.pop(sheetCtx, 'edit'),
                 ),
               ListTile(
@@ -2046,34 +2025,25 @@ class _TxTile extends ConsumerWidget {
                   sheetCtx.tr('مشاركة سند الإشعار (واتساب / صورة)'),
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
-                subtitle: Text(
-                  sheetCtx.tr('إرسال سند العملية كصورة إشعار أو عبر واتساب'),
-                  style: const TextStyle(fontSize: 12),
-                ),
                 onTap: () => Navigator.pop(sheetCtx, 'share'),
               ),
-              if (ref.read(restaurantAccountingModeProvider))
-                ListTile(
-                  leading: const Icon(Icons.image_outlined),
-                  title: Text(
-                    sheetCtx.tr('معاينة صورة السند'),
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+              ListTile(
+                leading: const Icon(Icons.image_outlined),
+                title: Text(
+                  sheetCtx.tr(
+                    tx.image.trim().isNotEmpty || tx.attachment.trim().isNotEmpty
+                        ? 'معاينة الصورة المرفقة / السند'
+                        : 'معاينة صورة السند',
                   ),
-                  subtitle: Text(
-                    sheetCtx.tr('معاينة سند العملية وإعادة توليده أو مشاركته'),
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  onTap: () => Navigator.pop(sheetCtx, 'image'),
+                  style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
+                onTap: () => Navigator.pop(sheetCtx, 'image'),
+              ),
               ListTile(
                 leading: const Icon(Icons.print_outlined),
                 title: Text(
                   sheetCtx.tr('طباعة السند / الفاتورة (حرارية / PDF)'),
                   style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: Text(
-                  sheetCtx.tr('طباعة حرارية مباشرة أو حفظ كملف PDF'),
-                  style: const TextStyle(fontSize: 12),
                 ),
                 onTap: () => Navigator.pop(sheetCtx, 'print'),
               ),
@@ -2090,12 +2060,6 @@ class _TxTile extends ConsumerWidget {
                       color: AppColors.dangerOf(sheetCtx),
                       fontWeight: FontWeight.w800,
                     ),
-                  ),
-                  subtitle: Text(
-                    sheetCtx.tr(
-                      'نقل العملية لسلة المهملات وتحديث رصيد العميل فوراً',
-                    ),
-                    style: const TextStyle(fontSize: 12),
                   ),
                   onTap: () => Navigator.pop(sheetCtx, 'delete'),
                 ),
@@ -2306,7 +2270,7 @@ class _TxTile extends ConsumerWidget {
                   ),
                 ),
               ),
-              // 3) العمود الثالث (يسار الوسط): التفاصيل مع التفاف النص تلقائياً
+              // 3) العمود الثالث (يسار الوسط): التفاصيل مع التفاف النص تلقائياً وأيقونة المرفق
               Expanded(
                 flex: 26,
                 child: Center(
@@ -2315,16 +2279,53 @@ class _TxTile extends ConsumerWidget {
                       horizontal: 4,
                       vertical: 4,
                     ),
-                    child: Text(
-                      detailsText,
-                      textAlign: TextAlign.center,
-                      softWrap: true,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        height: 1.3,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.textOf(context),
-                      ),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          detailsText,
+                          textAlign: TextAlign.center,
+                          softWrap: true,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.3,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.textOf(context),
+                          ),
+                        ),
+                        if (tx.image.trim().isNotEmpty ||
+                            tx.attachment.trim().isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          GestureDetector(
+                            onTap: () => showReceiptPreview(
+                              context,
+                              ref,
+                              tx: tx,
+                              account: account,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.photo_camera_back_outlined,
+                                  size: 13,
+                                  color: AppColors.primaryOf(context),
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  context.tr('صورة مرفقة'),
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.primaryOf(context),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
