@@ -113,6 +113,9 @@ jobs:
         env:
           ADMIN_RTDB_REFRESH_TOKEN: ${{ secrets.ADMIN_RTDB_REFRESH_TOKEN }}
           ADMIN_REFRESH_TOKEN: ${{ secrets.ADMIN_REFRESH_TOKEN }}
+          ADMIN_SERVICE_EMAIL: ${{ secrets.ADMIN_SERVICE_EMAIL }}
+          ADMIN_SERVICE_PASSWORD: ${{ secrets.ADMIN_SERVICE_PASSWORD }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
           VER=$(grep -E '^version:' pubspec.yaml | awk '{print $2}')
           NAME="${VER%%+*}"; BUILD="${VER##*+}"
@@ -151,10 +154,12 @@ jobs:
           }
           EOF
           cat ../admin_version.json
-          # (متانة النشر) توكن مشرف اختياري + فشل ظاهر بدل الابتلاع الصامت؛
-          # وحُذف نشر قاعدة nexora-ledger الميتة (لا قارئ له إطلاقًا).
-          AUTH_SUFFIX=""
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "تخطي نشر بيان Firebase في طلبات السحب (يُنشر عند الدمج في main فقط)"
+            exit 0
+          fi
           ADMIN_TOKEN="${ADMIN_RTDB_REFRESH_TOKEN:-$ADMIN_REFRESH_TOKEN}"
+          IDTOK=""
           if [ -n "$ADMIN_TOKEN" ]; then
             IDTOK=$(curl -s -X POST \
               "https://securetoken.googleapis.com/v1/token?key=AIzaSyAh6_kGvoPvse3Mt3Yy06dmDaCpTKHp0F4" \
@@ -162,12 +167,56 @@ jobs:
               --data-urlencode "grant_type=refresh_token" \
               --data-urlencode "refresh_token=$ADMIN_TOKEN" \
               | python3 -c "import json,sys;print(json.load(sys.stdin).get('id_token',''))" 2>/dev/null || true)
-            if [ -n "$IDTOK" ]; then AUTH_SUFFIX="?auth=$IDTOK"; fi
+          fi
+          if [ -z "$IDTOK" ] && [ -n "${ADMIN_SERVICE_EMAIL:-}" ] && [ -n "${ADMIN_SERVICE_PASSWORD:-}" ]; then
+            IDTOK=$(curl -s -X POST \
+              "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=AIzaSyAh6_kGvoPvse3Mt3Yy06dmDaCpTKHp0F4" \
+              -H "Content-Type: application/json" \
+              -d "$(python3 -c "import json,os;print(json.dumps({'email':os.environ['ADMIN_SERVICE_EMAIL'],'password':os.environ['ADMIN_SERVICE_PASSWORD'],'returnSecureToken':True}))")" \
+              | python3 -c "import json,sys;print(json.load(sys.stdin).get('idToken',''))" 2>/dev/null || true)
+          fi
+          ACCESS_TOK=""
+          if [ -n "${FIREBASE_SERVICE_ACCOUNT:-}" ]; then
+            ACCESS_TOK=$(python3 - <<'PY' 2>/dev/null || true
+          import base64, json, os, subprocess, time, urllib.parse, urllib.request
+          raw = os.environ["FIREBASE_SERVICE_ACCOUNT"].strip()
+          if not raw.startswith("{"):
+              raw = base64.b64decode(raw).decode("utf-8")
+          sa = json.loads(raw)
+          hdr = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()).rstrip(b"=")
+          now = int(time.time())
+          claim = base64.urlsafe_b64encode(json.dumps({
+              "iss": sa["client_email"],
+              "scope": "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email",
+              "aud": "https://oauth2.googleapis.com/token",
+              "iat": now,
+              "exp": now + 3600,
+          }).encode()).rstrip(b"=")
+          with open("/tmp/sa_key_v2.pem", "w", encoding="utf-8") as f:
+              f.write(sa["private_key"])
+          sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", "/tmp/sa_key_v2.pem"], input=hdr + b"." + claim)
+          os.remove("/tmp/sa_key_v2.pem")
+          jwt = (hdr + b"." + claim + b"." + base64.urlsafe_b64encode(sig).rstrip(b"=")).decode()
+          data = urllib.parse.urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": jwt}).encode()
+          tok_resp = json.load(urllib.request.urlopen(urllib.request.Request("https://oauth2.googleapis.com/token", data=data), timeout=15))
+          print(tok_resp.get("access_token", ""))
+          PY
+            )
           fi
           publish_admin_manifest() {
-            if ! curl -s -f -X PUT -H "Content-Type: application/json; charset=utf-8" -d @../admin_version.json "$1$AUTH_SUFFIX"; then
-              echo "::warning::فشل نشر بيان تحديث الأدمن إلى ${1##*/} — راجع سر ADMIN_RTDB_REFRESH_TOKEN وقواعد القاعدة"
+            if [ -n "$ACCESS_TOK" ]; then
+              if curl -s -f -X PUT -H "Content-Type: application/json; charset=utf-8" -H "Authorization: Bearer $ACCESS_TOK" -d @../admin_version.json "$1"; then
+                echo "✔ تم نشر بيان تحديث الأدمن إلى ${1##*/} عبر Service Account"
+                return 0
+              fi
             fi
+            if [ -n "$IDTOK" ]; then
+              if curl -s -f -X PUT -H "Content-Type: application/json; charset=utf-8" -d @../admin_version.json "$1?auth=$IDTOK"; then
+                echo "✔ تم نشر بيان تحديث الأدمن إلى ${1##*/} عبر IDTOK"
+                return 0
+              fi
+            fi
+            echo "::warning::فشل نشر بيان تحديث الأدمن إلى ${1##*/}"
           }
           publish_admin_manifest "https://nexora-broker-default-rtdb.europe-west1.firebasedatabase.app/system/admin_version_manifest.json"
           publish_admin_manifest "https://nexora-broker-default-rtdb.europe-west1.firebasedatabase.app/workspaces/_registry/system/admin_version_manifest.json"
@@ -208,25 +257,28 @@ jobs:
           retention-days: 30
 
       - name: Attach to admin release
-        uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main'
-        with:
-          tag_name: admin-latest
-          name: 🔑 تراخيص المحاسب — أحدث إصدار موحّد (للمالك فقط)
-          body: |
-            ## ⚠️ تطبيق خاص بمالك النظام فقط — الموحّد لنظامي (المحاسب V2 + المحاسب بلاس)
-            ### 📱 للأندرويد:
-            - **الأجهزة الحديثة (64-بت):** حمّل **`license-admin.apk`** *(موقّعة V1+V2+V3 ومحاذية)*.
-            - **الأجهزة الاقتصادية (32-بت):** حمّل **`license-admin-armv7.apk`**.
-          files: |
-            license-admin.apk
-            license-admin-armv7.apk
-            admin_version.json
-          fail_on_unmatched_files: true
-          prerelease: false
-          make_latest: false
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          files=(../license-admin.apk ../license-admin-armv7.apk ../admin_version.json)
+          uploaded=0
+          for attempt in 1 2 3; do
+            echo "محاولة رفع أصول الإدارة ${attempt}/3 إلى ${GITHUB_REPOSITORY}..."
+            if gh release upload admin-latest "${files[@]}" --clobber --repo "${GITHUB_REPOSITORY}"; then
+              echo "✔ تم رفع أصول تطبيق الإدارة بنجاح في المحاولة ${attempt}"
+              uploaded=1
+              break
+            fi
+            echo "⚠️ فشلت المحاولة ${attempt}، إعادة المحاولة بعد 15 ثانية..."
+            sleep 15
+          done
+          if [ "$uploaded" -ne 1 ]; then
+            echo "::error::تعذّر رفع أصول إصدار الإدارة بعد 3 محاولات"
+            exit 1
+          fi
 
       # (2026-11-04) رفع حزمة الأدمن وبيانه إلى فرع releases (مرآة Fastly)
       # بطريقة محافظة (استنساخ + دفع عادي) حتى لا تُمسح ملفات المرآة الأخرى.
