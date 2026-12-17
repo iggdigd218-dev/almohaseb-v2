@@ -5025,9 +5025,17 @@ class _AdminSupportChatDetailScreenState
                       value: selected.contains(i),
                       dense: true,
                       title: Text(
-                        '${actions[i]['op'] ?? actions[i]['action'] ?? '?'}'
-                        ' — ${actions[i]['workspace_id'] ?? actions[i]['phone'] ?? ''}',
+                        formatAdminActionTitle(actions[i]),
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
                       ),
+                      subtitle: (actions[i]['body'] != null && asStr(actions[i]['body']).isNotEmpty)
+                          ? Text(
+                              asStr(actions[i]['body']),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11),
+                            )
+                          : null,
                       onChanged: (v) => setLocal(() {
                         if (v == true) {
                           selected.add(i);
@@ -5669,6 +5677,9 @@ class _OwnerCompanionScreenState extends State<OwnerCompanionScreen> {
           _liveChunkBuffer = '';
         });
         _scrollToBottom();
+        if (pendingAdminActions.isNotEmpty) {
+          unawaited(_showPendingAdminActions());
+        }
       }
     } catch (e) {
       if (mounted && _requestToken == myToken) {
@@ -5700,6 +5711,103 @@ class _OwnerCompanionScreenState extends State<OwnerCompanionScreen> {
         _scrollToBottom();
       }
     }
+  }
+
+  /// نافذة اعتماد الأوامر الإدارية في شاشة الرفيق الشخصي — لا تنفيذ بلا ضغط المشرف
+  Future<void> _showPendingAdminActions() async {
+    if (!mounted) return;
+    final actions = List<Map<String, dynamic>>.from(pendingAdminActions);
+    if (actions.isEmpty) return;
+    final selected = <int>{...List<int>.generate(actions.length, (i) => i)};
+    final approved = await showDialog<List<int>>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('أوامر إدارية مقترحة (${actions.length})'),
+        content: SizedBox(
+          width: 440,
+          child: StatefulBuilder(
+            builder: (bctx, setLocal) {
+              return SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < actions.length; i++)
+                      CheckboxListTile(
+                        value: selected.contains(i),
+                        dense: true,
+                        title: Text(
+                          formatAdminActionTitle(actions[i]),
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        subtitle: (actions[i]['body'] != null &&
+                                asStr(actions[i]['body']).isNotEmpty)
+                            ? Text(
+                                asStr(actions[i]['body']),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11),
+                              )
+                            : null,
+                        onChanged: (v) => setLocal(() {
+                          if (v == true) {
+                            selected.add(i);
+                          } else {
+                            selected.remove(i);
+                          }
+                        }),
+                      ),
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Text(
+                        'لن يُنفَّذ أي أمر دون موافقتك الصريحة، ويُسجَّل كل إجراء في سجل النظام.',
+                        style: TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              clearPendingAdminActions();
+              Navigator.pop(ctx, <int>[]);
+            },
+            child: const Text('تجاهل الكل'),
+          ),
+          FilledButton.icon(
+            icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
+            onPressed: () => Navigator.pop(ctx, selected.toList()..sort()),
+            label: const Text('تنفيذ المعتمد'),
+          ),
+        ],
+      ),
+    );
+    clearPendingAdminActions();
+    if (approved == null || approved.isEmpty) return;
+    for (final i in approved) {
+      if (i < 0 || i >= actions.length) continue;
+      final cmd = actions[i];
+      try {
+        final res = await Rtdb.instance.executeAiAdminCommand(cmd);
+        if (mounted && res.isNotEmpty) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text(res)));
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('$e'), backgroundColor: Colors.red));
+        }
+      }
+    }
+    adminRefreshTick.value++;
+    if (mounted) setState(() {});
   }
 
   void _clearSession() {
@@ -5784,6 +5892,42 @@ class _OwnerCompanionScreenState extends State<OwnerCompanionScreen> {
             ],
           ),
         ),
+
+        // شريط تنبيه بوجود أوامر إدارية مقترحة بانتظار الاعتماد
+        if (pendingAdminActions.isNotEmpty)
+          Container(
+            margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF5F3FF),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFF8B5CF6)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.pending_actions_rounded,
+                    color: Color(0xFF7C3AED), size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'يوجد ${pendingAdminActions.length} إجراء إداري مقترح بانتظار موافقتك',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF5B21B6),
+                    ),
+                  ),
+                ),
+                FilledButton.tonal(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: _showPendingAdminActions,
+                  child: const Text('مراجعة واعتماد'),
+                ),
+              ],
+            ),
+          ),
 
         // 2) تنبيه واضح عند عدم إدخال مفتاح الواجهة (API Key) يطلب الضغط على الترس لضبط الإعدادات
         if (!hasKey)

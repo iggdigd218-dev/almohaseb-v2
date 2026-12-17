@@ -105,6 +105,17 @@ class Rtdb {
   Rtdb._();
   static final Rtdb instance = Rtdb._();
 
+  /// مُنشئ مخصص لأغراض الاختبارات البرمجية لتجاوز الـ client وعنوان القاعدة والتوكن.
+  Rtdb.testInstance({
+    http.Client? client,
+    String? baseUrl,
+    String? adminToken,
+  }) {
+    if (client != null) clientOverride = client;
+    if (baseUrl != null) this.baseUrl = baseUrl;
+    if (adminToken != null) authToken = adminToken;
+  }
+
   final http.Client _client = http.Client();
   http.Client? clientOverride;
   http.Client get _http => clientOverride ?? _client;
@@ -3979,41 +3990,98 @@ extension RtdbMetrics on Rtdb {
     final buf = StringBuffer();
     buf.writeln('\n=== [بنية النظام والصلاحيات التنفيذية الكاملة لمساعد الأدمن الذكي (Gemini)] ===');
     buf.writeln(
-      'أنت تمتلك صلاحيات الإدارة الكاملة (Full Admin Privileges) والوصول المباشر لعقد السحابة في منظومة "المحاسب بلاس" وتطبيق الإدارة (Admin App):\n'
-      '- عقد المساحات: `/workspaces/{ws}/meta` (تضم `password_hash`, `owner_email`, `phone`, `store_name`) و `/workspaces/{ws}/subscription`.\n'
-      '- فهارس التحقق السحابية: `/workspaces/_registry/phones_index/{phoneKey}` و `/workspaces/_registry/emails_index/{emailKey}`.\n'
-      '- طلبات استعادة كلمات المرور: `/workspaces/_registry/password_reset_requests/{ws}` وحزم `nexora-ai-rpc` المشفرة بتوقيع SHA-256.\n'
-      '- ملاحظة أمنية: يُمنع تغيير كلمة مرور العميل مباشرة من الإدارة؛ يتم فقط توليد كود استرجاع لمرة واحدة (60 دقيقة).\n'
-      '- لتنفيذ أي إجراء إداري فعلي في السحابة فوراً أثناء ردك، أدرج في نهاية ردك وسم أمر تنفيذي بصيغة JSON واحدة أو أكثر على الشكل التالي:\n'
-      '  <admin_action>{"op":"reset_password_by_phone","phone":"PHONE_NUMBER","workspace_id":"OPTIONAL_WS_ID"}</admin_action>\n'
-      '  أو للتحقق من رقم هاتف في phones_index:\n'
-      '  <admin_action>{"op":"verify_phone","phone":"PHONE_NUMBER"}</admin_action>\n'
-      '  أو لقفل/فك تجميد منشأة:\n'
-      '  <admin_action>{"op":"toggle_freeze","workspace_id":"WS_ID","freeze":true}</admin_action>\n'
-      '  أو لفك ارتباط أجهزة منشأة:\n'
-      '  <admin_action>{"op":"unlink_device","workspace_id":"WS_ID"}</admin_action>\n'
-      '  أو لإرسال إشعار مباشر لمنشأة:\n'
-      '  <admin_action>{"op":"send_alert","workspace_id":"WS_ID","title":"العنوان","body":"النص"}</admin_action>',
+      'أنت تمتلك صلاحيات الإدارة الكاملة (Full Admin Privileges) والوصول المباشر لعقد السحابة في منظومة "المحاسب بلاس" وتطبيق الإدارة (Admin App).\n'
+      'قواعد العمل والأمان الصارمة:\n'
+      '1. الحفاظ المطلق على عزل المنشآت وسرية بيانات العملاء (Multi-Tenant Isolation).\n'
+      '2. لمنع الهلوسة والخطأ، أي إجراء تنفيذي تقترحه يُعرض على المشرف للموافقة الصريحة بضغطة زر واحدة قبل إرساله للسحابة.\n'
+      '3. لإدراج إجراء تنفيذي للمشرف، أدرج في نهاية ردك وسماً برمجياً بصيغة JSON:\n'
+      '   - إرسال إشعار فوري لجميع المشتركين في كافة التطبيقات:\n'
+      '     <admin_action>{"op":"broadcast_notification","title":"العنوان","body":"النص"}</admin_action>\n'
+      '   - جدولة إشعار يومي يظهر للعملاء في ساعة محددة (نظام 24 ساعة):\n'
+      '     <admin_action>{"op":"schedule_notification","title":"العنوان","body":"النص","hour":14,"minute":30,"enabled":true}</admin_action>\n'
+      '   - حذف إشعار مجدول:\n'
+      '     <admin_action>{"op":"delete_scheduled_notification","id":"RULE_ID"}</admin_action>\n'
+      '   - إرسال تنبيه مخصص لمنشأة محددة في تطبيق المحاسب:\n'
+      '     <admin_action>{"op":"send_alert","workspace_id":"WS_ID","title":"العنوان","body":"النص"}</admin_action>\n'
+      '   - تجميد وقفل منشأة أو فك تجميدها:\n'
+      '     <admin_action>{"op":"toggle_freeze","workspace_id":"WS_ID","freeze":true}</admin_action>\n'
+      '   - فك ارتباط أجهزة منشأة:\n'
+      '     <admin_action>{"op":"unlink_device","workspace_id":"WS_ID"}</admin_action>\n'
+      '   - توليد كود استرجاع كلمة المرور للعميل:\n'
+      '     <admin_action>{"op":"reset_password_by_phone","phone":"PHONE_OR_WS"}</admin_action>\n'
+      '   - تمديد اشتراك منشأة:\n'
+      '     <admin_action>{"op":"extend_subscription","workspace_id":"WS_ID","days":30}</admin_action>',
     );
 
+    final queryText = (userQuery ?? '').trim();
+    final queryLower = queryText.toLowerCase();
+
     try {
-      final subs = await recentSubscribers(limit: 40, includeAbandoned: true)
+      final allSubs = await recentSubscribers(limit: 500, includeAbandoned: true)
           .timeout(const Duration(seconds: 8), onTimeout: () => const []);
-      if (subs.isNotEmpty) {
-        buf.writeln('\n--- قائمة المساحات والمنشآت المسجلة حالياً (${subs.length}) ---');
-        for (final s in subs.take(30)) {
-          buf.writeln(
-            '• المنشأة: "${s.storeName.isNotEmpty ? s.storeName : s.workspaceId}" | '
-            'المعرف: ${s.workspaceId} | المسؤول: ${s.clientName.isNotEmpty ? s.clientName : "—"} | '
-            'الهاتف: ${s.phone.isNotEmpty ? s.phone : "—"} | البريد: ${s.ownerEmail.isNotEmpty ? s.ownerEmail : "—"} | '
-            'الحالة: ${s.isFrozen ? "معلق" : s.status} | الأجهزة: ${s.activeDevices}/${s.maxDevices}',
-          );
+      if (allSubs.isNotEmpty) {
+        final totalCount = allSubs.length;
+        final activeCount = allSubs.where((s) => s.status == 'active' && !s.isFrozen).length;
+        final frozenCount = allSubs.where((s) => s.isFrozen).length;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final expiringCount = allSubs.where((s) => s.expiresAtMs > nowMs && (s.expiresAtMs - nowMs) <= const Duration(days: 7).inMilliseconds).length;
+        final expiredCount = allSubs.where((s) => s.expiresAtMs > 0 && s.expiresAtMs <= nowMs).length;
+
+        buf.writeln('\n--- إحصائيات المشتركين والمنشآت الحالية ---');
+        buf.writeln('• إجمالي المنشآت: $totalCount | النشطة: $activeCount | المجمدة: $frozenCount | توشك على الانتهاء (خلال 7 أيام): $expiringCount | المنتهية: $expiredCount');
+
+        final tokens = queryLower
+            .split(RegExp(r'[\s,;:?؟!]'))
+            .map((t) => t.trim())
+            .where((t) => t.length >= 2 && !{'هل', 'من', 'عن', 'في', 'ما', 'كم', 'هو', 'هي', 'أن', 'مع', 'أو', 'إلى', 'على', 'لو', 'لا', 'ثم'}.contains(t))
+            .toList();
+
+        List<SubscriberEntry> matchingSubs = [];
+        if (tokens.isNotEmpty) {
+          matchingSubs = allSubs.where((s) {
+            final target = '${s.storeName} ${s.clientName} ${s.phone} ${s.ownerEmail} ${s.workspaceId} ${s.status}'.toLowerCase();
+            return tokens.any((tok) => target.contains(tok));
+          }).toList();
+        }
+
+        if (matchingSubs.isNotEmpty) {
+          buf.writeln('\n--- المنشآت المطابقة لاستفسار المشرف (${matchingSubs.length}) ---');
+          for (final s in matchingSubs.take(25)) {
+            final daysLeft = s.expiresAtMs > nowMs ? ((s.expiresAtMs - nowMs) / 86400000).ceil() : 0;
+            buf.writeln(
+              '• المنشأة: "${s.storeName.isNotEmpty ? s.storeName : s.workspaceId}" | '
+              'المعرف: ${s.workspaceId} | المسؤول: ${s.clientName.isNotEmpty ? s.clientName : "—"} | '
+              'الهاتف: ${s.phone.isNotEmpty ? s.phone : "—"} | البريد: ${s.ownerEmail.isNotEmpty ? s.ownerEmail : "—"} | '
+              'الحالة: ${s.isFrozen ? "مجمدة/معلقة" : s.status} | الصلاحية: ${daysLeft > 0 ? "$daysLeft يوم متبقي" : "منتهي"} | الأجهزة: ${s.activeDevices}/${s.maxDevices}',
+            );
+          }
+        } else {
+          buf.writeln('\n--- عينة من أحدث المنشآت والمشتركين ---');
+          for (final s in allSubs.take(20)) {
+            buf.writeln(
+              '• المنشأة: "${s.storeName.isNotEmpty ? s.storeName : s.workspaceId}" | '
+              'المعرف: ${s.workspaceId} | المسؤول: ${s.clientName.isNotEmpty ? s.clientName : "—"} | '
+              'الهاتف: ${s.phone.isNotEmpty ? s.phone : "—"} | '
+              'الحالة: ${s.isFrozen ? "مجمد" : s.status} | الأجهزة: ${s.activeDevices}/${s.maxDevices}',
+            );
+          }
         }
       }
     } catch (_) {}
 
-    // إذا كان هناك تركيز على منشأة معينة أو رقم هاتف في رسالة المستخدم، نفحص phones_index مباشرًة
-    final queryText = (userQuery ?? '').trim();
+    try {
+      final scheduled = await getScheduledNotifications();
+      if (scheduled.isNotEmpty) {
+        buf.writeln('\n--- الإشعارات التلقائية المجدولة حالياً (${scheduled.length}) ---');
+        for (final r in scheduled) {
+          final h = (r['hour'] as num?)?.toInt() ?? 0;
+          final m = (r['minute'] as num?)?.toInt() ?? 0;
+          final tStr = '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
+          buf.writeln('• معرف: "${r['id']}" | الوقت: $tStr | مفعل: ${r['enabled'] != false} | العنوان: "${r['title']}" | النص: "${r['body']}"');
+        }
+      }
+    } catch (_) {}
+
     final packet = decodeAndVerifyAiRecoveryPacket(queryText);
     if (packet != null) {
       buf.writeln('\n--- فحص حزمة nexora-ai-rpc المشفرة في الرسالة ---');
@@ -4070,6 +4138,64 @@ extension RtdbMetrics on Rtdb {
   Future<String> executeAiAdminCommand(Map<String, dynamic> cmd) async {
     final op = asStr(cmd['op'] ?? cmd['action']).trim().toLowerCase();
     switch (op) {
+      case 'broadcast_notification':
+      case 'send_broadcast':
+      case 'broadcast_alert':
+        final title = asStr(cmd['title']).trim();
+        final body = asStr(cmd['body'] ?? cmd['message']).trim();
+        if (body.isEmpty) return '⚠️ نص الإشعار العام مطلوب.';
+        await sendBroadcastNotification(
+          title: title.isNotEmpty ? title : 'تنبيه من الإدارة',
+          body: body,
+        );
+        return '📢 [تنفيذ آلي من المساعد الذكي]: تم إرسال الإشعار العام لجميع أجهزة العملاء بنجاح.';
+
+      case 'schedule_notification':
+      case 'save_scheduled_notification':
+        final title = asStr(cmd['title']).trim();
+        final body = asStr(cmd['body'] ?? cmd['message']).trim();
+        final hour = (cmd['hour'] as num?)?.toInt() ?? 10;
+        final minute = (cmd['minute'] as num?)?.toInt() ?? 0;
+        final enabled = cmd['enabled'] != false && asStr(cmd['enabled']) != 'false';
+        final id = asStr(cmd['id']).trim();
+        if (body.isEmpty) return '⚠️ نص الإشعار المجدول مطلوب.';
+        await saveScheduledNotification(
+          id: id.isNotEmpty ? id : null,
+          title: title.isNotEmpty ? title : 'إشعار مجدول',
+          body: body,
+          hour: hour,
+          minute: minute,
+          enabled: enabled,
+        );
+        final timeStr = '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}';
+        return '⏰ [تنفيذ آلي من المساعد الذكي]: تم حفظ وجدولة الإشعار اليومي في الساعة ($timeStr) بنجاح.';
+
+      case 'delete_scheduled_notification':
+      case 'remove_scheduled_notification':
+        final id = asStr(cmd['id'] ?? cmd['rule_id']).trim();
+        if (id.isEmpty) return '⚠️ معرف قاعدة الإشعار المجدول مطلوب.';
+        await deleteScheduledNotification(id);
+        return '🗑️ [تنفيذ آلي من المساعد الذكي]: تم حذف الإشعار المجدول ($id) بنجاح.';
+
+      case 'extend_subscription':
+      case 'renew_subscription':
+      case 'renew_license':
+        final ws = asStr(cmd['workspace_id'] ?? cmd['workspaceId']).trim();
+        final days = (cmd['days'] as num?)?.toInt() ?? 30;
+        if (ws.isEmpty) return '⚠️ معرف المنشأة مطلوب.';
+        final duration = days >= 365
+            ? PlanDuration.year
+            : (days >= 90 ? PlanDuration.quarter : PlanDuration.month);
+        await activate(
+          rawInput: ws,
+          planType: 'enterprise',
+          duration: duration,
+          maxDevices: (cmd['max_devices'] as num?)?.toInt() ?? 2,
+          extend: true,
+          respectMaxDevices: true,
+        );
+        return '✅ [تنفيذ آلي من المساعد الذكي]: تم تمديد اشتراك المنشأة ($ws) بنجاح.';
+
       case 'change_password':
       case 'admin_update_password':
         return '⛔ تم إلغاء التغيير المباشر لكلمة المرور من الإدارة؛ استخدم نافذة «توليد كود استرجاع كلمة المرور» ليختار العميل كلمة مروره بنفسه.';
@@ -4124,6 +4250,55 @@ extension RtdbMetrics on Rtdb {
   }
 }
 
+
+
+/// تنسيق عنوان واضح ومباشر للأمر الإداري المقترح من المساعد الذكي
+String formatAdminActionTitle(Map<String, dynamic> act) {
+  final op = asStr(act['op'] ?? act['action']).trim().toLowerCase();
+  switch (op) {
+    case 'broadcast_notification':
+    case 'send_broadcast':
+    case 'broadcast_alert':
+      final t = asStr(act['title']).trim();
+      final b = asStr(act['body'] ?? act['message']).trim();
+      return '📢 إرسال إشعار عام للعملاء: ${t.isNotEmpty ? t : b}';
+    case 'schedule_notification':
+    case 'save_scheduled_notification':
+      final h = (act['hour'] as num?)?.toInt() ?? 10;
+      final m = (act['minute'] as num?)?.toInt() ?? 0;
+      final t = asStr(act['title']).trim();
+      final timeStr =
+          '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
+      return '⏰ جدولة إشعار يومي ($timeStr): ${t.isNotEmpty ? t : asStr(act['body'])}';
+    case 'delete_scheduled_notification':
+    case 'remove_scheduled_notification':
+      return '🗑️ حذف إشعار مجدول: ${act['id'] ?? act['rule_id'] ?? ''}';
+    case 'send_alert':
+      final ws = asStr(act['workspace_id'] ?? act['workspaceId']).trim();
+      final t = asStr(act['title']).trim();
+      return '📩 إرسال تنبيه مباشر للمنشأة ($ws): ${t.isNotEmpty ? t : asStr(act['body'])}';
+    case 'toggle_freeze':
+      final ws = asStr(act['workspace_id'] ?? act['workspaceId']).trim();
+      final freeze = act['freeze'] == true || asStr(act['freeze']) == 'true';
+      return '${freeze ? "🛑 تجميد وقفل" : "🔓 فك تجميد"} المنشأة: $ws';
+    case 'unlink_device':
+      final ws = asStr(act['workspace_id'] ?? act['workspaceId']).trim();
+      return '📱 فك ارتباط الأجهزة للمنشأة: $ws';
+    case 'reset_password_by_phone':
+    case 'smart_recovery':
+      final p = asStr(act['phone'] ?? act['phone_key']).trim();
+      return '🔑 كود استرجاع كلمة المرور للرقم: $p';
+    case 'extend_subscription':
+    case 'renew_subscription':
+    case 'renew_license':
+      final ws = asStr(act['workspace_id'] ?? act['workspaceId']).trim();
+      final d = act['days'] ?? 30;
+      return '⏳ تمديد ترخيص المنشأة ($ws) لمدة $d يوماً';
+    default:
+      final target = act['workspace_id'] ?? act['phone'] ?? act['title'] ?? '';
+      return '$op${target.toString().isNotEmpty ? ' — $target' : ''}';
+  }
+}
 
 String _pick(dynamic a, dynamic b, String dflt) {
   final sa = asStr(a);
@@ -4229,9 +4404,24 @@ const String kOwnerSystemInstruction = '''
   1. تكيّف فوراً مع موضوع المستخدم ومزاجه؛ إذا أراد فضفضة عامة أو نقاشاً حراً فتحدث معه كصديق واقعي في جلسة سمر، ولا تجرّ الحديث أبداً نحو البرمجة أو الأكواد ما لم يطلب هو ذلك صراحة.
   2. تحدث بلهجة عربية عفوية وودودة، بلا مقدمات ترحيبية رسمية مكررة ("أهلاً بك كيف أساعدك اليوم") وبلا أسلوب روبوتي.
   3. كن موجزاً ومركزاً وذا لمسة ذكية؛ لا تكتب مقالات طويلة إلا إذا استدعى النقاش ذلك.
-- صلاحيات الإدارة والتحكم بالمنشآت (Full Admin Control):
-  عندما يسألك المدير عن المنشآت، التراخيص، الهواتف المسجلة في `phones_index`، أو يطلب منك تغيير كلمة مرور منشأة، أو معالجة حزمة استعادة مشفرة (`nexora-ai-rpc`)، أو تجميد/فك تجميد منشأة، فلديك الصلاحيات الكاملة للوصول لبيانات المساحات وتنفيذ الأوامر الإدارية مباشرة عبر وسوم `<admin_action>{...}</admin_action>`.
-''';
+  4. كن دقيقاً جداً في الأرقام وأسماء المنشآت؛ لا تخترع أو تهلوس بأي أسماء منشآت أو هواتف أو إحصائيات غير موجودة في بيانات السياق الحي أمامك.
+- صلاحيات الإدارة والتحكم بالمنشآت والإشعارات المتقدمة (Full Admin Control & Notifications):
+  عندما يسألك المدير عن المنشآت، التراخيص، الهواتف المسجلة في `phones_index`، أو يطلب منك:
+  1. إرسال إشعار عام للعملاء: اقترح صياغة ممتازة وموجزة وضع وسم:
+     <admin_action>{"op":"broadcast_notification","title":"العنوان","body":"النص"}</admin_action>
+  2. جدولة إشعار يومي في وقت محدد:
+     <admin_action>{"op":"schedule_notification","title":"العنوان","body":"النص","hour":14,"minute":30,"enabled":true}</admin_action>
+  3. إرسال تنبيه مباشر لمنشأة معينة في تطبيق المحاسب:
+     <admin_action>{"op":"send_alert","workspace_id":"WS_ID","title":"العنوان","body":"النص"}</admin_action>
+  4. تجميد أو فك تجميد منشأة:
+     <admin_action>{"op":"toggle_freeze","workspace_id":"WS_ID","freeze":true}</admin_action>
+  5. فك ارتباط أجهزة منشأة لتغيير الجهاز:
+     <admin_action>{"op":"unlink_device","workspace_id":"WS_ID"}</admin_action>
+  6. معالجة طلب استرجاع كلمة المرور للعميل:
+     <admin_action>{"op":"reset_password_by_phone","phone":"PHONE_NUMBER"}</admin_action>
+  7. تمديد أو تجديد ترخيص منشأة:
+     <admin_action>{"op":"extend_subscription","workspace_id":"WS_ID","days":30}</admin_action>
+  - وضّح للمدير دائماً أن الأمر جاهز بانتظار موافقته واعتماده بضغطة زر واحدة لتنفيذه في السحابة.''';
 
 /// الموجه الرسمي للنمط الثاني: الدعم الفني للمستخدمين (Client Support Mode).
 const String kClientSupportSystemInstruction = '''
