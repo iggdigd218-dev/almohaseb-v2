@@ -1,4 +1,4 @@
-// 🔑 نماذج بيانات نظام التراخيص المعزول — تطبيق إدارة التراخيص (Nexora License Admin).
+// 🔑 نماذج بيانات نظام التراخيص المعزول — تطبيق إدارة التراخيص (Almohaseb License Admin).
 //
 // يحتوي هذا الملف على كافة النماذج المهيكلة والمعزولة لنظام التراخيص:
 //  • LicenseStatus & PlanDuration
@@ -990,4 +990,218 @@ class AdminMetrics {
     this.monthlyRevenue = 0.0,
     this.totalRevenue = 0.0,
   });
+}
+
+
+/// المفاتيح القياسية الـ 13 لمزايا اشتراك تطبيق المحاسب (Almohaseb).
+const Map<String, String> kPackageFeatureLabels = <String, String>{
+  'can_use_categories': 'التصنيفات',
+  'can_send_notifications': 'الإشعارات',
+  'can_cloud_backup': 'النسخ السحابي',
+  'can_restore_data': 'الاستعادة',
+  'can_advanced_search': 'البحث المتقدم',
+  'multi_device_sync': 'مزامنة الأجهزة',
+  'role_permissions': 'صلاحيات الأدوار',
+  'audit_log': 'سجل التدقيق',
+  'cloud_sync': 'المزامنة السحابية',
+  'multi_branch': 'تعدد الفروع',
+  'multi_user': 'تعدد المستخدمين',
+  'advanced_invoicing': 'الفوترة المتقدمة',
+  'allow_cloud_media_sync': 'مزامنة الصور السحابية',
+};
+
+Map<String, bool> defaultPackageFeatureFlags() => {
+      for (final k in kPackageFeatureLabels.keys) k: true,
+    };
+
+String summarizeEnabledFeatures(Map<String, bool> flags) {
+  final enabled = <String>[];
+  kPackageFeatureLabels.forEach((key, label) {
+    if (flags[key] == true) enabled.add(label);
+  });
+  if (enabled.isEmpty) return 'الأساسيات فقط';
+  if (enabled.length == kPackageFeatureLabels.length) {
+    return 'كافة المزايا المتقدمة (${enabled.length}/${kPackageFeatureLabels.length})';
+  }
+  return enabled.join('، ');
+}
+
+/// نموذج باقة الاشتراك القابلة للإدارة من لوحة الأدمن (/system/packages).
+class SubscriptionPackage {
+  final String id;
+  final String name;
+  final String description;
+  final double price;
+  final String currency;
+  final int durationDays;
+  final bool isLifetime;
+  final String planType;
+  final int maxDevices;
+  final Map<String, bool> features;
+  final int sortOrder;
+  final bool isActive;
+  final int updatedAt;
+
+  const SubscriptionPackage({
+    required this.id,
+    required this.name,
+    this.description = '',
+    this.price = 0.0,
+    this.currency = 'USD',
+    this.durationDays = 365,
+    this.isLifetime = false,
+    this.planType = 'enterprise',
+    this.maxDevices = 3,
+    this.features = const <String, bool>{},
+    this.sortOrder = 0,
+    this.isActive = true,
+    this.updatedAt = 0,
+  });
+
+  int get enabledFeaturesCount {
+    var count = 0;
+    for (final k in kPackageFeatureLabels.keys) {
+      if (features[k] == true) count++;
+    }
+    return count;
+  }
+
+  String get durationLabel {
+    if (isLifetime) return 'مدى الحياة ∞';
+    if (durationDays == 30) return 'شهر واحد (30 يوماً)';
+    if (durationDays == 90) return '3 أشهر (90 يوماً)';
+    if (durationDays == 180) return '6 أشهر (180 يوماً)';
+    if (durationDays == 365) return 'سنة كاملة (365 يوماً)';
+    return '$durationDays يوماً';
+  }
+
+  Map<String, bool> resolvedFeatures() {
+    final base = defaultPackageFeatureFlags();
+    if (features.isEmpty) return base;
+    for (final k in kPackageFeatureLabels.keys) {
+      base[k] = features[k] == true;
+    }
+    return base;
+  }
+
+  SubscriptionPackage copyWith({
+    String? id,
+    String? name,
+    String? description,
+    double? price,
+    String? currency,
+    int? durationDays,
+    bool? isLifetime,
+    String? planType,
+    int? maxDevices,
+    Map<String, bool>? features,
+    int? sortOrder,
+    bool? isActive,
+    int? updatedAt,
+  }) {
+    return SubscriptionPackage(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      description: description ?? this.description,
+      price: price ?? this.price,
+      currency: currency ?? this.currency,
+      durationDays: durationDays ?? this.durationDays,
+      isLifetime: isLifetime ?? this.isLifetime,
+      planType: planType ?? this.planType,
+      maxDevices: maxDevices ?? this.maxDevices,
+      features: features ?? Map<String, bool>.from(this.features),
+      sortOrder: sortOrder ?? this.sortOrder,
+      isActive: isActive ?? this.isActive,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'description': description,
+        'price': price,
+        'currency': currency,
+        'duration_days': durationDays,
+        'is_lifetime': isLifetime,
+        'plan_type': planType,
+        'max_devices': maxDevices,
+        'features': resolvedFeatures(),
+        'sort_order': sortOrder,
+        'is_active': isActive,
+        'updated_at': updatedAt > 0
+            ? updatedAt
+            : DateTime.now().millisecondsSinceEpoch,
+      };
+
+  factory SubscriptionPackage.fromJson(
+    String id,
+    Map<dynamic, dynamic> map,
+  ) {
+    final rawPrice = map['price'];
+    final price = rawPrice is num
+        ? rawPrice.toDouble()
+        : (double.tryParse('$rawPrice') ?? 0.0);
+    final rawFlags = map['features'];
+    final flags = <String, bool>{};
+    if (rawFlags is Map) {
+      rawFlags.forEach((k, v) => flags['$k'] = v == true);
+    }
+    return SubscriptionPackage(
+      id: asStr(map['id']).isNotEmpty ? asStr(map['id']) : id,
+      name: asStr(map['name']),
+      description: asStr(map['description']),
+      price: price,
+      currency: asStr(map['currency']).isNotEmpty
+          ? asStr(map['currency'])
+          : 'USD',
+      durationDays: asInt(map['duration_days'] ?? map['durationDays'], 365),
+      isLifetime: map['is_lifetime'] == true || map['isLifetime'] == true,
+      planType: asStr(map['plan_type'] ?? map['planType']).isNotEmpty
+          ? asStr(map['plan_type'] ?? map['planType'])
+          : 'enterprise',
+      maxDevices: asInt(map['max_devices'] ?? map['maxDevices'], 3).clamp(1, 100),
+      features: flags.isEmpty ? defaultPackageFeatureFlags() : flags,
+      sortOrder: asInt(map['sort_order'] ?? map['sortOrder'], 0),
+      isActive: map['is_active'] != false && map['isActive'] != false,
+      updatedAt: asMs(map['updated_at'] ?? map['updatedAt']),
+    );
+  }
+}
+
+/// القالب الرسمي لسند تفعيل أو تجديد الاشتراك — تطبيق المحاسب (Almohaseb).
+String buildAlmohasebExecutionReceipt({
+  required String storeName,
+  required String clientName,
+  required String packageName,
+  required String durationOrExpiryLabel,
+  required int maxDevices,
+  required Map<String, bool> features,
+  required String licenseKey,
+  double? amount,
+  String currency = '',
+  String paymentMethod = '',
+}) {
+  final safeStore = storeName.trim().isNotEmpty ? storeName.trim() : '—';
+  final safeClient = clientName.trim().isNotEmpty ? clientName.trim() : '—';
+  final safePkg = packageName.trim().isNotEmpty ? packageName.trim() : 'باقة مخصصة';
+  final safeKey = licenseKey.trim().isNotEmpty ? licenseKey.trim() : '—';
+  final featSummary = summarizeEnabledFeatures(features);
+  final paymentLine = (amount != null && amount > 0)
+      ? '\n💰 *المبلغ المحصّل:* $amount ${currency.trim()}${paymentMethod.trim().isNotEmpty ? ' ($paymentMethod)' : ''}'
+      : '';
+  return '''✅ *تم تفعيل اشتراكك بنجاح — تطبيق المحاسب (Almohaseb)*
+━━━━━━━━━━━━━━━━━━━━━━
+🏢 *المنشأة:* $safeStore
+👤 *العميل:* $safeClient
+📦 *الباقة:* $safePkg
+📅 *الصلاحية / الانتهاء:* $durationOrExpiryLabel
+📱 *الأجهزة المتاحة:* $maxDevices جهاز
+✨ *المزايا المفعّلة:* $featSummary
+🔑 *كود التفعيل:* $safeKey$paymentLine
+━━━━━━━━━━━━━━━━━━━━━━
+📌 *ملاحظة التفعيل:*
+افتح التطبيق مع توفّر الإنترنت (أو من الإعدادات ← الاشتراك ← التحقق الآن) وسيتم تفعيل كافة المزايا فوراً دون مسح أي بيانات.
+
+شكراً لثقتك بتطبيق المحاسب (Almohaseb) 🤍''';
 }

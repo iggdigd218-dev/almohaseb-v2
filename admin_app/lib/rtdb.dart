@@ -1,4 +1,4 @@
-// 🌐 طبقة الاتصال السحابي المعزولة لنظام التراخيص — (Nexora License Cloud Service).
+// 🌐 طبقة الاتصال السحابي المعزولة لنظام التراخيص — (Almohaseb License Cloud Service).
 //
 // ⚠️ مبدأ العزل التام (Strict Database Isolation):
 //  • هذا الملف يتعامل حصرياً مع عقد التراخيص والتحكم الإداري:
@@ -1565,6 +1565,12 @@ class Rtdb {
     int? customExpiresAtMs,
     String? statusOverride,
     bool respectMaxDevices = false,
+    Map<String, bool>? customFeatures,
+    String packageId = '',
+    String packageName = '',
+    double? packagePrice,
+    String packageCurrency = '',
+    bool sendNotification = true,
   }) async {
     final int seats;
     final String plan;
@@ -1609,22 +1615,31 @@ class Rtdb {
       'activated_at': now,
       'updated_at': now,
       'activated_by': 'license_admin',
-      'features': {
-        'can_use_categories': true,
-        'can_send_notifications': true,
-        'can_cloud_backup': true,
-        'can_restore_data': true,
-        'can_advanced_search': true,
-        'multi_device_sync': true,
-        'role_permissions': true,
-        'audit_log': true,
-        'cloud_sync': true,
-        'cloud_backup': true,
-        'multi_branch': true,
-        'multi_user': true,
-        'advanced_invoicing': true,
-      },
+      'features': customFeatures != null && customFeatures.isNotEmpty
+          ? <String, bool>{
+              ...defaultPackageFeatureFlags(),
+              ...customFeatures,
+              'cloud_backup': customFeatures['can_cloud_backup'] ?? true,
+            }
+          : <String, bool>{
+              ...defaultPackageFeatureFlags(),
+              'cloud_backup': true,
+            },
+      'allow_cloud_media_sync':
+          customFeatures?['allow_cloud_media_sync'] ?? true,
     };
+    if (packageId.trim().isNotEmpty) {
+      subPayload['package_id'] = packageId.trim();
+    }
+    if (packageName.trim().isNotEmpty) {
+      subPayload['package_name'] = packageName.trim();
+    }
+    if (packagePrice != null) {
+      subPayload['package_price'] = packagePrice;
+    }
+    if (packageCurrency.trim().isNotEmpty) {
+      subPayload['package_currency'] = packageCurrency.trim();
+    }
     if (RegExp(r'^DEVICE-', caseSensitive: false).hasMatch(rawInput.trim())) {
       final cleanDev = rawInput.trim().toUpperCase();
       subPayload['device_ref'] = cleanDev;
@@ -1716,6 +1731,26 @@ class Rtdb {
       });
     } catch (_) {}
 
+    if (sendNotification) {
+      try {
+        final expLabel = lifetime || expires > DateTime(2090).millisecondsSinceEpoch
+            ? 'دائم ∞'
+            : DateTime.fromMillisecondsSinceEpoch(expires).toIso8601String().split('T').first;
+        final pkgPart =
+            packageName.trim().isNotEmpty ? ' — الباقة: ${packageName.trim()}' : '';
+        await sendTargetedNotification(
+          ws,
+          title: extend
+              ? '🔄 تم تجديد اشتراكك بنجاح'
+              : '🎉 تم تفعيل اشتراكك بنجاح',
+          body:
+              'تطبيق المحاسب (Almohaseb)$pkgPart • الصلاحية: $expLabel • الأجهزة المتاحة: $seats',
+          isModal: true,
+          entityType: 'subscription',
+          eventKey: 'act_${effectiveStatus}_${expires}_$seats',
+        );
+      } catch (_) {}
+    }
     return ActivationResult(
       workspaceId: ws,
       planType: plan,
@@ -2565,6 +2600,20 @@ class Rtdb {
         'isFrozen': freeze,
       },
     );
+    try {
+      await sendTargetedNotification(
+        wsId,
+        title: freeze
+            ? 'تم تعليق اشتراك المنشأة'
+            : 'تم فك تعليق حسابك بنجاح',
+        body: freeze
+            ? 'تم إيقاف صلاحيات الوصول مؤقتاً من الإدارة. يرجى التواصل مع الدعم الفني.'
+            : 'عادت صلاحيات استخدام تطبيق المحاسب (Almohaseb) بالكامل.',
+        isModal: true,
+        entityType: 'subscription',
+        eventKey: 'freeze_${freeze}_${DateTime.now().millisecondsSinceEpoch}',
+      );
+    } catch (_) {}
   }
 
   /// 2. فك ارتباط المعرف (Unlink Device ID)
@@ -2599,6 +2648,17 @@ class Rtdb {
         if (maxDevices != null) 'maxDevices': maxDevices,
       },
     );
+    try {
+      final devPart = maxDevices != null ? ' • الأجهزة المتاحة: $maxDevices' : '';
+      await sendTargetedNotification(
+        wsId,
+        title: '✨ تم تحديث مزايا اشتراكك',
+        body: 'تم تحديث إعدادات ومزايا حسابك في تطبيق المحاسب (Almohaseb)$devPart.',
+        isModal: false,
+        entityType: 'subscription',
+        eventKey: 'feat_${maxDevices ?? 'keep'}_${DateTime.now().millisecondsSinceEpoch}',
+      );
+    } catch (_) {}
   }
 
   /// 4. الأجهزة المتصلة وطرد/حذف جهاز جذرياً (Multi-Device Management — Roster & Devices)
@@ -2779,6 +2839,8 @@ class Rtdb {
     required String title,
     required String body,
     bool isModal = true,
+    String entityType = '',
+    String eventKey = '',
   }) async {
     final enc = Uri.encodeComponent(wsId);
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -2791,7 +2853,133 @@ class Rtdb {
       'created_at': now,
       'createdAt': now,
       'read': false,
+      'isRead': false,
+      'is_read': false,
+      'targetWs': wsId,
+      'target_ws': wsId,
+      if (entityType.trim().isNotEmpty) 'entity_type': entityType.trim(),
+      if (eventKey.trim().isNotEmpty) 'event_key': eventKey.trim(),
     });
+  }
+
+  /// ═══ إدارة الباقات (/system/packages) — حصرية لتطبيق الإدارة ═══
+  Future<List<SubscriptionPackage>> getPackages() async {
+    final res = await _get('system/packages');
+    if (res is! Map) return [];
+    final list = <SubscriptionPackage>[];
+    res.forEach((k, v) {
+      if (v is Map) {
+        list.add(SubscriptionPackage.fromJson('$k', v));
+      }
+    });
+    list.sort((a, b) {
+      final byOrder = a.sortOrder.compareTo(b.sortOrder);
+      if (byOrder != 0) return byOrder;
+      return a.name.compareTo(b.name);
+    });
+    return list;
+  }
+
+  Future<void> savePackage(SubscriptionPackage pkg) async {
+    final id = pkg.id.trim();
+    if (id.isEmpty) throw Exception('معرّف الباقة مطلوب.');
+    await _put(
+      'system/packages/${Uri.encodeComponent(id)}',
+      pkg.copyWith(updatedAt: DateTime.now().millisecondsSinceEpoch).toJson(),
+    );
+  }
+
+  Future<void> deletePackage(String packageId) async {
+    final id = packageId.trim();
+    if (id.isEmpty) return;
+    await _delete('system/packages/${Uri.encodeComponent(id)}');
+  }
+
+  /// تفعيل اشتراك ذري عبر باقة:
+  /// 1) تحديث workspaces/$ws/subscription (المزايا + الأجهزة + المدة + اسم الباقة)
+  /// 2) تسجيل التحصيل المالي في billing_records (إن كان المبلغ > 0)
+  /// 3) إرسال إشعار فوري إلى workspaces/$ws/notifications
+  Future<ActivationResult> activateWithPackage({
+    required SubscriberEntry subscriber,
+    required SubscriptionPackage package,
+    int? overrideDurationDays,
+    bool? overrideLifetime,
+    int? overrideMaxDevices,
+    Map<String, bool>? overrideFeatures,
+    double? overrideAmount,
+    String? overrideCurrency,
+    bool extend = true,
+    String paymentMethod = 'نقداً',
+    String notes = '',
+  }) async {
+    final lifetime = overrideLifetime ?? package.isLifetime;
+    final days = overrideDurationDays ?? package.durationDays;
+    final seats = (overrideMaxDevices ?? package.maxDevices).clamp(1, 100);
+    final features = overrideFeatures ?? package.resolvedFeatures();
+    final amount = overrideAmount ?? package.price;
+    final currency = (overrideCurrency ?? package.currency).trim().isNotEmpty
+        ? (overrideCurrency ?? package.currency).trim()
+        : 'USD';
+
+    final wsRaw = subscriber.workspaceId.isNotEmpty
+        ? subscriber.workspaceId
+        : subscriber.deviceId;
+    final ws = await resolveWorkspaceId(wsRaw);
+    final now = await serverNowMs();
+    int base = now;
+    if (extend && !lifetime) {
+      final cur = await _get('workspaces/${Uri.encodeComponent(ws)}/subscription');
+      if (cur is Map) {
+        final curExp = asMs(cur['expires_at'] ?? cur['expiryDate']);
+        if (curExp > now) base = curExp;
+      }
+    }
+    final customExp = lifetime
+        ? now + const Duration(days: 36500).inMilliseconds
+        : base + Duration(days: days < 1 ? 30 : days).inMilliseconds;
+
+    final result = await activate(
+      rawInput: ws,
+      planType: package.planType,
+      duration: lifetime ? PlanDuration.lifetime : PlanDuration.year,
+      maxDevices: seats,
+      extend: extend,
+      customExpiresAtMs: customExp,
+      respectMaxDevices: true,
+      clientName: subscriber.clientName,
+      storeName: subscriber.storeName,
+      phone: subscriber.phone,
+      licenseKey: subscriber.licenseKey,
+      customFeatures: features,
+      packageId: package.id,
+      packageName: package.name,
+      packagePrice: amount,
+      packageCurrency: currency,
+      sendNotification: true,
+    );
+
+    if (amount > 0) {
+      try {
+        final record = BillingRecord(
+          id: 'bill_${DateTime.now().millisecondsSinceEpoch}',
+          workspaceId: result.workspaceId,
+          clientName: subscriber.clientName,
+          storeName: subscriber.storeName,
+          amount: amount,
+          currency: currency,
+          paymentMethod: paymentMethod,
+          durationDays: lifetime ? 36500 : days,
+          isLifetime: lifetime,
+          notes: notes.trim().isNotEmpty
+              ? '${package.name} — ${notes.trim()}'
+              : package.name,
+          timestamp: DateTime.now().millisecondsSinceEpoch,
+        );
+        await recordBillingPayment(record);
+      } catch (_) {}
+    }
+
+    return result;
   }
 
   /// 7. تسجيل الدفع والتحصيل (Billing & CRM)
@@ -4447,7 +4635,7 @@ Map<String, String> buildOpenAiCompatibleHeaders(String apiKey) =>
       'Authorization': 'Bearer ${apiKey.trim()}',
       'Content-Type': 'application/json',
       'HTTP-Referer': 'https://nexora.app',
-      'X-Title': 'Nexora Admin',
+      'X-Title': 'Almohaseb Admin',
     };
 
 /// بناء الترويسات الرسمية (محفوظ للتوافق).

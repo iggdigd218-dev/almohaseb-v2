@@ -609,7 +609,7 @@ void main() {
         expect(request.headers['Authorization'], 'Bearer sk-or-v1-live-999');
         expect(request.headers['Content-Type'], contains('application/json'));
         expect(request.headers['HTTP-Referer'], 'https://nexora.app');
-        expect(request.headers['X-Title'], 'Nexora Admin');
+        expect(request.headers['X-Title'], 'Almohaseb Admin');
 
         final body = jsonDecode(request.body) as Map<String, dynamic>;
         expect(body['model'], 'deepseek/deepseek-chat');
