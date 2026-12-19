@@ -10,7 +10,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'admin_updater.dart';
 import 'firebase_usage.dart';
-import 'license_model.dart';
 import 'packages_screen.dart';
 import 'rtdb.dart';
 
@@ -3014,7 +3013,7 @@ class _SubscriberCardState extends State<SubscriberCard> {
                         subscriber: s,
                         onActivated: () {
                           adminRefreshTick.value++;
-                          _refresh();
+                          onRefresh?.call();
                         },
                       ),
                     ),

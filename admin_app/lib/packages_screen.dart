@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:intl/intl.dart' hide TextDirection;
 import 'package:url_launcher/url_launcher.dart';
 
-import 'license_model.dart';
 import 'rtdb.dart';
 
 String _pkgFmtDate(int ms, {bool lifetime = false}) {

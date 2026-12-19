@@ -1735,7 +1735,7 @@ class Rtdb {
       try {
         final expLabel = lifetime || expires > DateTime(2090).millisecondsSinceEpoch
             ? 'دائم ∞'
-            : '${DateTime.fromMillisecondsSinceEpoch(expires).toIso8601String().split('T').first}';
+            : DateTime.fromMillisecondsSinceEpoch(expires).toIso8601String().split('T').first;
         final pkgPart =
             packageName.trim().isNotEmpty ? ' — الباقة: ${packageName.trim()}' : '';
         await sendTargetedNotification(
