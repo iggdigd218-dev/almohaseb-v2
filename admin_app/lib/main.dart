@@ -10,6 +10,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'admin_updater.dart';
 import 'firebase_usage.dart';
+import 'license_model.dart';
+import 'packages_screen.dart';
 import 'rtdb.dart';
 
 Future<void> main() async {
@@ -28,7 +30,7 @@ class AdminApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'مركز التحكم السحابي — Nexora Admin',
+      title: 'Almohaseb Admin — لوحة إدارة المحاسب',
       debugShowCheckedModeBanner: false,
       locale: const Locale('ar'),
       builder: (context, child) =>
@@ -182,7 +184,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final hasUpdate = _updateInfo?.hasUpdate ?? false;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('☁️ مركز التحكم السحابي والتراخيص',
+        title: const Text('Almohaseb Admin — إدارة المحاسب',
             style: TextStyle(fontWeight: FontWeight.w800)),
         actions: [
           IconButton(
@@ -258,10 +260,71 @@ class _HomeScreenState extends State<HomeScreen> {
               children: const [
                 ActivationScreen(),
                 SubscribersScreen(),
-                VouchersScreen(),
-                SupportInboxScreen(),
-                OwnerCompanionScreen(),
-                SystemControlScreen(),
+                DefaultTabController(
+                  length: 2,
+                  child: Column(
+                    children: [
+                      Material(
+                        color: Colors.white,
+                        child: TabBar(
+                          tabs: [
+                            Tab(
+                              icon: Icon(Icons.inventory_2_outlined, size: 18),
+                              text: 'الباقات',
+                            ),
+                            Tab(
+                              icon: Icon(Icons.confirmation_number_outlined, size: 18),
+                              text: 'أكواد الشحن',
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: TabBarView(
+                          children: [
+                            PackagesScreen(),
+                            VouchersScreen(),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                DefaultTabController(
+                  length: 3,
+                  child: Column(
+                    children: [
+                      Material(
+                        color: Colors.white,
+                        child: TabBar(
+                          tabs: [
+                            Tab(
+                              icon: Icon(Icons.headset_mic_outlined, size: 18),
+                              text: 'الدعم الفني',
+                            ),
+                            Tab(
+                              icon: Icon(Icons.psychology_alt_outlined, size: 18),
+                              text: 'رفيق المالك',
+                            ),
+                            Tab(
+                              icon: Icon(Icons.tune_outlined, size: 18),
+                              text: 'التحكم بالنظام',
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: TabBarView(
+                          children: [
+                            SupportInboxScreen(),
+                            OwnerCompanionScreen(),
+                            SystemControlScreen(),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
@@ -272,29 +335,21 @@ class _HomeScreenState extends State<HomeScreen> {
         onDestinationSelected: (i) => setState(() => _tab = i),
         destinations: const [
           NavigationDestination(
-              icon: Icon(Icons.verified_outlined),
-              selectedIcon: Icon(Icons.verified),
-              label: 'تفعيل حساب'),
+              icon: Icon(Icons.dashboard_outlined),
+              selectedIcon: Icon(Icons.dashboard),
+              label: 'الطلبات والتفعيل'),
           NavigationDestination(
               icon: Icon(Icons.people_outline),
               selectedIcon: Icon(Icons.people),
-              label: 'المشتركون'),
+              label: 'المنشآت'),
           NavigationDestination(
-              icon: Icon(Icons.confirmation_number_outlined),
-              selectedIcon: Icon(Icons.confirmation_number),
-              label: 'أكواد الشحن'),
-          NavigationDestination(
-              icon: Icon(Icons.headset_mic_outlined),
-              selectedIcon: Icon(Icons.headset_mic),
-              label: 'الدعم الفني'),
-          NavigationDestination(
-              icon: Icon(Icons.psychology_alt_outlined),
-              selectedIcon: Icon(Icons.psychology_alt),
-              label: 'رفيق المالك'),
+              icon: Icon(Icons.inventory_2_outlined),
+              selectedIcon: Icon(Icons.inventory_2),
+              label: 'الباقات والأكواد'),
           NavigationDestination(
               icon: Icon(Icons.tune_outlined),
               selectedIcon: Icon(Icons.tune),
-              label: 'مركز التحكم'),
+              label: 'الدعم والنظام'),
         ],
       ),
     );
@@ -1838,21 +1893,20 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
     String method,
   ) {
     final expStr = fmtDate(r.expiresAtMs, lifetime: r.lifetime);
-    final receiptText = '''
-══════════════════════════════
- 🧾 سند تجديد ترخيص نظام Nexora
-══════════════════════════════
-المنشأة: ${s.storeName.isNotEmpty ? s.storeName : '—'}
-المسؤول: ${s.clientName.isNotEmpty ? s.clientName : '—'}
-الهاتف: ${s.phone.isNotEmpty ? s.phone : '—'}
-كود الترخيص: ${s.licenseKey}
-تاريخ التجديد: ${DateFormat('yyyy/MM/dd hh:mm a', 'ar').format(DateTime.now())}
-صالح حتى: $expStr
-المبلغ المحصل: $amount $currency
-طريقة الدفع: $method
-══════════════════════════════
-شكراً لثقتكم بنظام Nexora Ledger
-''';
+    final receiptText = buildAlmohasebExecutionReceipt(
+      storeName: s.storeName,
+      clientName: s.clientName,
+      packageName: r.planType == 'enterprise' ? 'باقة الأعمال' : 'باقة فردية',
+      durationOrExpiryLabel: expStr,
+      maxDevices: r.maxDevices,
+      features: s.featureFlags.isEmpty
+          ? defaultPackageFeatureFlags()
+          : s.featureFlags,
+      licenseKey: s.licenseKey,
+      amount: amount,
+      currency: currency,
+      paymentMethod: method,
+    );
 
     showDialog<void>(
       context: context,
@@ -2941,6 +2995,30 @@ class _SubscriberCardState extends State<SubscriberCard> {
                       onPressed: () => callPhone(context, s.phone),
                     ),
                     ActionChip(
+                      avatar: const Icon(Icons.inventory_2_outlined,
+                          size: 14, color: Color(0xFF0284C7)),
+                      label: const Text('تفعيل باقة',
+                          style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF0284C7))),
+                      backgroundColor:
+                          const Color(0xFF0284C7).withValues(alpha: .08),
+                      side: BorderSide(
+                          color:
+                              const Color(0xFF0284C7).withValues(alpha: .2)),
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => showPackageActivationDialog(
+                        context,
+                        subscriber: s,
+                        onActivated: () {
+                          adminRefreshTick.value++;
+                          _refresh();
+                        },
+                      ),
+                    ),
+                    ActionChip(
                       avatar: const Icon(Icons.chat_bubble_outline,
                           size: 14, color: Color(0xFF16A34A)),
                       label: const Text('واتساب بنقرة',
@@ -2959,7 +3037,7 @@ class _SubscriberCardState extends State<SubscriberCard> {
                         context,
                         s.phone,
                         msg:
-                            'مرحباً ${s.clientName.isNotEmpty ? s.clientName : ''}، بخصوص ترخيص تطبيق Nexora Ledger.',
+                            'السلام عليكم ${s.clientName.isNotEmpty ? s.clientName : ''}، بخصوص اشتراك تطبيق المحاسب (Almohaseb).',
                       ),
                     ),
                     ActionChip(
@@ -2983,7 +3061,7 @@ class _SubscriberCardState extends State<SubscriberCard> {
                             : (s.clientName.isNotEmpty ? s.clientName : 'عميلنا العزيز');
                         final expStr = fmtDate(s.expiryDate, lifetime: lifetime);
                         final reminderMsg =
-                            'مرحباً $storeTitle، نود تذكيركم بأن ترخيص البرنامج سينتهي بتاريخ $expStr، للتجديد يرجى التواصل معنا.';
+                            'السلام عليكم $storeTitle، نود تذكيركم بأن اشتراك تطبيق المحاسب (Almohaseb) سينتهي بتاريخ $expStr، للتجديد يرجى التواصل معنا.';
                         openWhatsApp(context, s.phone, msg: reminderMsg);
                       },
                     ),
@@ -3247,6 +3325,22 @@ class _SubscriberCardState extends State<SubscriberCard> {
                 ),
               ),
               const Divider(),
+              ListTile(
+                leading: const Icon(Icons.inventory_2_outlined, color: Color(0xFF0284C7)),
+                title: const Text('تفعيل / ترقية عبر باقة'),
+                subtitle: const Text('اختيار باقة جاهزة وتعبئة المدة والأجهزة والمزايا تلقائياً'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  showPackageActivationDialog(
+                    context,
+                    subscriber: entry,
+                    onActivated: () {
+                      adminRefreshTick.value++;
+                      onRefresh?.call();
+                    },
+                  );
+                },
+              ),
               ListTile(
                 leading: Icon(
                   entry.isFrozen ? Icons.lock_open_rounded : Icons.lock_person_rounded,
@@ -4242,7 +4336,7 @@ class _VouchersScreenState extends State<VouchersScreen> {
                                         icon: const Icon(Icons.share, size: 16),
                                         onPressed: () {
                                           final shareMsg =
-                                              'كود تفعيل اشتراكك في نظام Nexora:\n${v.code}\nصالح لمدة: ${v.durationLabel}\nاشحن الكود من شاشة تفاصيل الاشتراك بالتطبيق.';
+                                              'كود تفعيل اشتراكك في تطبيق المحاسب (Almohaseb):\n${v.code}\nصالح لمدة: ${v.durationLabel}\nاشحن الكود من الإعدادات ← تفاصيل الاشتراك داخل التطبيق.';
                                           Clipboard.setData(ClipboardData(text: shareMsg));
                                           ScaffoldMessenger.of(context).showSnackBar(
                                             const SnackBar(content: Text('تم نسخ رسالة المشاركة للكود ✓')),
