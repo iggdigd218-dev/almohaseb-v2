@@ -4,8 +4,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/database.dart';
+import '../core/accounting_settings.dart';
 import '../core/format.dart';
 import '../core/models.dart';
+import '../core/restaurant_ops.dart';
 
 /// سطر في سلة نقطة البيع.
 class CartEntry {
@@ -14,6 +16,7 @@ class CartEntry {
   final double unitPrice;
   final String unitName;
   final double unitFactor;
+  final String note;
 
   const CartEntry({
     required this.item,
@@ -21,6 +24,7 @@ class CartEntry {
     required this.unitPrice,
     this.unitName = '',
     this.unitFactor = 1.0,
+    this.note = '',
   });
 
   String get resolvedUnitName {
@@ -43,6 +47,7 @@ class CartEntry {
     double? unitPrice,
     String? unitName,
     double? unitFactor,
+    String? note,
   }) =>
       CartEntry(
         item: item ?? this.item,
@@ -50,6 +55,7 @@ class CartEntry {
         unitPrice: unitPrice ?? this.unitPrice,
         unitName: unitName ?? this.unitName,
         unitFactor: unitFactor ?? this.unitFactor,
+        note: note ?? this.note,
       );
 
   Map<String, dynamic> toJson() => {
@@ -58,6 +64,7 @@ class CartEntry {
         'unitPrice': unitPrice,
         'unitName': unitName,
         'unitFactor': effectiveUnitFactor,
+        if (note.trim().isNotEmpty) 'note': note.trim(),
       };
 
   factory CartEntry.fromJson(Map<String, dynamic> json) {
@@ -68,6 +75,7 @@ class CartEntry {
       unitPrice: (json['unitPrice'] as num?)?.toDouble() ?? 0.0,
       unitName: '${json['unitName'] ?? ''}'.trim(),
       unitFactor: (rawFactor.isFinite && rawFactor > 0) ? rawFactor : 1.0,
+      note: '${json['note'] ?? ''}'.trim(),
     );
   }
 }
@@ -89,7 +97,9 @@ class PosDraft {
 
   final String payment; // cash | electronic | credit | partial
   final String electronicProvider; // جيب | جوالي | ون كاش | كريمي | حاسب
-  final String orderType; // dine_in | takeaway
+  final String orderType; // dine_in | takeaway | delivery
+  final String deliveryFeeText;
+  final String deliveryInfoText;
   final String paidText;
   final String discountText;
   final bool discountIsPercent;
@@ -98,6 +108,7 @@ class PosDraft {
   final String? holdLabel;
   final DateTime? heldAt;
   final String? holdId;
+  final int currencyDecimals;
 
   const PosDraft({
     this.cart = const {},
@@ -106,6 +117,8 @@ class PosDraft {
     this.payment = 'cash',
     this.electronicProvider = 'جيب',
     this.orderType = 'dine_in',
+    this.deliveryFeeText = '',
+    this.deliveryInfoText = '',
     this.paidText = '',
     this.discountText = '',
     this.discountIsPercent = false,
@@ -114,6 +127,7 @@ class PosDraft {
     this.holdLabel,
     this.heldAt,
     this.holdId,
+    this.currencyDecimals = 2,
   });
 
   List<CartEntry> get allEntries => <CartEntry>[
@@ -134,7 +148,7 @@ class PosDraft {
     return sum;
   }
 
-  String get orderTypeLabel => orderType == 'takeaway' ? 'سفري' : 'محلي';
+  String get orderTypeLabel => restaurantOrderTypeLabelAr(orderType);
 
   static const _sentinel = Object();
 
@@ -145,6 +159,8 @@ class PosDraft {
     String? payment,
     String? electronicProvider,
     String? orderType,
+    String? deliveryFeeText,
+    String? deliveryInfoText,
     String? paidText,
     String? discountText,
     bool? discountIsPercent,
@@ -153,6 +169,7 @@ class PosDraft {
     String? holdLabel,
     DateTime? heldAt,
     String? holdId,
+    int? currencyDecimals,
   }) =>
       PosDraft(
         cart: cart ?? this.cart,
@@ -163,6 +180,8 @@ class PosDraft {
         payment: payment ?? this.payment,
         electronicProvider: electronicProvider ?? this.electronicProvider,
         orderType: orderType ?? this.orderType,
+        deliveryFeeText: deliveryFeeText ?? this.deliveryFeeText,
+        deliveryInfoText: deliveryInfoText ?? this.deliveryInfoText,
         paidText: paidText ?? this.paidText,
         discountText: discountText ?? this.discountText,
         discountIsPercent: discountIsPercent ?? this.discountIsPercent,
@@ -171,6 +190,7 @@ class PosDraft {
         holdLabel: holdLabel ?? this.holdLabel,
         heldAt: heldAt ?? this.heldAt,
         holdId: holdId ?? this.holdId,
+        currencyDecimals: currencyDecimals ?? this.currencyDecimals,
       );
 
   Map<String, dynamic> toJson() => {
@@ -182,6 +202,8 @@ class PosDraft {
         'payment': payment,
         'electronicProvider': electronicProvider,
         'orderType': orderType,
+        if (deliveryFeeText.trim().isNotEmpty) 'deliveryFeeText': deliveryFeeText,
+        if (deliveryInfoText.trim().isNotEmpty) 'deliveryInfoText': deliveryInfoText,
         'paidText': paidText,
         'discountText': discountText,
         'discountIsPercent': discountIsPercent,
@@ -190,6 +212,7 @@ class PosDraft {
         'holdLabel': holdLabel,
         'heldAt': heldAt?.toIso8601String(),
         'holdId': holdId,
+        'currencyDecimals': currencyDecimals,
       };
 
   factory PosDraft.fromJson(Map<String, dynamic> json) {
@@ -206,6 +229,7 @@ class PosDraft {
         .whereType<Map>()
         .map((m) => CartEntry.fromJson(Map<String, dynamic>.from(m)))
         .toList();
+    final rawDec = (json['currencyDecimals'] as num?)?.toInt() ?? 2;
     return PosDraft(
       cart: cart,
       extraUnitEntries: extra,
@@ -213,6 +237,8 @@ class PosDraft {
       payment: json['payment'] as String? ?? 'cash',
       electronicProvider: json['electronicProvider'] as String? ?? 'جيب',
       orderType: json['orderType'] as String? ?? 'dine_in',
+      deliveryFeeText: json['deliveryFeeText'] as String? ?? '',
+      deliveryInfoText: json['deliveryInfoText'] as String? ?? '',
       paidText: json['paidText'] as String? ?? '',
       discountText: json['discountText'] as String? ?? '',
       discountIsPercent: json['discountIsPercent'] as bool? ?? false,
@@ -223,28 +249,80 @@ class PosDraft {
           ? DateTime.tryParse(json['heldAt'] as String)
           : null,
       holdId: json['holdId'] as String?,
+      currencyDecimals: rawDec.clamp(0, 6),
     );
   }
 
-  double get subtotal =>
-      allEntries.fold<double>(0.0, (sum, e) => sum + e.total);
+  double get subtotal => Fmt.roundMoney(
+        allEntries.fold<double>(0.0, (sum, e) => sum + e.total),
+        currencyDecimals,
+      );
 
-  /// قيمة الخصم الفعلية وفق النمط: نسبة مئوية من المجموع أو مبلغ مقطوع.
+  /// قيمة الخصم الفعلية وفق النمط: نسبة مئوية من المجموع أو مبلغ مقطوع (مقربة بعدد منازل العملة النشطة).
   double get discountValue {
     final raw = Fmt.parseAmount(discountText) ?? 0.0;
     if (raw <= 0) return 0.0;
     if (discountIsPercent) {
       final pct = raw.clamp(0.0, 100.0);
       final disc = subtotal * pct / 100.0;
-      return (disc * 100).roundToDouble() / 100.0;
+      return Fmt.roundMoney(disc, currencyDecimals);
     }
     final disc = raw.clamp(0.0, subtotal);
-    return (disc * 100).roundToDouble() / 100.0;
+    return Fmt.roundMoney(disc, currencyDecimals);
+  }
+
+  /// قيمة رسوم التوصيل الفعلية المضافة للإجمالي (لطلب «توصيل» فقط وبقيمة موجبة).
+  /// عند التبديل إلى «محلي» أو «سفري» تعود 0.0 دون حذف [deliveryFeeText] المحفوظ.
+  double get deliveryFeeValue {
+    if (orderType != 'delivery') return 0.0;
+    final raw = deliveryFeeText.trim();
+    if (raw.isEmpty) return 0.0;
+    final parsed = Fmt.parseAmount(raw);
+    if (parsed == null || !parsed.isFinite || parsed <= 0) return 0.0;
+    return Fmt.roundMoney(parsed, currencyDecimals);
   }
 
   double get netTotal {
-    final net = (subtotal - discountValue).clamp(0.0, double.infinity);
-    return (net * 100).roundToDouble() / 100.0;
+    final net =
+        (subtotal - discountValue).clamp(0.0, double.infinity) +
+        deliveryFeeValue;
+    return Fmt.roundMoney(net, currencyDecimals);
+  }
+
+  /// نسبة الخصم الفعلية من إجمالي السلة (0..100).
+  double get discountPercentOfSubtotal {
+    final sub = subtotal;
+    if (sub <= 0) return 0.0;
+    return (discountValue / sub * 100.0).clamp(0.0, 100.0);
+  }
+
+  /// قيمة الضريبة المحسوبة اختيارياً (تكون صفراً تماماً عند التعطيل أو نسبة 0).
+  double taxAmountFor({
+    required bool taxEnabled,
+    required double taxRatePct,
+    String roundingMode = 'nearest',
+  }) =>
+      computeTaxAmount(
+        baseAmount: netTotal,
+        enabled: taxEnabled,
+        ratePct: taxRatePct,
+        decimals: currencyDecimals,
+        roundingMode: roundingMode,
+      );
+
+  /// الإجمالي الصافي بعد الضريبة الاختيارية (مطابق تماماً لـ [netTotal] عند تعطيل الضريبة).
+  double netTotalWithTax({
+    required bool taxEnabled,
+    required double taxRatePct,
+    String roundingMode = 'nearest',
+  }) {
+    final tax = taxAmountFor(
+      taxEnabled: taxEnabled,
+      taxRatePct: taxRatePct,
+      roundingMode: roundingMode,
+    );
+    if (tax <= 0) return netTotal;
+    return Fmt.roundMoneyWithMode(netTotal + tax, currencyDecimals, roundingMode);
   }
 
   /// إجمالي الكميات الفعلية شاملة الأوزان والكسور العشرية بدقة.
@@ -346,6 +424,7 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     String? unitName,
     double unitFactor = 1.0,
     double? overrideUnitPrice,
+    double? availableQuantity,
   }) {
     final id = item.id;
     final qty = quantity <= 0 ? 1.0 : quantity;
@@ -357,8 +436,9 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     final defaultPrice = overrideUnitPrice ??
         (item.sellPrice > 0 ? item.sellPrice : item.buyPrice);
 
+    final stockLimit = availableQuantity ?? item.quantity;
     final existingBase = state.baseQuantityForItem(id);
-    if (!allowNegative && existingBase + qty * factor > item.quantity + 1e-6) {
+    if (!allowNegative && existingBase + qty * factor > stockLimit + 1e-6) {
       return false;
     }
 
@@ -399,8 +479,14 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     return true;
   }
 
-  /// تحديد كمية سطر مباشرة (إدخال رقمي سريع). يعيد false إن رُفضت.
-  bool setQuantity(int itemId, double qty, {required bool allowNegative}) {
+  /// تحديد كمية السطر الرئيسي للصنف مباشرة (`cart[itemId]`). يعيد false إن رُفضت.
+  /// لتعديل سطور الوحدات الإضافية، استخدم [setEntryQuantity] بالفهرس.
+  bool setQuantity(
+    int itemId,
+    double qty, {
+    required bool allowNegative,
+    double? availableQuantity,
+  }) {
     final entry = state.cart[itemId];
     if (entry == null) return false;
     if (qty <= 0) {
@@ -410,7 +496,8 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     final otherBase =
         state.baseQuantityForItem(itemId) - entry.baseQuantity;
     final neededBase = otherBase + qty * entry.effectiveUnitFactor;
-    if (!allowNegative && neededBase > entry.item.quantity + 1e-6) {
+    final stockLimit = availableQuantity ?? entry.item.quantity;
+    if (!allowNegative && neededBase > stockLimit + 1e-6) {
       return false;
     }
     final next = Map<int, CartEntry>.from(state.cart);
@@ -419,6 +506,8 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     return true;
   }
 
+  /// تعديل سعر الوحدة للسطر الرئيسي للصنف (`cart[itemId]`).
+  /// لتعديل سطور الوحدات الإضافية، استخدم [setEntryUnitPrice] بالفهرس.
   void setUnitPrice(int itemId, double price) {
     final entry = state.cart[itemId];
     if (entry == null || price <= 0) return;
@@ -438,13 +527,23 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
   }
 
   /// تحديد كمية سطر حسب فهرسه في [PosDraft.allEntries].
-  bool setEntryQuantity(int index, double qty, {required bool allowNegative}) {
+  bool setEntryQuantity(
+    int index,
+    double qty, {
+    required bool allowNegative,
+    double? availableQuantity,
+  }) {
     final entries = state.allEntries;
     if (index < 0 || index >= entries.length) return false;
     final cartLen = state.cart.length;
     if (index < cartLen) {
       final itemId = state.cart.keys.elementAt(index);
-      return setQuantity(itemId, qty, allowNegative: allowNegative);
+      return setQuantity(
+        itemId,
+        qty,
+        allowNegative: allowNegative,
+        availableQuantity: availableQuantity,
+      );
     }
     final extraIdx = index - cartLen;
     final entry = state.extraUnitEntries[extraIdx];
@@ -458,8 +557,8 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     if (itemId != null && !allowNegative) {
       final otherBase =
           state.baseQuantityForItem(itemId) - entry.baseQuantity;
-      if (otherBase + qty * entry.effectiveUnitFactor >
-          entry.item.quantity + 1e-6) {
+      final stockLimit = availableQuantity ?? entry.item.quantity;
+      if (otherBase + qty * entry.effectiveUnitFactor > stockLimit + 1e-6) {
         return false;
       }
     }
@@ -490,6 +589,7 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     required double unitFactor,
     required double unitPrice,
     required bool allowNegative,
+    double? availableQuantity,
   }) {
     final entries = state.allEntries;
     if (index < 0 || index >= entries.length) return false;
@@ -502,7 +602,8 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
     if (itemId != null && !allowNegative) {
       final otherBase =
           state.baseQuantityForItem(itemId) - entry.baseQuantity;
-      if (otherBase + entry.quantity * factor > entry.item.quantity + 1e-6) {
+      final stockLimit = availableQuantity ?? entry.item.quantity;
+      if (otherBase + entry.quantity * factor > stockLimit + 1e-6) {
         return false;
       }
     }
@@ -564,6 +665,29 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
       state = state.copyWith(electronicProvider: provider);
   void setOrderType(String orderType) =>
       state = state.copyWith(orderType: orderType);
+  void setDeliveryFee(String t) =>
+      state = state.copyWith(deliveryFeeText: t);
+  void setDeliveryInfo(String t) =>
+      state = state.copyWith(deliveryInfoText: t);
+
+  void setEntryNote(int index, String note) {
+    final clean = note.replaceAll('\r', ' ').replaceAll('\n', ' ').trim();
+    final cartLen = state.cart.length;
+    if (index < 0 || index >= cartLen + state.extraUnitEntries.length) return;
+    if (index < cartLen) {
+      final itemId = state.cart.keys.elementAt(index);
+      final entry = state.cart[itemId];
+      if (entry == null) return;
+      final next = Map<int, CartEntry>.from(state.cart);
+      next[itemId] = entry.copyWith(note: clean);
+      state = state.copyWith(cart: next);
+      return;
+    }
+    final extraIdx = index - cartLen;
+    final nextExtra = List<CartEntry>.from(state.extraUnitEntries);
+    nextExtra[extraIdx] = nextExtra[extraIdx].copyWith(note: clean);
+    state = state.copyWith(extraUnitEntries: nextExtra);
+  }
   void setPaid(String t) => state = state.copyWith(paidText: t);
   void setDiscount(String t) => state = state.copyWith(discountText: t);
   void setDiscountIsPercent(bool v) =>
@@ -571,8 +695,81 @@ class PosDraftNotifier extends StateNotifier<PosDraft> {
   void setNotes(String t) => state = state.copyWith(notesText: t);
   void setCashCustomerName(String name) =>
       state = state.copyWith(cashCustomerName: name);
+  void setCurrencyDecimals(int decimals) {
+    final clamped = decimals.clamp(0, 6);
+    if (state.currencyDecimals != clamped) {
+      state = state.copyWith(currencyDecimals: clamped);
+    }
+  }
 
-  void clear() => state = const PosDraft();
+  void clear() => state = PosDraft(currencyDecimals: state.currencyDecimals);
+
+  /// [POS-H2] تصفير مسودة السلة والفواتير المعلّقة وإعادة تحميلها عند تسجيل الخروج أو تبديل المنشأة.
+  Future<void> resetForWorkspaceChange({bool clearPersisted = true}) async {
+    state = const PosDraft();
+    _heldDrafts = [];
+    _hasLocalHeldMutation = false;
+    if (_ref != null) {
+      _ref.read(heldInvoicesProvider.notifier).state = const [];
+    }
+    if (clearPersisted) {
+      await _saveHeldToStorage(const []);
+    }
+    await _loadHeldFromStorage();
+  }
+
+  /// [POS-H3] تحديث بيانات الأصناف الحية داخل السلة (بعد استئناف فاتورة معلّقة) وإرجاع أسماء المحذوفة أو المتغير سعرها.
+  ({List<String> removedNames, List<String> priceChangedNames})
+      syncItemsMetadata(List<Item> liveItems) {
+    if (state.isEmpty) {
+      return (removedNames: const <String>[], priceChangedNames: const <String>[]);
+    }
+    final byId = <int, Item>{
+      for (final it in liveItems)
+        if (it.id != null) it.id!: it,
+    };
+    final removed = <String>[];
+    final priceChanged = <String>[];
+    final nextCart = <int, CartEntry>{};
+    for (final entry in state.cart.entries) {
+      final live = byId[entry.key];
+      if (live == null || live.archived) {
+        removed.add(entry.value.item.name);
+        continue;
+      }
+      final updatedPrice = entry.value.effectiveUnitFactor > 1.0001
+          ? (live.units
+                  .where((u) =>
+                      u.name == entry.value.resolvedUnitName &&
+                      (u.normalizedFactor - entry.value.effectiveUnitFactor)
+                              .abs() <
+                          1e-6)
+                  .firstOrNull
+                  ?.sellPrice ??
+              entry.value.unitPrice)
+          : (live.sellPrice > 0 ? live.sellPrice : live.buyPrice);
+      if ((updatedPrice - entry.value.unitPrice).abs() > 0.0001 &&
+          updatedPrice > 0) {
+        priceChanged.add(live.name);
+        nextCart[entry.key] =
+            entry.value.copyWith(item: live, unitPrice: updatedPrice);
+      } else {
+        nextCart[entry.key] = entry.value.copyWith(item: live);
+      }
+    }
+    final nextExtra = <CartEntry>[];
+    for (final e in state.extraUnitEntries) {
+      final id = e.item.id;
+      final live = id != null ? byId[id] : null;
+      if (live == null || live.archived) {
+        removed.add(e.item.name);
+        continue;
+      }
+      nextExtra.add(e.copyWith(item: live));
+    }
+    state = state.copyWith(cart: nextCart, extraUnitEntries: nextExtra);
+    return (removedNames: removed, priceChangedNames: priceChanged);
+  }
 
   /// استعادة مسودة كاملة (استئناف فاتورة معلّقة — F12 على سطح المكتب).
   void restore(PosDraft d) => state = d;

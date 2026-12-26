@@ -130,6 +130,37 @@ bool isClothingBusinessActivity(String? raw) {
   return false;
 }
 
+/// الكلمات المفتاحية التي تحدّد نشاط الصيدليات والمستودعات والمستلزمات الطبية.
+const List<String> kPharmacyActivityKeywords = <String>[
+  'صيدلي',
+  'صيدلاني',
+  'دوائي',
+  'مستودع دوائي',
+  'مستودع ادويه',
+  'مستلزمات طبيه',
+  'ادويه',
+  'أدوية',
+  'pharmacy',
+  'pharma',
+  'drugstore',
+  'chemist',
+  'medical store',
+  'medical supplies',
+];
+
+/// يعيد `true` فقط إذا كان النشاط التجاري المصنّف للمؤسسة ينتمي لقطاع الصيدليات.
+bool isPharmacyBusinessActivity(String? raw) {
+  if (isRestaurantBusinessActivity(raw) || isClothingBusinessActivity(raw)) {
+    return false;
+  }
+  final normalized = _normalizeActivityText(raw);
+  if (normalized.isEmpty) return false;
+  for (final kw in kPharmacyActivityKeywords) {
+    if (normalized.contains(_normalizeActivityText(kw))) return true;
+  }
+  return false;
+}
+
 /// هل يدعم النشاط التجاري نظام الوحدات المتعددة (حبة / باكت / كرتون)؟
 ///
 /// - مفعّل فقط في: سوبرماركت/بقالة، صيدلية/مستلزمات طبية، إلكترونيات وصيانة، نشاط تجاري عام.

@@ -11,6 +11,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/accounting.dart';
+import '../core/desktop.dart';
 import '../core/format.dart';
 import '../core/l10n.dart';
 import '../core/models.dart';
@@ -22,6 +23,8 @@ import '../core/thermal_invoice_doc.dart';
 import '../data/providers.dart';
 import '../data/sync/subscription_guard.dart' show Feature, kWatermarkText;
 import 'account_form.dart';
+import 'desktop_widgets.dart';
+import 'purchase_return_dialog.dart';
 import 'reminders_screen.dart';
 import 'transactions_screen.dart' show showTxDetails;
 import 'trial_ui.dart' show featureNeedsStamp;
@@ -126,11 +129,31 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
             ref.read(accountTxProvider(accountId)).valueOrNull ??
             [];
 
+        String? effectiveTxCur(Tx t) {
+          final raw = t.currency.trim();
+          final rawUp = raw.toUpperCase();
+          final accCurUp = a.currency.trim().toUpperCase();
+          final sameCur = rawUp.isEmpty || accCurUp.isEmpty || rawUp == accCurUp;
+          if (t.type != OpType.transfer) {
+            return sameCur ? a.currency : (raw.isEmpty ? a.currency : raw);
+          }
+          if (t.fromId == accountId && t.toId != accountId) {
+            return sameCur ? a.currency : (raw.isEmpty ? a.currency : raw);
+          }
+          if (t.toId == accountId) {
+            if (sameCur) return a.currency;
+            return t.rate > 0 ? a.currency : null;
+          }
+          return sameCur ? a.currency : (raw.isEmpty ? a.currency : raw);
+        }
+
         final balByCur = <String, double>{a.currency: a.openingBalance};
         for (final t in allTxs) {
+          final cur = effectiveTxCur(t);
+          if (cur == null) continue;
           final e = t.effectOn(accountId);
           if (e == null) continue;
-          balByCur[t.currency] = (balByCur[t.currency] ?? 0.0) + e;
+          balByCur[cur] = (balByCur[cur] ?? 0.0) + e;
         }
         final curCodes = balByCur.keys.toList()
           ..sort((x, y) {
@@ -149,7 +172,9 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
         final c = defOf(activeCur);
         final curFilteredTxs = _capsuleCur == null
             ? allTxs
-            : allTxs.where((t) => t.currency == _capsuleCur).toList();
+            : allTxs
+                .where((t) => effectiveTxCur(t) == _capsuleCur)
+                .toList();
         final range = _dateRange;
         final txs = range == null
             ? curFilteredTxs
@@ -177,12 +202,25 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
         var totalSales = 0.0;
         var hasSalesReturns = false;
         for (final t in txs) {
-          if (t.currency != activeCur) continue;
-          final isRet = t.description.trim().startsWith('مرتجع ') ||
-              t.category == 'مرتجع مبيعات' ||
-              t.notes.contains('[ORIG_TX:') ||
-              (t.originalTxId != null && t.originalTxId!.trim().isNotEmpty);
-          final isSale = !isRet &&
+          final tCur = effectiveTxCur(t);
+          if (tCur == null || tCur.toUpperCase() != activeCur.toUpperCase()) {
+            continue;
+          }
+          final isNonSales = t.docKind == 'purchase_return' ||
+              t.docKind == 'purchase' ||
+              t.docKind == 'purchase_payment' ||
+              t.docKind == 'sale_payment' ||
+              t.accountKind == AccountKind.supplier ||
+              a.kind == AccountKind.supplier;
+          final isRet = !isNonSales &&
+              (t.docKind == 'sale_return' ||
+                  t.description.trim().startsWith('مرتجع ') ||
+                  t.category == 'مرتجع مبيعات' ||
+                  t.notes.contains('[ORIG_TX:') ||
+                  (t.originalTxId != null &&
+                      t.originalTxId!.trim().isNotEmpty));
+          final isSale = !isNonSales &&
+              !isRet &&
               (t.type == OpType.revenue ||
                   (t.type == OpType.debit &&
                       t.accountKind != AccountKind.supplier));
@@ -215,7 +253,8 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
         };
         final txRunningBalance = <Tx, double>{};
         for (final t in allTxs.reversed) {
-          final cur = t.currency;
+          final cur = effectiveTxCur(t);
+          if (cur == null) continue;
           final prev = runningBalByCur[cur] ??
               (cur == a.currency ? a.openingBalance : 0.0);
           final eff = t.effectOn(accountId) ?? 0.0;
@@ -263,6 +302,17 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
                   isOwner: isOwner,
                 ),
                 itemBuilder: (menuCtx) => [
+                  if (a.kind == AccountKind.supplier)
+                    const PopupMenuItem(
+                      value: 'purchase_return',
+                      child: Row(
+                        children: [
+                          Icon(Icons.assignment_return_outlined, size: 19),
+                          SizedBox(width: 10),
+                          Text('مرتجع مشتريات للمورد'),
+                        ],
+                      ),
+                    ),
                   const PopupMenuItem(
                     value: 'reminders',
                     child: Row(
@@ -413,251 +463,741 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
           body: SafeArea(
             top: true,
             bottom: false,
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(10, 8, 10, 84),
-              children: [
-                if (a.isSuspended && a.kind != AccountKind.supplier) ...[
-                  _buildCreditSuspendedCard(context, ref, a, isOwner: isOwner),
-                  const SizedBox(height: 8),
-                ],
-                Card(
-                  margin: EdgeInsets.zero,
-                  clipBehavior: Clip.none,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (curCodes.length > 1) ...[
-                          SizedBox(
-                            height: 34,
-                            child: ListView(
-                              scrollDirection: Axis.horizontal,
-                              children: [
-                                for (final code in curCodes)
-                                  Padding(
-                                    padding: const EdgeInsetsDirectional.only(
-                                        end: 6),
-                                    child: _CurrencyCapsule(
-                                      code: code,
-                                      def: defOf(code),
-                                      balance: balByCur[code] ?? 0.0,
-                                      hidden: hidden,
-                                      selected: _capsuleCur == code,
-                                      onTap: () => setState(() => _capsuleCur =
-                                          _capsuleCur == code ? null : code),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                        ],
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              _capsuleCur == null
-                                  ? '${context.tr('الرصيد الحالي')}: '
-                                  : '${context.tr('الرصيد الحالي')} (${context.tr(c.name)}): ',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                color: Theme.of(context).hintColor,
-                              ),
-                            ),
-                            Flexible(
-                              child: BalanceText(
-                                value: balance,
-                                currency: c,
-                                hidden: hidden,
-                                size: 20,
-                              ),
-                            ),
-                          ],
+            child: isDesktopLayout(context)
+                ? _buildDesktopAccountDetail(
+                    context,
+                    ref,
+                    account: a,
+                    curCodes: curCodes,
+                    balByCur: balByCur,
+                    defOf: defOf,
+                    activeCur: activeCur,
+                    currency: c,
+                    balance: balance,
+                    totalDebit: totalDebit,
+                    totalCredit: totalCredit,
+                    totalSales: totalSales,
+                    hasSalesReturns: hasSalesReturns,
+                    txs: txs,
+                    txRunningBalance: txRunningBalance,
+                    hidden: hidden,
+                    isOwner: isOwner,
+                    canEdit: canEdit,
+                    canDelete: canDelete,
+                  )
+                : ListView(
+                    padding: const EdgeInsets.fromLTRB(10, 8, 10, 84),
+                    children: [
+                      if (a.isSuspended && a.kind != AccountKind.supplier) ...[
+                        _buildCreditSuspendedCard(
+                          context,
+                          ref,
+                          a,
+                          isOwner: isOwner,
                         ),
                         const SizedBox(height: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppColors.surface2Of(context),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Row(
+                      ],
+                      Card(
+                        margin: EdgeInsets.zero,
+                        clipBehavior: Clip.none,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (a.kind == AccountKind.customer) ...[
-                                Expanded(
-                                  child: _MiniStat(
-                                    label: context.tr(
-                                      hasSalesReturns
-                                          ? 'صافي المبيعات'
-                                          : 'إجمالي المبيعات',
-                                    ),
-                                    value: hidden
-                                        ? '••••'
-                                        : Fmt.money(totalSales, c.decimal),
-                                    color: AppColors.textOf(context),
-                                    labelColor: Theme.of(context).hintColor,
+                              if (curCodes.length > 1) ...[
+                                SizedBox(
+                                  height: 34,
+                                  child: ListView(
+                                    scrollDirection: Axis.horizontal,
+                                    children: [
+                                      for (final code in curCodes)
+                                        Padding(
+                                          padding:
+                                              const EdgeInsetsDirectional.only(
+                                                  end: 6),
+                                          child: _CurrencyCapsule(
+                                            code: code,
+                                            def: defOf(code),
+                                            balance: balByCur[code] ?? 0.0,
+                                            hidden: hidden,
+                                            selected: _capsuleCur == code,
+                                            onTap: () => setState(() =>
+                                                _capsuleCur =
+                                                    _capsuleCur == code
+                                                        ? null
+                                                        : code),
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
-                                Container(
-                                  width: 1,
-                                  height: 26,
-                                  color: Theme.of(context).dividerColor,
-                                ),
+                                const SizedBox(height: 6),
                               ],
-                              Expanded(
-                                child: _MiniStat(
-                                  label: context.tr('إجمالي عليه'),
-                                  value: hidden
-                                      ? '••••'
-                                      : Fmt.money(totalDebit, c.decimal),
-                                  color: AppColors.textOf(context),
-                                  labelColor: const Color(0xFFEF4444),
-                                ),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    _capsuleCur == null
+                                        ? '${context.tr('الرصيد الحالي')}: '
+                                        : '${context.tr('الرصيد الحالي')} (${context.tr(c.name)}): ',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Theme.of(context).hintColor,
+                                    ),
+                                  ),
+                                  Flexible(
+                                    child: BalanceText(
+                                      value: balance,
+                                      currency: c,
+                                      hidden: hidden,
+                                      size: 20,
+                                    ),
+                                  ),
+                                ],
                               ),
+                              const SizedBox(height: 8),
                               Container(
-                                width: 1,
-                                height: 26,
-                                color: Theme.of(context).dividerColor,
-                              ),
-                              Expanded(
-                                child: _MiniStat(
-                                  label: context.tr('إجمالي له'),
-                                  value: hidden
-                                      ? '••••'
-                                      : Fmt.money(totalCredit, c.decimal),
-                                  color: AppColors.textOf(context),
-                                  labelColor: const Color(0xFF10B981),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 6,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AppColors.surface2Of(context),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Row(
+                                  children: [
+                                    if (a.kind == AccountKind.customer) ...[
+                                      Expanded(
+                                        child: _MiniStat(
+                                          label: context.tr(
+                                            hasSalesReturns
+                                                ? 'صافي المبيعات'
+                                                : 'إجمالي المبيعات',
+                                          ),
+                                          value: hidden
+                                              ? '••••'
+                                              : Fmt.money(
+                                                  totalSales, c.decimal),
+                                          color: AppColors.textOf(context),
+                                          labelColor:
+                                              Theme.of(context).hintColor,
+                                        ),
+                                      ),
+                                      Container(
+                                        width: 1,
+                                        height: 26,
+                                        color: Theme.of(context).dividerColor,
+                                      ),
+                                    ],
+                                    Expanded(
+                                      child: _MiniStat(
+                                        label: context.tr('إجمالي عليه'),
+                                        value: hidden
+                                            ? '••••'
+                                            : Fmt.money(totalDebit, c.decimal),
+                                        color: AppColors.textOf(context),
+                                        labelColor: const Color(0xFFEF4444),
+                                      ),
+                                    ),
+                                    Container(
+                                      width: 1,
+                                      height: 26,
+                                      color: Theme.of(context).dividerColor,
+                                    ),
+                                    Expanded(
+                                      child: _MiniStat(
+                                        label: context.tr('إجمالي له'),
+                                        value: hidden
+                                            ? '••••'
+                                            : Fmt.money(totalCredit, c.decimal),
+                                        color: AppColors.textOf(context),
+                                        labelColor: const Color(0xFF10B981),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ],
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (a.address.isNotEmpty || a.notes.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Card(
-                    margin: EdgeInsets.zero,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 8,
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (a.address.isNotEmpty)
-                            _InfoRow(
-                                icon: Icons.place_outlined, text: a.address),
-                          if (a.notes.isNotEmpty)
-                            _InfoRow(icon: Icons.notes, text: a.notes),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-                if (_dateRange != null) ...[
-                  const SizedBox(height: 8),
-                  Card(
-                    margin: EdgeInsets.zero,
-                    color: AppColors.infoSoftOf(context),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.date_range_rounded,
-                            size: 16,
-                            color: AppColors.infoOf(context),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'الفترة: ${Fmt.date(_dateRange!.start)} ← ${Fmt.date(_dateRange!.end)}',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w700,
-                                color: AppColors.infoOf(context),
-                              ),
+                      if (a.address.isNotEmpty || a.notes.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Card(
+                          margin: EdgeInsets.zero,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (a.address.isNotEmpty)
+                                  _InfoRow(
+                                      icon: Icons.place_outlined,
+                                      text: a.address),
+                                if (a.notes.isNotEmpty)
+                                  _InfoRow(icon: Icons.notes, text: a.notes),
+                              ],
                             ),
                           ),
-                          TextButton(
-                            onPressed: () => setState(() => _dateRange = null),
-                            child: const Text('إظهار الكل'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 8),
-                if (txs.isEmpty)
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 28),
-                      child: EmptyState(
-                        icon: Icons.receipt_long_outlined,
-                        title: context.tr('لا عمليات على هذا الحساب'),
-                      ),
-                    ),
-                  )
-                else
-                  Directionality(
-                    textDirection: TextDirection.rtl,
-                    child: Card(
-                      margin: EdgeInsets.zero,
-                      clipBehavior: Clip.antiAlias,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        side: BorderSide(
-                          color: AppColors.borderOf(context),
                         ),
-                      ),
-                      child: Column(
-                        children: [
-                          const _StatementTableHeader(),
-                          const Divider(height: 1, thickness: 1),
-                          for (var i = 0; i < txs.length; i++) ...[
-                            if (i > 0)
-                              Divider(
-                                height: 1,
-                                thickness: 0.7,
+                      ],
+                      if (_dateRange != null) ...[
+                        const SizedBox(height: 8),
+                        Card(
+                          margin: EdgeInsets.zero,
+                          color: AppColors.infoSoftOf(context),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.date_range_rounded,
+                                  size: 16,
+                                  color: AppColors.infoOf(context),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'الفترة: ${Fmt.date(_dateRange!.start)} ← ${Fmt.date(_dateRange!.end)}',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.infoOf(context),
+                                    ),
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: () =>
+                                      setState(() => _dateRange = null),
+                                  child: const Text('إظهار الكل'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      if (txs.isEmpty)
+                        Card(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 28),
+                            child: EmptyState(
+                              icon: Icons.receipt_long_outlined,
+                              title: context.tr('لا عمليات على هذا الحساب'),
+                            ),
+                          ),
+                        )
+                      else
+                        Directionality(
+                          textDirection: TextDirection.rtl,
+                          child: Card(
+                            margin: EdgeInsets.zero,
+                            clipBehavior: Clip.antiAlias,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              side: BorderSide(
                                 color: AppColors.borderOf(context),
                               ),
-                            _TxTile(
-                              tx: txs[i],
-                              account: a,
-                              accountId: accountId,
-                              currency: defOf(txs[i].currency),
-                              runningBalance: txRunningBalance[txs[i]] ?? 0.0,
-                              itemsSummary: txs[i].id != null
-                                  ? (_txItemsById[txs[i].id!] ?? '')
-                                  : '',
-                              hidden: hidden,
-                              canEdit: canEdit,
-                              canDelete: canDelete,
-                              onChanged: _refreshAccountData,
                             ),
-                          ],
-                        ],
-                      ),
-                    ),
+                            child: Column(
+                              children: [
+                                const _StatementTableHeader(),
+                                const Divider(height: 1, thickness: 1),
+                                for (var i = 0; i < txs.length; i++) ...[
+                                  if (i > 0)
+                                    Divider(
+                                      height: 1,
+                                      thickness: 0.7,
+                                      color: AppColors.borderOf(context),
+                                    ),
+                                  _TxTile(
+                                    tx: txs[i],
+                                    account: a,
+                                    accountId: accountId,
+                                    currency: defOf(
+                                      effectiveTxCur(txs[i]) ?? txs[i].currency,
+                                    ),
+                                    runningBalance:
+                                        txRunningBalance[txs[i]] ?? 0.0,
+                                    itemsSummary: txs[i].id != null
+                                        ? (_txItemsById[txs[i].id!] ?? '')
+                                        : '',
+                                    hidden: hidden,
+                                    canEdit: canEdit,
+                                    canDelete: canDelete,
+                                    onChanged: _refreshAccountData,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-              ],
-            ),
           ),
         );
       },
+    );
+  }
+
+  Widget _buildDesktopAccountDetail(
+    BuildContext context,
+    WidgetRef ref, {
+    required Account account,
+    required List<String> curCodes,
+    required Map<String, double> balByCur,
+    required CurrencyDef Function(String) defOf,
+    required String activeCur,
+    required CurrencyDef currency,
+    required double balance,
+    required double totalDebit,
+    required double totalCredit,
+    required double totalSales,
+    required bool hasSalesReturns,
+    required List<Tx> txs,
+    required Map<Tx, double> txRunningBalance,
+    required bool hidden,
+    required bool isOwner,
+    required bool canEdit,
+    required bool canDelete,
+  }) {
+    const debtRed = Color(0xFFEF4444);
+    const creditGreen = Color(0xFF10B981);
+    final balRounded = Fmt.roundMoney(balance, currency.decimal);
+    final isDebt = balRounded > 0;
+    final isCredit = balRounded < 0;
+    final balColor = isDebt
+        ? debtRed
+        : (isCredit ? creditGreen : AppColors.primaryOf(context));
+    final balStatus = isDebt
+        ? context.tr('عليه')
+        : (isCredit ? context.tr('له') : context.tr('مسدد'));
+
+    void runAction(String act) => _action(
+          context,
+          ref,
+          account: account,
+          action: act,
+          txs: txs,
+          txRunningBalance: txRunningBalance,
+          currency: currency,
+          balance: balance,
+          totalDebit: totalDebit,
+          totalCredit: totalCredit,
+          isOwner: isOwner,
+        );
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1320),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 32),
+          children: [
+            DesktopPageHeader(
+              icon: Icons.person_rounded,
+              title: account.name,
+              subtitle: [
+                context.tr(account.kind.label),
+                if (account.category.trim().isNotEmpty) account.category.trim(),
+                if (account.phone.trim().isNotEmpty) account.phone.trim(),
+              ].join(' • '),
+              countLabel: '${txs.length} عملية',
+              actions: [
+                OutlinedButton.icon(
+                  onPressed: () => runAction('filter_date'),
+                  icon: const Icon(Icons.date_range_rounded, size: 16),
+                  label: Text(
+                    _dateRange == null
+                        ? context.tr('تصفية الفترة')
+                        : '${Fmt.date(_dateRange!.start)} ← ${Fmt.date(_dateRange!.end)}',
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => runAction('print_save'),
+                  icon: const Icon(Icons.print_outlined, size: 16),
+                  label: Text(context.tr('طباعة PDF')),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => runAction('share'),
+                  icon: const Icon(Icons.share_outlined, size: 16),
+                  label: Text(context.tr('مشاركة')),
+                ),
+                if (account.contactNumber.isNotEmpty)
+                  OutlinedButton.icon(
+                    onPressed: () => runAction('whatsapp'),
+                    icon: Icon(Icons.chat_outlined,
+                        size: 16, color: AppColors.greenOf(context)),
+                    label: Text(context.tr('واتساب')),
+                  ),
+                FilledButton.icon(
+                  onPressed: () async {
+                    await openTxForm(context, ref, presetAccountId: accountId);
+                    _refreshAccountData();
+                  },
+                  icon: const Icon(Icons.add_rounded, size: 17),
+                  label: Text(context.tr('عملية جديدة')),
+                ),
+              ],
+            ),
+            if (account.isSuspended && account.kind != AccountKind.supplier) ...[
+              _buildCreditSuspendedCard(context, ref, account,
+                  isOwner: isOwner),
+              const SizedBox(height: 12),
+            ],
+            if (curCodes.length > 1) ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final code in curCodes)
+                    _CurrencyCapsule(
+                      code: code,
+                      def: defOf(code),
+                      balance: balByCur[code] ?? 0.0,
+                      hidden: hidden,
+                      selected: _capsuleCur == code,
+                      onTap: () => setState(() =>
+                          _capsuleCur = _capsuleCur == code ? null : code),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+            ],
+            LayoutBuilder(
+              builder: (ctx, box) {
+                final cards = [
+                  DesktopHeroStatCard(
+                    title: '${context.tr('الرصيد الحالي')} ($balStatus)',
+                    value: hidden
+                        ? '••••••'
+                        : '${Fmt.money(balance.abs(), currency.decimal)} ${currency.symbol}',
+                    currencyLabel: context.tr(currency.name),
+                    icon: Icons.account_balance_wallet_rounded,
+                    color: balColor,
+                  ),
+                  DesktopHeroStatCard(
+                    title: context.tr('إجمالي عليه'),
+                    value: hidden
+                        ? '••••••'
+                        : '${Fmt.money(totalDebit, currency.decimal)} ${currency.symbol}',
+                    caption: context.tr('مدين'),
+                    icon: Icons.arrow_upward_rounded,
+                    color: debtRed,
+                  ),
+                  DesktopHeroStatCard(
+                    title: context.tr('إجمالي له'),
+                    value: hidden
+                        ? '••••••'
+                        : '${Fmt.money(totalCredit, currency.decimal)} ${currency.symbol}',
+                    caption: context.tr('دائن / مدفوع'),
+                    icon: Icons.arrow_downward_rounded,
+                    color: creditGreen,
+                  ),
+                  if (account.kind == AccountKind.customer)
+                    DesktopHeroStatCard(
+                      title: context.tr(
+                        hasSalesReturns ? 'صافي المبيعات' : 'إجمالي المبيعات',
+                      ),
+                      value: hidden
+                          ? '••••••'
+                          : '${Fmt.money(totalSales, currency.decimal)} ${currency.symbol}',
+                      icon: Icons.shopping_bag_outlined,
+                      color: AppColors.primaryOf(context),
+                    ),
+                ];
+                if (box.maxWidth >= 880) {
+                  return Row(
+                    children: [
+                      for (var i = 0; i < cards.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 12),
+                        Expanded(child: cards[i]),
+                      ],
+                    ],
+                  );
+                }
+                return Wrap(
+                  spacing: 12,
+                  runSpacing: 10,
+                  children: [
+                    for (final card in cards)
+                      SizedBox(
+                        width: (box.maxWidth - 12) / 2,
+                        child: card,
+                      ),
+                  ],
+                );
+              },
+            ),
+            if (account.address.isNotEmpty ||
+                account.notes.isNotEmpty ||
+                _dateRange != null) ...[
+              const SizedBox(height: 12),
+              DesktopPanel(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                child: Wrap(
+                  spacing: 16,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (account.address.isNotEmpty)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.place_outlined,
+                              size: 16, color: AppColors.text3Of(context)),
+                          const SizedBox(width: 6),
+                          Text(account.address,
+                              style: const TextStyle(fontSize: 12.5)),
+                        ],
+                      ),
+                    if (account.notes.isNotEmpty)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.notes,
+                              size: 16, color: AppColors.text3Of(context)),
+                          const SizedBox(width: 6),
+                          Text(account.notes,
+                              style: const TextStyle(fontSize: 12.5)),
+                        ],
+                      ),
+                    if (_dateRange != null)
+                      DesktopStatusBadge(
+                        label:
+                            'الفترة: ${Fmt.date(_dateRange!.start)} ← ${Fmt.date(_dateRange!.end)}',
+                        icon: Icons.date_range_rounded,
+                        color: AppColors.infoOf(context),
+                      ),
+                    if (_dateRange != null)
+                      TextButton(
+                        onPressed: () => setState(() => _dateRange = null),
+                        child: Text(context.tr('إلغاء تصفية الفترة')),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 14),
+            DesktopDataTable(
+              horizontalPadding: 14,
+              rowMinHeight: 48,
+              columns: const [
+                DesktopTableColumn(
+                  label: 'التاريخ والوقت',
+                  minWidth: 128,
+                  flex: 2,
+                  alignment: AlignmentDirectional.centerStart,
+                ),
+                DesktopTableColumn(
+                  label: 'النوع',
+                  minWidth: 100,
+                  flex: 2,
+                  alignment: Alignment.center,
+                ),
+                DesktopTableColumn(
+                  label: 'البيان والأصناف',
+                  minWidth: 190,
+                  flex: 4,
+                  alignment: AlignmentDirectional.centerStart,
+                ),
+                DesktopTableColumn(
+                  label: 'المبلغ',
+                  minWidth: 118,
+                  flex: 2,
+                  alignment: AlignmentDirectional.centerEnd,
+                ),
+                DesktopTableColumn(
+                  label: 'الرصيد التراكمي',
+                  minWidth: 128,
+                  flex: 2,
+                  alignment: AlignmentDirectional.centerEnd,
+                ),
+                DesktopTableColumn(
+                  label: 'إجراءات',
+                  minWidth: 112,
+                  flex: 2,
+                  alignment: Alignment.center,
+                ),
+              ],
+              rows: [
+                for (final t in txs)
+                  () {
+                    final effCurCode = (t.type == OpType.transfer &&
+                            t.toId == accountId &&
+                            t.currency.trim().toUpperCase() !=
+                                account.currency.trim().toUpperCase() &&
+                            t.rate > 0)
+                        ? account.currency
+                        : t.currency;
+                    final txCur = defOf(effCurCode);
+                    final isCashSale = t.type == OpType.revenue;
+                    final eff = t.effectOn(accountId) ?? 0;
+                    final isDebitOp = !isCashSale && eff > 0;
+                    final isCreditOp = isCashSale || eff < 0;
+                    final amtVal = isCashSale ? t.amount : eff.abs();
+                    final runBal = txRunningBalance[t] ?? 0.0;
+                    final itemsSummary = t.id != null
+                        ? (_txItemsById[t.id!] ?? '')
+                        : '';
+                    final formattedDesc = _formatStatementDesc(t, itemsSummary);
+                    final desc = formattedDesc.isNotEmpty
+                        ? formattedDesc
+                        : (isCashSale
+                            ? context.tr('فاتورة نقدية مدفوعة')
+                            : context.tr(t.type.label));
+                    final amtColor = isDebitOp
+                        ? debtRed
+                        : (isCreditOp ? creditGreen : AppColors.textOf(context));
+                    final runColor = runBal > 0.0001
+                        ? debtRed
+                        : (runBal < -0.0001
+                            ? creditGreen
+                            : AppColors.text2Of(context));
+
+                    void openMenu() {
+                      _TxTile(
+                        tx: t,
+                        account: account,
+                        accountId: accountId,
+                        currency: txCur,
+                        runningBalance: runBal,
+                        itemsSummary: itemsSummary,
+                        hidden: hidden,
+                        canEdit: canEdit,
+                        canDelete: canDelete,
+                        onChanged: _refreshAccountData,
+                      )._openActionsMenu(context, ref);
+                    }
+
+                    return DesktopTableRowData(
+                      onTap: openMenu,
+                      cells: [
+                        Text(
+                          '${Fmt.date(t.date)} · ${Fmt.clock(t.createdAt)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: desktopTabularStyle(
+                            context,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.text2Of(context),
+                          ),
+                        ),
+                        DesktopStatusBadge(
+                          label: isCashSale
+                              ? context.tr('فاتورة نقدية')
+                              : context.tr(t.type.label),
+                          color: amtColor,
+                        ),
+                        Text(
+                          desc,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.textOf(context),
+                          ),
+                        ),
+                        Text(
+                          hidden
+                              ? '••••'
+                              : '${Fmt.money(amtVal, txCur.decimal)} ${txCur.symbol}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: desktopTabularStyle(
+                            context,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w900,
+                            color: amtColor,
+                          ),
+                        ),
+                        Text(
+                          hidden
+                              ? '••••'
+                              : '${Fmt.money(runBal.abs(), txCur.decimal)} ${runBal > 0.0001 ? context.tr('عليه') : (runBal < -0.0001 ? context.tr('له') : '')}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: desktopTabularStyle(
+                            context,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w900,
+                            color: runColor,
+                          ),
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                  minWidth: 28, minHeight: 28),
+                              tooltip: context.tr('عرض'),
+                              onPressed: () async {
+                                await showTxDetails(
+                                  context,
+                                  ref,
+                                  tx: t,
+                                  account: account,
+                                );
+                                await _refreshAccountData();
+                              },
+                              icon: Icon(Icons.visibility_outlined,
+                                  size: 16, color: AppColors.infoOf(context)),
+                            ),
+                            if (canEdit)
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                    minWidth: 28, minHeight: 28),
+                                tooltip: context.tr('تعديل'),
+                                onPressed: () async {
+                                  await openTxForm(context, ref, existing: t);
+                                  await _refreshAccountData();
+                                },
+                                icon: Icon(Icons.edit_outlined,
+                                    size: 16,
+                                    color: AppColors.primaryOf(context)),
+                              ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                  minWidth: 28, minHeight: 28),
+                              tooltip: context.tr('خيارات'),
+                              onPressed: openMenu,
+                              icon: const Icon(Icons.more_horiz_rounded,
+                                  size: 17),
+                            ),
+                          ],
+                        ),
+                      ],
+                    );
+                  }(),
+              ],
+              emptyState: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 32),
+                child: EmptyState(
+                  icon: Icons.receipt_long_outlined,
+                  title: context.tr('لا عمليات على هذا الحساب'),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -885,6 +1425,17 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
   }) async {
     final repo = ref.read(repoProvider);
     switch (action) {
+      case 'purchase_return':
+        final created = await openPurchaseReturnDialog(
+          context,
+          ref,
+          presetSupplierId: account.id,
+        );
+        if (created != null && context.mounted) {
+          _refreshAccountData();
+          showSnack(context, 'تم اعتماد مرتجع المشتريات بنجاح (#$created)');
+        }
+        break;
       case 'reminders':
         await openAccountRemindersSheet(context, ref, account: account);
         break;
@@ -983,11 +1534,17 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
         await _requestCreditReactivationDialog(context, ref, account);
         break;
       case 'delete':
+        final activeTxCount =
+            await repo.countActiveAccountTransactions(account.id!);
+        if (!context.mounted) return;
+        final warningLine = activeTxCount > 0
+            ? '\nتنبيه: يحتوي هذا الحساب على $activeTxCount عملية نشطة حالياً وستبقى مرتبطة به في السلة.'
+            : '';
         final ok = await confirmDialog(
           context,
           title: context.tr('حذف نهائي للحساب'),
           message:
-              'سيُحذف «${account.name}» وكل عملياته. يرجى التأكد قبل المتابعة (يمكن الاستعادة من سلة المحذوفات عند الحاجة).',
+              'سيُحذف «${account.name}» وكل عملياته.$warningLine\nيرجى التأكد قبل المتابعة (يمكن الاستعادة من سلة المحذوفات عند الحاجة).',
           confirmText: context.tr('حذف نهائي'),
           danger: true,
         );
@@ -1252,8 +1809,9 @@ class _AccountDetailScreenState extends ConsumerState<AccountDetailScreen> {
         final desc = _formatStatementDesc(t, itemsText);
         final runBal = txRunningBalance[t] ?? 0.0;
         final runDir = runBal > 0 ? 'عليه' : (runBal < 0 ? 'له' : '0');
+        final dispAmt = t.type == OpType.revenue ? t.amount : eff.abs();
         sb.writeln(
-          '• ${Fmt.date(t.date)} | $desc: ${Fmt.money(t.amount, currency.decimal)} ($dir) ⬅ الرصيد: ${Fmt.money(runBal.abs(), currency.decimal)} ($runDir)',
+          '• ${Fmt.date(t.date)} | $desc: ${Fmt.money(dispAmt, currency.decimal)} ($dir) ⬅ الرصيد: ${Fmt.money(runBal.abs(), currency.decimal)} ($runDir)',
         );
       }
     }

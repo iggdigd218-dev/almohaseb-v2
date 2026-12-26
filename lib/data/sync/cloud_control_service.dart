@@ -18,7 +18,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/app_version.dart';
 import '../../core/cloud_config.dart';
 import '../../core/device_names.dart';
+import '../../core/diagnostic_logger.dart';
 import '../../core/license_model.dart';
+import '../../core/sfx.dart';
 import '../repository.dart';
 import 'cloud_join.dart';
 import 'device_id.dart';
@@ -64,6 +66,11 @@ class CloudControlService {
 
   Timer? _heartbeatTimer;
   bool _isChecking = false;
+  DateTime _lastIdentityScanAt = DateTime.fromMillisecondsSinceEpoch(0);
+  String _lastIdentityScanKey = '';
+  bool _lastIdentityRegistered = false;
+  static const Duration _identityScanInterval = Duration(minutes: 5);
+  static const Duration _identityRetryInterval = Duration(seconds: 60);
 
   /// بدء المراقبة الدورية لمركز التحكم (نبض كل 30 ثانية).
   void startPeriodicHeartbeat(Repo repo) {
@@ -78,6 +85,8 @@ class CloudControlService {
   void stop() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+    _isChecking = false;
+    _lastIdentityScanKey = '';
   }
 
   /// (PR-6) مزامنة اسم جهازنا من السحابة (المستمع اللحظي للعضو): يستمع لعقدة
@@ -228,7 +237,16 @@ class CloudControlService {
 
       // مطابقة آمنة لهوية الجهاز داخل المنشأة: تمنع تصادم الأعضاء عبر البريد المشترك
       // أو البصمة وتقصر حذف التكرارات المؤكدة على المالك فقط دون المساس بأي مالك/عضو آخر.
-      bool alreadyRegisteredInWorkspace = false;
+      final identityScanKey = '$wsId|$devId';
+      final nowScan = DateTime.now();
+      final minScanGap = _lastIdentityRegistered
+          ? _identityScanInterval
+          : _identityRetryInterval;
+      final shouldScanIdentity = _lastIdentityScanKey != identityScanKey ||
+          nowScan.difference(_lastIdentityScanAt) >= minScanGap;
+      bool alreadyRegisteredInWorkspace =
+          _lastIdentityScanKey == identityScanKey && _lastIdentityRegistered;
+      if (shouldScanIdentity) {
       try {
         final existingDevices =
             await _getJson('$base/workspaces/$encWs/devices.json');
@@ -316,7 +334,11 @@ class CloudControlService {
             fingerprint: fpHash,
           );
         }
+        _lastIdentityScanAt = nowScan;
+        _lastIdentityScanKey = '$wsId|$devId';
+        _lastIdentityRegistered = alreadyRegisteredInWorkspace;
       } catch (_) {}
+      }
 
       // 1) فحص حالة التجميد والتعليق (Kill Switch) ومفتاح مزامنة الوسائط السحابية
       final subUrl = '$base/workspaces/${Uri.encodeComponent(wsId)}/subscription.json';
@@ -358,7 +380,7 @@ class CloudControlService {
       }
 
       // 2) فحص سياسة التحديث الإجباري (Force Update)
-      // (2026-10-29) من مسار v2 المستقل `/system/*`.
+      // (2026-10-29) من المسار المستقل `/system/*` — لا تتبع سياسات إصدار v2.
       var verPolicy = await _getJson('$base/system/version_policy.json');
       verPolicy ??= await _getJson('$base/system/force_update.json');
       if (verPolicy != null) {
@@ -404,7 +426,12 @@ class CloudControlService {
                 '$base/workspaces/$encWs/revoked_devices/$encDev.json');
             await _deleteUrl(
                 '$base/workspaces/$encWs/evictions/$encDev.json');
-          } catch (_) {}
+          } catch (e) {
+            DiagnosticLogger.instance.recordError(
+              'cloud_control.stale_eviction_cleanup',
+              e,
+            );
+          }
         }
       }
 
@@ -454,6 +481,7 @@ class CloudControlService {
           'last_seen_at': {'.sv': 'timestamp'},
           'status': 'online',
           'installed_version': '$kAppVersion+$kAppBuild',
+          'app_version': '$kAppVersion+$kAppBuild',
           'fcm_token': fcmToken,
           if (fpHash.isNotEmpty) 'fingerprint': fpHash,
           if (fpHash.isNotEmpty) 'hw_fingerprint': fpHash,
@@ -538,7 +566,13 @@ class CloudControlService {
       }
 
       // 6) جلب التنبيهات السحابية الحية (In-App Cloud Alerts)
-      await _fetchCloudAlerts(base, wsId);
+      await _fetchCloudAlerts(base, wsId, repo: repo);
+
+      // 7) فحص ردود الدعم الفني غير المقروءة خارج شاشة الدردشة
+      await _checkSupportChatReplies(repo, base, wsId);
+
+      // 8) تذكير أسبوعي بلطف عند قدم النسخة الاحتياطية (7 أيام)
+      await _checkBackupFreshness(repo);
     } catch (_) {
       // نبض خلفي هادئ
     } finally {
@@ -546,7 +580,84 @@ class CloudControlService {
     }
   }
 
-  static const int kMaxRetentionMs = 6 * 3600 * 1000; // 6 ساعات كحد أقصى
+  static const int kMaxRetentionMs = 6 * 3600 * 1000; // 6 ساعات للبث العام والجدولة
+  static const int kWorkspaceAlertRetentionMs =
+      14 * 24 * 3600 * 1000; // 14 يوماً لإشعارات المنشأة الإدارية
+  static const int kBackupReminderIntervalMs = 7 * 24 * 3600 * 1000; // 7 أيام
+
+  Future<void> _checkSupportChatReplies(
+      Repo repo, String base, String wsId) async {
+    try {
+      final metaUrl =
+          '$base/support_chats/${Uri.encodeComponent(wsId)}/meta.json';
+      final meta = await _getJson(metaUrl);
+      if (meta is! Map) return;
+      final unread = meta['unread_by_client'] == true ||
+          '${meta['unread_by_client'] ?? ''}'.toLowerCase() == 'true';
+      if (!unread) return;
+      final updatedAt = _asInt(meta['updated_at'], 0);
+      final lastMsg = '${meta['last_message'] ?? ''}'.trim();
+      final dedupKey = updatedAt > 0
+          ? 'ts_$updatedAt'
+          : 'msg_${lastMsg.hashCode}';
+      final prevKey =
+          ((await repo.getSetting('lastSupportReplyNotifiedKey')) ?? '').trim();
+      if (prevKey == dedupKey) return;
+      await repo.setSetting('lastSupportReplyNotifiedKey', dedupKey);
+      final body = lastMsg.isNotEmpty
+          ? lastMsg
+          : 'أرسل فريق الدعم الفني رداً جديداً — اضغط لفتح المحادثة.';
+      await repo.notify(
+        title: 'رد جديد من الدعم الفني',
+        body: body,
+        kind: 'info',
+        entityType: 'support_chat',
+        entityId: wsId,
+      );
+      unawaited(Sfx.systemNotify(
+        title: 'رد جديد من الدعم الفني — المحاسب',
+        body: body,
+        entityType: 'support_chat',
+        entityId: wsId,
+      ));
+    } catch (_) {}
+  }
+
+  Future<void> _checkBackupFreshness(Repo repo) async {
+    try {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final rawLastBackup =
+          ((await repo.getSetting('lastLocalBackupAtMs')) ?? '').trim();
+      final lastBackupMs = int.tryParse(rawLastBackup) ?? 0;
+      if (lastBackupMs <= 0) {
+        // تهيئة صامتة عند أول تشغيل بعد التحديث لتفادي الإزعاج الفوري
+        await repo.setSetting('lastLocalBackupAtMs', '$now');
+        return;
+      }
+      if ((now - lastBackupMs) < kBackupReminderIntervalMs) return;
+      final rawLastRemind =
+          ((await repo.getSetting('lastBackupReminderAtMs')) ?? '').trim();
+      final lastRemindMs = int.tryParse(rawLastRemind) ?? 0;
+      if (lastRemindMs > 0 && (now - lastRemindMs) < kBackupReminderIntervalMs) {
+        return;
+      }
+      await repo.setSetting('lastBackupReminderAtMs', '$now');
+      final daysAgo = ((now - lastBackupMs) / (24 * 3600 * 1000)).floor();
+      final body =
+          'مضى $daysAgo يوماً على آخر نسخة احتياطية محلية (.nexora). احفظ بياناتك الآن لحمايتها.';
+      await repo.notify(
+        title: 'تذكير: أنشئ نسخة احتياطية',
+        body: body,
+        kind: 'warning',
+        entityType: 'backup',
+      );
+      unawaited(Sfx.systemNotify(
+        title: 'تذكير النسخ الاحتياطي — المحاسب',
+        body: body,
+        entityType: 'backup',
+      ));
+    } catch (_) {}
+  }
 
   Future<int> _ensureFirstUseMs() async {
     try {
@@ -563,13 +674,17 @@ class CloudControlService {
   }
 
   /// جلب الإشعارات الخاصة بالمنشأة والإشعارات العامة والإشعارات التلقائية المجدولة
-  Future<void> _fetchCloudAlerts(String base, String wsId) async {
+  Future<void> _fetchCloudAlerts(String base, String wsId, {Repo? repo}) async {
     final alerts = <CloudAlert>[];
     final now = DateTime.now().millisecondsSinceEpoch;
     final firstUseMs = await _ensureFirstUseMs();
     final cutoff6h = now - kMaxRetentionMs;
-    // العتبة الصارمة: إما مرور 6 ساعات أو وقت بدء استخدام المستخدم الجديد (أيهما أحدث)
+    final cutoff14d = now - kWorkspaceAlertRetentionMs;
+    // العتبة الصارمة للبث العام: إما مرور 6 ساعات أو وقت بدء استخدام المستخدم الجديد (أيهما أحدث)
     final effectiveMinTimeMs = firstUseMs > cutoff6h ? firstUseMs : cutoff6h;
+    // عتبة إشعارات المنشأة الإدارية: 14 يوماً حتى لا تضيع تنبيهات الإدارة المتأخرة
+    final effectiveWsMinTimeMs =
+        firstUseMs > cutoff14d ? firstUseMs : cutoff14d;
 
     // إشعارات المنشأة
     final wsNotifUrl =
@@ -578,8 +693,19 @@ class CloudControlService {
     if (wsNotifs is Map) {
       for (final e in wsNotifs.entries) {
         if (e.value is Map) {
-          final alert = CloudAlert.fromJson(e.value as Map, e.key.toString());
-          if (alert.createdAt >= effectiveMinTimeMs) {
+          final parsed = CloudAlert.fromJson(e.value as Map, e.key.toString());
+          final alert = parsed.targetWs.isNotEmpty
+              ? parsed
+              : CloudAlert(
+                  id: parsed.id,
+                  title: parsed.title,
+                  body: parsed.body,
+                  isModal: parsed.isModal,
+                  createdAt: parsed.createdAt,
+                  isRead: parsed.isRead,
+                  targetWs: wsId,
+                );
+          if (alert.createdAt >= effectiveWsMinTimeMs) {
             alerts.add(alert);
           }
         }
@@ -651,7 +777,9 @@ class CloudControlService {
     final readIds = await _loadReadAlertIds();
     final resolvedAlerts = <CloudAlert>[];
     for (final a in alerts) {
-      if (a.createdAt < effectiveMinTimeMs && !a.id.startsWith('sched_')) {
+      final minForAlert =
+          a.targetWs.isNotEmpty ? effectiveWsMinTimeMs : effectiveMinTimeMs;
+      if (a.createdAt < minForAlert && !a.id.startsWith('sched_')) {
         continue;
       }
       final isAlreadyRead = a.isRead || readIds.contains(a.id);
@@ -676,10 +804,28 @@ class CloudControlService {
     unreadAlertCountNotifier.value = unreadList.length;
 
     // سواء عند فتح التطبيق أو أثناء عمله: أي إشعار إداري غير مقروء لم يُعرض بعد ينبثق فوراً
+    // مع أرشفة إشعارات المنشأة محلياً في الجرس لضمان بقائها 10 أيام بعد القراءة
     for (final a in unreadList) {
       if (!_notifiedAlertIds.contains(a.id)) {
         _notifiedAlertIds.add(a.id);
         onNewAlertReceived?.call(a);
+        if (repo != null && a.targetWs.isNotEmpty) {
+          try {
+            final archKey = 'archivedWsAlert_${a.id}';
+            final already =
+                ((await repo.getSetting(archKey)) ?? '').trim() == '1';
+            if (!already) {
+              await repo.setSetting(archKey, '1');
+              await repo.notify(
+                title: a.title,
+                body: a.body,
+                kind: 'info',
+                entityType: 'cloud_alert',
+                entityId: a.id,
+              );
+            }
+          } catch (_) {}
+        }
       }
     }
   }
@@ -760,6 +906,32 @@ class CloudControlService {
     } catch (_) {}
   }
 
+  /// يحدد بدقة إن كان سجل الاشتراك يمثّل تفعيل مدى الحياة (Lifetime)؛
+  /// لمنع استهلاك كود شحن جديد أو تخفيض تاريخ الانتهاء.
+  @visibleForTesting
+  static bool isSubscriptionLifetimeMap(Map<dynamic, dynamic> sub) {
+    final status = '${sub['status'] ?? ''}'.trim().toLowerCase();
+    if (status != 'active') return false;
+    final planType =
+        '${sub['plan_type'] ?? sub['planType'] ?? ''}'.trim().toLowerCase();
+    final isLifetimeFlag =
+        sub['is_lifetime'] == true || sub['isLifetime'] == true;
+    final exp = _asInt(sub['expires_at'] ?? sub['expiryDate']);
+    return planType == 'lifetime' ||
+        isLifetimeFlag ||
+        exp >= DateTime(2090).millisecondsSinceEpoch;
+  }
+
+  /// يتحقق قبل استهلاك أي كود شحن من عدم كون المنشأة مفعّلة مدى الحياة.
+  @visibleForTesting
+  static void assertVoucherAllowedForSubscription(Map<dynamic, dynamic> sub) {
+    if (isSubscriptionLifetimeMap(sub)) {
+      throw StateError(
+        'اشتراك هذه المنشأة مفعّل مدى الحياة بالفعل؛ لا يمكن شحن كود جديد أو تقليص الصلاحية.',
+      );
+    }
+  }
+
   /// شحن وتفعيل كود الترخيص الذاتي (Voucher Key).
   /// يمدد الاشتراك فورياً ويحدّث حالة الكود في السيرفر إلى "مستخدم".
   Future<VoucherModel> redeemVoucherKey(
@@ -791,10 +963,11 @@ class CloudControlService {
     final devId = await ensureDeviceId(repo);
     final nowMs = await SubscriptionGuard.serverNowMs(backendUrl);
 
-    // قراءة الاشتراك الحالي لحساب المدة التراكمية
+    // قراءة الاشتراك الحالي والتحقق الصارم قبل تعليم الكود كمستخدم
     final subUrl =
         '$base/workspaces/${Uri.encodeComponent(workspaceId)}/subscription.json';
     final currentSub = await _getJson(subUrl) ?? {};
+    assertVoucherAllowedForSubscription(currentSub);
     final currentExp = _asInt(currentSub['expires_at'] ?? currentSub['expiryDate']);
 
     int newExpMs;

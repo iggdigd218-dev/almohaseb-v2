@@ -74,6 +74,133 @@ class SyncQueueOps {
     );
   }
 
+/// [Phase 3] وسم دفعة كاملة من الصفوف كـ `syncing` داخل معاملة قصيرة واحدة
+  /// لتقليل تنافس قفل SQLite قبل تحرير القفل تماماً أثناء نداء الشبكة.
+  Future<void> markSyncingBatch(List<int> ids) async {
+    if (ids.isEmpty) return;
+    final now = DateTime.now().toIso8601String();
+    final placeholders = List.filled(ids.length, '?').join(',');
+    await db.transaction((txn) async {
+      await txn.rawUpdate(
+        'UPDATE sync_queue '
+        'SET status = ?, attempts = COALESCE(attempts, 0) + 1, updated_at = ? '
+        'WHERE id IN ($placeholders)',
+        [SyncStatus.syncing.name, now, ...ids],
+      );
+    });
+  }
+
+  /// [Phase 3] وسم دفعة كاملة من الصفوف كـ `synced` وتحديث `operations.synced`
+  /// داخل معاملة قصيرة واحدة بعد اكتمال نداء الشبكة.
+  Future<void> markSyncedBatch(
+    List<int> ids, {
+    List<String> syncedTxEntityIds = const [],
+  }) async {
+    if (ids.isEmpty && syncedTxEntityIds.isEmpty) return;
+    final now = DateTime.now().toIso8601String();
+    await db.transaction((txn) async {
+      if (ids.isNotEmpty) {
+        final placeholders = List.filled(ids.length, '?').join(',');
+        final rows = await txn.query(
+          'sync_queue',
+          columns: const ['operation_id'],
+          where: 'id IN ($placeholders)',
+          whereArgs: ids,
+        );
+        await txn.rawUpdate(
+          'UPDATE sync_queue '
+          'SET status = ?, last_error = ?, next_try_at = ?, updated_at = ? '
+          'WHERE id IN ($placeholders)',
+          [SyncStatus.synced.name, '', '', now, ...ids],
+        );
+        final opIds = <String>[
+          for (final r in rows)
+            if ('${r['operation_id'] ?? ''}'.isNotEmpty)
+              '${r['operation_id']}',
+        ];
+        if (opIds.isNotEmpty) {
+          final opPh = List.filled(opIds.length, '?').join(',');
+          try {
+            await txn.rawUpdate(
+              'UPDATE operations SET synced = 1, is_synced = 1 WHERE id IN ($opPh)',
+              opIds,
+            );
+          } on DatabaseException catch (_) {
+            try {
+              await txn.rawUpdate(
+                'UPDATE operations SET synced = 1 WHERE id IN ($opPh)',
+                opIds,
+              );
+            } catch (_) {}
+          }
+        }
+      }
+      if (syncedTxEntityIds.isNotEmpty) {
+        final txPh = List.filled(syncedTxEntityIds.length, '?').join(',');
+        try {
+          await txn.rawUpdate(
+            "UPDATE transactions SET sync_state = 'synced' WHERE id IN ($txPh)",
+            syncedTxEntityIds,
+          );
+        } catch (_) {}
+      }
+    });
+  }
+
+  /// [Phase 3] تسجيل فشل دفعة من الصفوف مع backoff وتحديث `transactions.sync_state`
+  /// داخل معاملة قصيرة واحدة بعد اكتمال نداء الشبكة.
+  Future<void> markFailedBatch(
+    List<({int id, Object error})> items, {
+    List<String> failedTxEntityIds = const [],
+  }) async {
+    if (items.isEmpty && failedTxEntityIds.isEmpty) return;
+    final now = DateTime.now();
+    final nowIso = now.toIso8601String();
+    await db.transaction((txn) async {
+      if (items.isNotEmpty) {
+        final ids = [for (final it in items) it.id];
+        final placeholders = List.filled(ids.length, '?').join(',');
+        final rows = await txn.query(
+          'sync_queue',
+          columns: const ['id', 'attempts'],
+          where: 'id IN ($placeholders)',
+          whereArgs: ids,
+        );
+        final attemptsById = <int, int>{
+          for (final r in rows)
+            (r['id'] as num).toInt(): max(1, (r['attempts'] as int?) ?? 0),
+        };
+        for (final it in items) {
+          final attempts = attemptsById[it.id] ?? 1;
+          final next = now.add(_backoffFor(attempts, error: it.error));
+          final errStr = '${it.error}';
+          await txn.update(
+            'sync_queue',
+            {
+              'status': SyncStatus.pending.name,
+              'attempts': attempts,
+              'last_error':
+                  errStr.length > 500 ? '${errStr.substring(0, 500)}…' : errStr,
+              'next_try_at': next.toIso8601String(),
+              'updated_at': nowIso,
+            },
+            where: 'id = ?',
+            whereArgs: [it.id],
+          );
+        }
+      }
+      if (failedTxEntityIds.isNotEmpty) {
+        final txPh = List.filled(failedTxEntityIds.length, '?').join(',');
+        try {
+          await txn.rawUpdate(
+            "UPDATE transactions SET sync_state = 'failed' WHERE id IN ($txPh)",
+            failedTxEntityIds,
+          );
+        } catch (_) {}
+      }
+    });
+  }
+
   Future<int> _incAttempts(int id) async {
     final rows = await db.query(
       'sync_queue',
@@ -129,6 +256,42 @@ class SyncQueueOps {
     }
   }
 
+
+  /// تطهير أي عمليات `EntityKind.user` أو `EntityKind.userPermission` معلّقة في طابور العضو
+  /// (بقايا إصدارات أقدم) لمنع إعادة إرسالها وظهور بطاقات «مرفوض أمنياً».
+  Future<int> purgeMemberSovereignQueueOps({String? workspaceId}) async {
+    final rows = await db.rawQuery('''
+      SELECT q.id AS qid, o.id AS oid
+      FROM sync_queue q
+      INNER JOIN operations o ON o.id = q.operation_id
+      WHERE q.status IN ('pending', 'syncing')
+        AND o.entity_type IN ('user', 'userPermission', 'user_permission')
+        ${(workspaceId != null && workspaceId.trim().isNotEmpty) ? 'AND o.workspace_id = ?' : ''}
+    ''', (workspaceId != null && workspaceId.trim().isNotEmpty) ? [workspaceId.trim()] : const []);
+    if (rows.isEmpty) return 0;
+    final qids = [for (final r in rows) (r['qid'] as num).toInt()];
+    final oids = [for (final r in rows) '${r['oid']}'];
+    final now = DateTime.now().toIso8601String();
+    final qPh = List.filled(qids.length, '?').join(',');
+    await db.rawUpdate(
+      "UPDATE sync_queue SET status = ?, last_error = ?, next_try_at = '', updated_at = ? WHERE id IN ($qPh)",
+      [SyncStatus.synced.name, 'blocked_member_sovereign', now, ...qids],
+    );
+    final oPh = List.filled(oids.length, '?').join(',');
+    try {
+      await db.rawUpdate(
+        'UPDATE operations SET synced = 1, is_synced = 1 WHERE id IN ($oPh)',
+        oids,
+      );
+    } on DatabaseException {
+      await db.rawUpdate(
+        'UPDATE operations SET synced = 1 WHERE id IN ($oPh)',
+        oids,
+      );
+    }
+    return qids.length;
+  }
+
   /// تسجيل فشل مؤقت: لا توجد حالة "فشل نهائي" إطلاقًا — أي عملية تبقى
   /// في الانتظار (pending) وتُعاد جدولتها بمحاولة تالية حتى تنجح.
   /// الحقل last_error يحفظ آخر سبب فقط للعرض، دون إيقاف المحاولات.
@@ -144,7 +307,7 @@ class SyncQueueOps {
         rows.isEmpty ? 1 : max(1, (rows.first['attempts'] as int?) ?? 0);
     // Backoff متزايد لكنه مقيّد بسقف دقيقتين كحد أقصى، فتستمر المحاولات
     // للأبد (كل دقيقتين) حتى في حالات انقطاع الشبكة الطويلة.
-    final next = now.add(_backoffFor(attempts));
+    final next = now.add(_backoffFor(attempts, error: error));
     await db.update(
       'sync_queue',
       {
@@ -268,9 +431,17 @@ class SyncQueueOps {
   }) async {
     final now = DateTime.now().toIso8601String();
     final targetSql = target != null ? ' AND q.target = ?' : '';
+    final subPrevTargetSql = target != null ? ' AND q_prev.target = ?' : '';
+    final subTargetSql = target != null ? ' AND q2.target = ?' : '';
     final sqlArgs = <Object?>[
       SyncStatus.pending.name,
       now,
+      if (target != null) target,
+      SyncStatus.syncing.name,
+      SyncStatus.pending.name,
+      now,
+      if (target != null) target,
+      SyncStatus.pending.name,
       if (target != null) target,
     ];
     try {
@@ -280,7 +451,26 @@ class SyncQueueOps {
         "WHERE q.status = ? AND (q.next_try_at = '' OR q.next_try_at <= ?)"
         '$targetSql '
         'AND COALESCE(o.is_synced, o.synced, 0) = 0 '
-        'ORDER BY COALESCE(o.timestamp, q.created_at) ASC, q.created_at ASC, q.id ASC '
+        // [R3-H03] حجب أي عملية إذا وُجدت عملية أقدم غير مكتملة لنفس (entity_type, entity_id).
+        'AND NOT EXISTS (SELECT 1 FROM sync_queue q_prev '
+        'JOIN operations o_prev ON o_prev.id = q_prev.operation_id '
+        "WHERE (q_prev.status = ? OR (q_prev.status = ? AND q_prev.next_try_at != '' AND q_prev.next_try_at > ?))$subPrevTargetSql "
+        'AND q_prev.id != q.id '
+        'AND COALESCE(o_prev.is_synced, o_prev.synced, 0) = 0 '
+        'AND o_prev.entity_type = o.entity_type AND o_prev.entity_id = o.entity_id '
+        'AND (COALESCE(o_prev.timestamp, q_prev.created_at) < COALESCE(o.timestamp, q.created_at) '
+        'OR (COALESCE(o_prev.timestamp, q_prev.created_at) = COALESCE(o.timestamp, q.created_at) '
+        'AND q_prev.id < q.id))) '
+        'ORDER BY CASE WHEN COALESCE(q.attempts, 0) >= 4 '
+        'OR EXISTS (SELECT 1 FROM sync_queue q2 '
+        'JOIN operations o2 ON o2.id = q2.operation_id '
+        'WHERE q2.status = ?$subTargetSql '
+        'AND COALESCE(o2.is_synced, o2.synced, 0) = 0 '
+        'AND o2.entity_type = o.entity_type AND o2.entity_id = o.entity_id '
+        'AND COALESCE(q2.attempts, 0) >= 4 '
+        'AND COALESCE(o2.timestamp, q2.created_at) <= COALESCE(o.timestamp, q.created_at)) '
+        'THEN 1 ELSE 0 END ASC, '
+        'COALESCE(o.timestamp, q.created_at) ASC, q.created_at ASC, q.id ASC '
         'LIMIT $limit',
         sqlArgs,
       );
@@ -300,23 +490,37 @@ class SyncQueueOps {
         'sync_queue',
         where: where.toString(),
         whereArgs: args,
-        orderBy: 'created_at ASC, id ASC',
+        orderBy:
+            'CASE WHEN COALESCE(attempts, 0) >= 4 THEN 1 ELSE 0 END ASC, created_at ASC, id ASC',
         limit: limit,
       );
     }
   }
 
   /// A process can terminate after marking a row syncing but before an ack.
-  Future<void> recoverInterrupted() async {
-    await db.update(
+  /// [Phase 4] استعادة الصفوف العالقة في حالة `syncing` بعد انقطاع الشبكة أو توقف التطبيق
+  /// وإرجاعها بأمان إلى `pending` مع إرجاع عدد الصفوف المستعادة دون إسقاط أي عملية.
+  Future<int> recoverInterrupted({Duration? olderThan}) async {
+    final now = DateTime.now();
+    final nowIso = now.toIso8601String();
+    if (olderThan == null) {
+      return db.update(
         'sync_queue',
         {
           'status': SyncStatus.pending.name,
           'next_try_at': '',
-          'updated_at': DateTime.now().toIso8601String(),
+          'updated_at': nowIso,
         },
         where: 'status = ?',
-        whereArgs: [SyncStatus.syncing.name]);
+        whereArgs: [SyncStatus.syncing.name],
+      );
+    }
+    final cutoff = now.subtract(olderThan).toIso8601String();
+    return db.rawUpdate(
+      "UPDATE sync_queue SET status = ?, next_try_at = '', updated_at = ? "
+      "WHERE status = ? AND (COALESCE(TRIM(updated_at), '') = '' OR updated_at <= ?)",
+      [SyncStatus.pending.name, nowIso, SyncStatus.syncing.name, cutoff],
+    );
   }
 
   /// إعادة محاولة فورية من المستخدم: تُعيد كل الصفوف غير المكتملة
@@ -381,16 +585,53 @@ class SyncQueueOps {
 
   /// Backoff متزايد لكنه يصل إلى سقف دقيقتين ثم يثبت عليه، فلا تتوقف
   /// المحاولات أبدًا (إعادة كل دقيقتين حتى تُستأنف الشبكة وتنجح العملية).
-  static Duration _backoffFor(int attempt) {
+  /// كشف الأخطاء غير المؤقتة (باستثناء 401/408/429 وأخطاء الشبكة/5xx).
+  static bool _isLikelyNonTransientError(Object? error) {
+    if (error == null) return false;
+    final msg = '$error'.toLowerCase();
+    if (msg.contains('socketexception') ||
+        msg.contains('timeout') ||
+        msg.contains('handshakeexception') ||
+        msg.contains('cloud-http-408') ||
+        msg.contains('cloud-http-429') ||
+        msg.contains('cloud-http-5') ||
+        msg.contains('cloud-auth-failed') ||
+        msg.contains('cloud-http-401') ||
+        msg.contains('cloud-http-403') ||
+        msg.contains('unauthorized') ||
+        msg.contains('forbidden') ||
+        msg.contains('permission denied') ||
+        msg.contains('401') ||
+        msg.contains('403')) {
+      return false;
+    }
+    return msg.contains('cloud-http-400') ||
+        msg.contains('cloud-http-413') ||
+        msg.contains('cloud-http-422') ||
+        msg.contains('formatexception') ||
+        msg.contains('invalid payload');
+  }
+
+  /// Backoff متصاعد: أخطاء الشبكة المؤقتة تصل إلى سقف 15 دقيقة،
+  /// والأخطاء الدائمة تتباعد 30-60 دقيقة لتقليص استنزاف الإنترنت والبطارية دون إسقاط أي قيد مالي.
+  static Duration _backoffFor(int attempt, {Object? error}) {
+    if (_isLikelyNonTransientError(error)) {
+      return attempt <= 2
+          ? const Duration(minutes: 30)
+          : const Duration(minutes: 60);
+    }
     const table = [
       Duration(seconds: 5),
       Duration(seconds: 10),
       Duration(seconds: 20),
       Duration(seconds: 45),
       Duration(minutes: 1),
+      Duration(minutes: 2),
+      Duration(minutes: 5),
+      Duration(minutes: 10),
     ];
     if (attempt - 1 < table.length) return table[attempt - 1];
-    return const Duration(minutes: 2);
+    return const Duration(minutes: 15);
   }
 
   /// فحص متقدم لطابع زمن المزامنة الأخير ومقارنته بين الخادم والجهاز المحلي.

@@ -12,7 +12,7 @@ import 'package:http/http.dart' as http;
 import 'package:sqflite/sqflite.dart';
 
 import '../../core/database.dart';
-import '../../core/desktop_net.dart';
+import '../../core/diagnostic_logger.dart';
 import '../../core/token_cipher.dart';
 import 'account_workspace.dart';
 import 'auto_backup.dart';
@@ -26,14 +26,35 @@ import 'conflict_resolver.dart';
 import 'device_id.dart';
 import 'firebase_auth_service.dart';
 import 'google_auth_service.dart';
+import 'logout_requests.dart';
 import 'operation.dart';
 import 'recorder.dart';
 import 'subscription_guard.dart';
 import 'sync_activity.dart';
 import 'sync_queue.dart';
 import 'sync_diagnostics.dart';
+import 'sync_quarantine.dart';
 import 'workspace_service.dart';
 import '../../core/cloud_config.dart';
+
+/// يحسب فاصل السحب الدوري المتكيّف مع حالة SSE وطول سلسلة الخمول:
+/// - عند تعثّر SSE: `15s` (0–2) ← `30s` (3–5) ← `60s` كحد أقصى.
+/// - عند سلامة SSE: `30s` (0–1) ← `60s` (2–3) ← `120s` (4–5) ← `300s` كحد أقصى.
+Duration computeAdaptivePullGap({
+  required bool sseHealthy,
+  required int idleStreak,
+}) {
+  final streak = idleStreak < 0 ? 0 : idleStreak;
+  if (!sseHealthy) {
+    if (streak <= 2) return const Duration(seconds: 15);
+    if (streak <= 5) return const Duration(seconds: 30);
+    return const Duration(seconds: 60);
+  }
+  if (streak <= 1) return const Duration(seconds: 30);
+  if (streak <= 3) return const Duration(seconds: 60);
+  if (streak <= 5) return const Duration(seconds: 120);
+  return const Duration(seconds: 300);
+}
 
 abstract class SyncTransport {
   String get targetId; // 'cloud' or 'device:xxx'
@@ -50,20 +71,15 @@ class SyncEngine {
   Timer? _cloudPullTimer;
   bool _cloudPulling = false;
   bool _needsRepull = false;
+  bool _pendingDeepReconcile = false;
   int _generation = 0;
   bool _running = false;
+  bool _resyncRequested = false;
   bool _started = false;
   bool get hasStarted => _started;
-  bool get isCloudSyncActive {
-    if (!_started || _cloudTransport == null) return false;
-    final diag = SyncDiagnostics.instance.snapshot;
-    if (DesktopNet.netErrorNotifier.value != null ||
-        diag.lastPullFault == SyncFaultSource.network ||
-        diag.lastPushFault == SyncFaultSource.network) {
-      return false;
-    }
-    return true;
-  }
+  /// [R3-C03] يعكس الارتباط الفعلي للمنشأة بالسحابة وليس توفر الإنترنت لحظياً
+  /// حتى لا يُسمح باستعادة نسخة محلية قديمة فوق منشأة سحابية أثناء انقطاع عابر.
+  bool get isCloudSyncActive => _started && _cloudTransport != null;
 
   /// «نافذة الخطر»: تُستدعى عندما يكتشف المحرك عرقلة حقيقية تمنع المزامنة
   /// (مثل رفض الصلاحيات/القواعد أو تعارض البيانات أو خطأ برمجي/بنيوي)،
@@ -91,7 +107,9 @@ class SyncEngine {
     final db = await dbProvider();
     try {
       if (!db.isOpen) return await repo.database;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L90', e, stackTrace: st);
+    }
     return db;
   }
 
@@ -100,7 +118,8 @@ class SyncEngine {
     bool isClosed = false;
     try {
       isClosed = !(_queue?.db.isOpen ?? true);
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync_engine.L120', e, stackTrace: st);
       isClosed = false;
     }
     if (_queue == null || !identical(_queue!.db, db) || isClosed) {
@@ -136,14 +155,17 @@ class SyncEngine {
         role = (r['role'] as String?) ?? '';
         isOwner = ((r['is_owner'] as int?) ?? 0) == 1;
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L135', e, stackTrace: st);
+    }
     if (name.isEmpty) name = 'جهاز';
     final label = isOwner
         ? 'المدير'
         : switch (role) {
             'admin' || 'manager' => 'المدير',
             'agent' => 'الشريك / الوكيل',
-            'accountant' || 'cashier' => 'الكاشير',
+            'accountant' => 'المحاسب',
+            'cashier' => 'الكاشير',
             'dataentry' => 'مدخل البيانات',
             _ => '',
           };
@@ -169,11 +191,12 @@ class SyncEngine {
       final db = await _db;
       final rows = await db.rawQuery(
         "SELECT q.operation_id, q.status, q.attempts, q.last_error, q.created_at, "
-        "o.entity_type, o.op_type, o.payload, o.timestamp AS op_ts "
+        "o.entity_type, o.op_type, o.timestamp AS op_ts "
         "FROM sync_queue q JOIN operations o ON o.id = q.operation_id "
         "WHERE q.status IN ('failed','pending','syncing') "
         "AND o.entity_type NOT IN ${SyncQueueOps.silentEntities} "
-        "ORDER BY CASE WHEN q.status = 'failed' THEN 0 ELSE 1 END, q.attempts DESC",
+        "ORDER BY CASE WHEN q.status = 'failed' THEN 0 ELSE 1 END, q.attempts DESC "
+        "LIMIT 100",
       );
       if (rows.isEmpty) {
         _clearDanger();
@@ -237,18 +260,38 @@ class SyncEngine {
         'item_category' || 'category' => 'فئة أصناف',
         'currency' => 'عملة',
         'user' || 'user_permission' => 'صلاحية مستخدم',
+        'pharmacyDrug' => 'دواء صيدلية',
+        'pharmacyBatch' => 'تشغيلة دواء',
+        'pharmacyInvoice' => 'فاتورة صيدلية',
+        'pharmacyPurchase' => 'فاتورة شراء صيدلية',
+        'pharmacyShift' => 'وردية صيدلية',
+        'pharmacyMovement' => 'حركة مخزون صيدلية',
         _ => 'عملية',
       };
       String itemTitle = '';
       try {
-        final rawPayload = '${firstFault['payload'] ?? ''}';
-        if (rawPayload.isNotEmpty) {
-          final decoded = jsonDecode(rawPayload);
-          if (decoded is Map) {
-            itemTitle = '${decoded['name'] ?? decoded['description'] ?? decoded['note'] ?? decoded['title'] ?? ''}'.trim();
+        final faultOpId = '${firstFault['operation_id'] ?? ''}';
+        if (faultOpId.isNotEmpty) {
+          final pRows = await db.query(
+            'operations',
+            columns: ['payload'],
+            where: 'id = ?',
+            whereArgs: [faultOpId],
+            limit: 1,
+          );
+          final rawPayload = pRows.isNotEmpty
+              ? '${pRows.first['payload'] ?? ''}'
+              : '';
+          if (rawPayload.isNotEmpty) {
+            final decoded = jsonDecode(rawPayload);
+            if (decoded is Map) {
+              itemTitle = '${decoded['name'] ?? decoded['description'] ?? decoded['note'] ?? decoded['title'] ?? ''}'.trim();
+            }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L261', e, stackTrace: st);
+      }
       final labelPart = itemTitle.isNotEmpty ? ' ($entityAr: $itemTitle)' : ' ($entityAr)';
       final msg =
           'تنبيه خطير — احتمال تباين الأرصدة والعمليات: توجد $count عملية عالقة$labelPart بسبب خلل يتطلب المعالجة — اضغط لعرض التفاصيل.';
@@ -257,7 +300,9 @@ class SyncEngine {
       }
       try {
         onSyncDanger?.call(msg);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L270', e, stackTrace: st);
+      }
     } catch (e) {
       debugPrint('SyncEngine._checkDangerState error: $e');
     }
@@ -276,7 +321,9 @@ class SyncEngine {
       _lastDangerMsg = '';
       try {
         onSyncDanger?.call(null);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L289', e, stackTrace: st);
+      }
     }
   }
 
@@ -284,7 +331,9 @@ class SyncEngine {
   Future<void> reconfigureAll() async {
     try {
       await reconfigureCloud();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L297', e, stackTrace: st);
+    }
   }
 
   /// يُعاد تهيئة الـ Cloud transport بعد تغيير الإعدادات.
@@ -298,9 +347,13 @@ class SyncEngine {
       if (_cloudTransport != null) {
         try {
           await _cloudTransport!.pull(resolver: ConflictResolver());
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L311', e, stackTrace: st);
+        }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L313', e, stackTrace: st);
+    }
   }
 
   Future<void> _ensureCloudTransport() async {
@@ -328,7 +381,9 @@ class SyncEngine {
           where: "target = ? AND status IN ('pending','syncing','failed')",
           whereArgs: [SyncTarget.cloud],
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L341', e, stackTrace: st);
+      }
       return;
     }
     final db = await _db;
@@ -339,12 +394,16 @@ class SyncEngine {
     // التي يضعنا سجلها (roster) فيها قبل بناء أي نقل.
     try {
       await CloudJoin.reconcileWorkspaceBinding(repo, backendUrl: url);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L352', e, stackTrace: st);
+    }
     // (2026-09-22) صف صلاحيات فعّال للمالك بعد كل مواءمة ربط: جهاز
     // استُرجع أو انتقلت إليه الملكية يعود مديراً فوراً بلا شارة حمراء.
     try {
       await repo.ensureSelfPermissionRow();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L357', e, stackTrace: st);
+    }
     // Workspace الحالي — يُقرأ من الجدول في كل استدعاء: الربط يستبدل
     // الجدول بلقطة المجموعة، ونقلٌ بُني بالمعرّف القديم يظل يدفع ويسحب من
     // مسار خاطئ فتموت المزامنة بصمت.
@@ -354,7 +413,9 @@ class SyncEngine {
     await AppDatabase.ensureWorkspaceRow(db, wsId);
     try {
       await repo.purgeNonEmailWorkspaces();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L367', e, stackTrace: st);
+    }
     if (url == _cloudUrl &&
         _cloudTransport != null &&
         _cloudTransport!.workspaceId == wsId) {
@@ -366,7 +427,9 @@ class SyncEngine {
       _transports.removeWhere((t) => t.targetId == SyncTarget.cloud);
       try {
         await _cloudTransport!.stopListening();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L379', e, stackTrace: st);
+      }
       _cloudTransport = null;
     }
     _cloudTransport = CloudFirebaseTransport.validated(
@@ -384,7 +447,8 @@ class SyncEngine {
           // مخزّن معمّى (enc1:) أو نص صريح قديم — reveal يتعامل مع الحالتين.
           final tok = await TokenCipher.reveal(stored);
           return tok.isEmpty ? null : tok;
-        } catch (_) {
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync_engine.L442', e, stackTrace: st);
           return null;
         }
       },
@@ -394,32 +458,63 @@ class SyncEngine {
     // استماع فوري SSE: أي عملية يكتبها جهاز آخر في السحابة تصلنا لحظياً
     // (السحب الدوري كل 45 ثانية يبقى شبكة أمان لو انقطعت القناة).
     _cloudTransport!.onCloudChanged = () {
+      _idlePullStreak = 0;
       if (_cloudPulling) {
         _needsRepull = true;
         return;
       }
+      // [R3-C04] حجز القفل متزامناً قبل جدولة الـ Future لمنع أي سباق مع _periodicCloudPull أو forceSyncNow.
+      _cloudPulling = true;
       Future(() async {
-        if (_cloudPulling) {
-          _needsRepull = true;
-          return;
-        }
-        _cloudPulling = true;
+        var runDeep = false;
         try {
+          runDeep = _pendingDeepReconcile;
+          _pendingDeepReconcile = false;
           // (3.71.0) تشخيص: دفعة SSE تُطلق دورة سحب مسجَّلة بدورها.
           SyncDiagnostics.instance.pullStarted();
-          final applied =
-              await _cloudTransport?.pull(resolver: ConflictResolver()) ?? 0;
-          SyncDiagnostics.instance.pullFinished(
-            ok: true,
+          final applied = await _cloudTransport?.pull(
+                resolver: ConflictResolver(),
+                forceFullSync: runDeep,
+              ) ??
+              0;
+          final hadPermOrRoleChange =
+              _cloudTransport?.lastPullHadPermissionOrRoleChange ?? false;
+          _recordPullOutcome(
             applied: applied,
             context: 'SSE → transport.pull',
           );
-          if (applied > 0) {
+          if (applied > 0 || hadPermOrRoleChange) {
             try {
               onSyncActivity?.call();
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L435', e, stackTrace: st);
+            }
           }
           await _checkMemberPermissions();
+          if (hadPermOrRoleChange && _cloudTransport != null) {
+            try {
+              final t = _cloudTransport!;
+              final d = await _db;
+              await AppDatabase.ensureWorkspaceRow(d, t.workspaceId);
+              final rosterChanged = await CloudJoin.syncRoster(
+                repo,
+                d,
+                backendUrl: t.backendUrl,
+                workspaceId: t.workspaceId,
+              );
+              _lastRosterSyncAt = DateTime.now();
+              if (rosterChanged) {
+                await _checkMemberPermissions();
+                try {
+                  onSyncActivity?.call();
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('sync.engine.L454', e, stackTrace: st);
+                }
+              }
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L456', e, stackTrace: st);
+            }
+          }
         } catch (e) {
           SyncDiagnostics.instance.pullFinished(
             ok: false,
@@ -429,7 +524,7 @@ class SyncEngine {
         } finally {
           _cloudPulling = false;
           SyncDiagnostics.instance.pullIdle();
-          if (_needsRepull && _started) {
+          if ((_pendingDeepReconcile || _needsRepull) && _started) {
             _needsRepull = false;
             Future.delayed(
               const Duration(milliseconds: 120),
@@ -442,6 +537,44 @@ class SyncEngine {
     unawaited(_cloudTransport!.startListening());
   }
 
+  void _recordPullOutcome({
+    required int applied,
+    required String context,
+  }) {
+    final t = _cloudTransport;
+    final sovCount = t?.lastPullSovereignQuarantined ?? 0;
+    if (sovCount > 0) {
+      final qDetails = t?.lastPullQuarantineDetails ?? '';
+      SyncDiagnostics.instance.pullFinished(
+        ok: false,
+        applied: applied,
+        error: qDetails.isNotEmpty
+            ? 'تم حجر $sovCount عملية سيادية: $qDetails'
+            : 'تم حجر $sovCount عملية سيادية من جهاز غير معتمد كمالك',
+        context: '$context → sovereign_quarantine',
+      );
+      return;
+    }
+    final mpCount = t?.lastPullMissingParentQuarantined ?? 0;
+    if (mpCount > 0) {
+      final mpDetails = t?.lastPullMissingParentDetails ?? '';
+      SyncDiagnostics.instance.pullFinished(
+        ok: false,
+        applied: applied,
+        error: mpDetails.isNotEmpty
+            ? 'تعليق $mpCount عمليات بانتظار المرجع: $mpDetails'
+            : 'تعليق $mpCount عمليات بانتظار وصول السجل الأب',
+        context: '$context → missing_parent_quarantine',
+      );
+      return;
+    }
+    SyncDiagnostics.instance.pullFinished(
+      ok: true,
+      applied: applied,
+      context: context,
+    );
+  }
+
   Future<void> start() async {
     if (_started) return;
     // (3.70) الحساب الفردي يعمل محلياً بالكامل: لا محرك ولا شبكة ولا طابور.
@@ -449,7 +582,9 @@ class SyncEngine {
     try {
       final st0 = await repo.settings();
       if ((st0['account.type'] ?? '') == 'individual') return;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L487', e, stackTrace: st);
+    }
     _started = true;
     final generation = ++_generation;
     _queue = await _ensureQueue();
@@ -458,7 +593,9 @@ class SyncEngine {
     // تُدرج الآن لتصعد للسحابة فتصل الأجهزة المرتبطة سحابياً.
     try {
       await _backfillMissedCloudOps();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L496', e, stackTrace: st);
+    }
     // (دفعة 58) هجرة تنظيف: أي صفوف lan تاريخية متبقية من إصدارات ما قبل
     // اجتثاث LAN تُغلق نهائياً حتى لا تسد الطابور أو تُظهر بانر الخطأ.
     try {
@@ -474,7 +611,9 @@ class SyncEngine {
         where: "target = 'lan' AND status IN ('pending','syncing','failed')",
       );
       await _queue!.resumeBackoff();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L512', e, stackTrace: st);
+    }
     if (!_started || generation != _generation) return;
     // ربط callback لتحفيز push فوري بعد تسجيل أي عملية جديدة.
     SyncRecorder.onOperationRecorded = notifyNewOperation;
@@ -482,7 +621,9 @@ class SyncEngine {
     // التطبيق من الإقلاع أو تعطيل الحفظ المحلي — محلي أولًا دائماً.
     try {
       await _ensureCloudTransport();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L520', e, stackTrace: st);
+    }
     if (!_started || generation != _generation) return;
     _timer ??= Timer.periodic(
       const Duration(seconds: 12),
@@ -491,7 +632,8 @@ class SyncEngine {
         try {
           await processQueue();
           await _checkDangerState();
-        } catch (_) {
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync_engine.L589', e, stackTrace: st);
           if (_started && generation == _generation) rethrow;
         }
       },
@@ -503,15 +645,44 @@ class SyncEngine {
         await _ensureCloudTransport();
         if (!_started || generation != _generation) return;
         if (_cloudTransport != null) {
+          try {
+            if (!await repo.isWorkspaceOwner()) {
+              final qClean = SyncQueueOps(await _db);
+              await qClean.purgeMemberSovereignQueueOps(
+                workspaceId: _cloudTransport!.workspaceId,
+              );
+            }
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError(
+              'sync.engine.purge_member_sovereign',
+              e,
+              stackTrace: st,
+            );
+          }
+          try {
+            await SyncQuarantineStore.healAndReplayMissingParentOps(
+              repo,
+              workspaceId: _cloudTransport!.workspaceId,
+            );
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError(
+              'sync.engine.startup_heal_quarantine',
+              e,
+              stackTrace: st,
+            );
+          }
           await _periodicCloudPull();
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L543', e, stackTrace: st);
+      }
       if (!_started || generation != _generation) return;
       try {
         await _checkExpulsionAndAutoPurge();
         if (!_started || generation != _generation) return;
         await processQueue();
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync_engine.L611', e, stackTrace: st);
         if (_started && generation == _generation) rethrow;
       }
     });
@@ -522,53 +693,72 @@ class SyncEngine {
         await _checkExpulsionAndAutoPurge();
         try {
           await _pruneOperationPayloads();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L560', e, stackTrace: st);
+        }
         // (دفعة 58) رسائل الدردشة تُحذف نهائياً بعد 24 ساعة (محلي).
         try {
           await repo.purgeExpiredChatMessages();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L564', e, stackTrace: st);
+        }
         // (2026-09-24) النمط الفردي: تقليم سجل العمليات المحلي (بلا ناقل
         // سحابي يستهلكه) حتى لا تتضخّم القاعدة بلا حد.
         try {
           await repo.pruneIndividualOperations();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L569', e, stackTrace: st);
+        }
         // (3.70) النسخ الاحتياطي التلقائي الموحّد: المجدول (محلي/Drive/سحابي)
         // أو الصامت القديم — فشل أي مسار يُبتلع ويُعاد في الدورة القادمة.
         try {
           await AutoBackupService.maybeRun(repo);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L574', e, stackTrace: st);
+        }
       },
     );
     // دورة نسخ عند الإقلاع إن كانت مستحقة (خلفية، لا تعطل الواجهة).
     Future(() async {
       try {
         await AutoBackupService.maybeRun(repo);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L581', e, stackTrace: st);
+      }
     });
     // تقليم فوري عند الإقلاع (خلفية، لا يعطل الواجهة) + جلب المرفقات
     // الناقصة من الأقران (عمليات وصلت بالمزامنة بلا ملفاتها).
     Future(() async {
       try {
         await _pruneOperationPayloads();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L588', e, stackTrace: st);
+      }
       // (دفعة 58) تنظيف الدردشة المنتهية عمرها فور الإقلاع أيضاً.
       try {
         await repo.purgeExpiredChatMessages();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L592', e, stackTrace: st);
+      }
       // (2026-09-24) تقليم سجل العمليات عند الإقلاع أيضاً (النمط الفردي).
       try {
         await repo.pruneIndividualOperations();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L596', e, stackTrace: st);
+      }
     });
     // سحب سحابي دوري متوازن (كل 20 ثانية) كاحتياط لقناة SSE اللحظية:
     // يمنع استنزاف المعالج والبطارية وارتفاع حرارة الجهاز مع بقاء SSE الفوري نشطاً.
     _cloudPullTimer ??= Timer.periodic(
-      const Duration(seconds: 20),
+      const Duration(seconds: 15),
       (_) => _periodicCloudPull(),
     );
   }
 
   DateTime _lastHeavyMaintenanceCheck = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastPeriodicPullAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastRosterSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _idlePullStreak = 0;
 
   /// (3.71.0) بصمة صلاحيات العضو المنتدب — أي تغيّر فيها يُخطر فوراً.
   String? _memberPermsSig;
@@ -600,8 +790,27 @@ class SyncEngine {
       final revoked = '${me['revoked_at'] ?? ''}'.trim().isNotEmpty;
       final unpaired = ((me['is_paired'] as int?) ?? 1) == 0;
       if (revoked || unpaired) return 'revoked';
-    } catch (_) {}
+    } catch (e) {
+      DiagnosticLogger.instance.recordError('sync_engine.local_eviction_kind', e);
+    }
     return 'none';
+  }
+
+  /// بصمة معيارية مرتبة للدور والصلاحيات الفعلية (تتجاهل تغيّر `id` أو الاسم أو الطوابع).
+  static String normalizeEffectivePermissionsSig({
+    required String roleCode,
+    required Map<String, bool> permissions,
+    required bool active,
+  }) {
+    final normRole = roleCode.trim().toLowerCase();
+    final sortedPerms = permissions.entries
+        .where((e) => e.value)
+        .map((e) => e.key.trim())
+        .where((k) => k.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+    return '$normRole|${sortedPerms.join(',')}|${active ? 1 : 0}';
   }
 
   Future<void> _checkMemberPermissions() async {
@@ -612,23 +821,29 @@ class SyncEngine {
         return;
       }
       final me = await repo.deviceAssignedUser();
-      final sortedPerms = me == null
-          ? const <String>[]
-          : (me.permissions.entries
-              .where((e) => e.value)
-              .map((e) => e.key)
-              .toList()
-            ..sort());
-      final sig = me == null
-          ? ''
-          : '${me.role.code}|${sortedPerms.join(',')}|${me.active}';
-      if (_memberPermsSig == null) {
+      if (me == null) {
+        // تقلب عابر أثناء تحديث صف المستخدم — لا نُصفّر البصمة ولا نُخطر.
+        return;
+      }
+      final sig = normalizeEffectivePermissionsSig(
+        roleCode: me.role.code,
+        permissions: me.permissions,
+        active: me.active,
+      );
+      if (_memberPermsSig == null || _memberPermsSig!.isEmpty) {
         _memberPermsSig = sig; // خط أساس عند الإقلاع — لا إخطار بأثر رجعي.
       } else if (sig != _memberPermsSig && sig.isNotEmpty) {
         _memberPermsSig = sig;
         try {
-          onPermissionsChanged?.call(me?.role.label ?? '');
-        } catch (_) {}
+          onPermissionsChanged?.call(me.role.label);
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L670', e, stackTrace: st);
+        }
+        try {
+          onSyncActivity?.call();
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L673', e, stackTrace: st);
+        }
       }
 
       // فحص هل تمت الموافقة على مغادرة العضو أو طرده من السجل السحابي أو محلياً
@@ -647,7 +862,7 @@ class SyncEngine {
         //    تلقائياً دون أي فقدان.
         var kind = await _localEvictionKind();
         if (kind == 'none' && url.isNotEmpty && wsToCheck.isNotEmpty) {
-          kind = await CloudJoin.evictionKind(
+          final probe = await CloudJoin.probeEviction(
             backendUrl: url,
             workspaceId: wsToCheck,
             deviceId: ourId,
@@ -655,6 +870,36 @@ class SyncEngine {
             // انضمام ناجح — الأثر الأقدم يُتجاهل ويُمسح ذاتياً.
             joinedAtMs: int.tryParse(st['sync.joinedAtMs'] ?? ''),
           );
+          kind = probe.kind;
+          if (kind == 'none' && probe.authDenied) {
+            DiagnosticLogger.instance.recordError(
+              'sync_engine.member_permissions.auth_denied',
+              'Cloud eviction probe returned HTTP 401/403',
+              statusCode: 403,
+            );
+          }
+        }
+        // استطلاع طلب الخروج المعلق في الخلفية حتى لو أغلق العضو نافذة الانتظار
+        final pendingLogoutReqId = (st['logout.requestId'] ?? '').trim();
+        if (kind == 'none' &&
+            pendingLogoutReqId.isNotEmpty &&
+            url.isNotEmpty &&
+            wsToCheck.isNotEmpty) {
+          try {
+            final lrStatus = await LogoutRequests.statusOf(
+              backendUrl: url,
+              workspaceId: wsToCheck,
+              id: pendingLogoutReqId,
+              repo: repo,
+            );
+            if (lrStatus == 'approved') {
+              kind = 'expelled';
+            } else if (lrStatus == 'rejected') {
+              await repo.setSetting('logout.requestId', '');
+            }
+          } catch (e) {
+            debugPrint('_checkMemberPermissions logout status warning: $e');
+          }
         }
         if (kind == 'revoked') {
           SyncDiagnostics.instance.recordPushError(
@@ -674,8 +919,15 @@ class SyncEngine {
                   '${url.replaceAll(RegExp(r'/+$'), '')}/workspaces/${Uri.encodeComponent(wsToCheck)}';
               final encOur = Uri.encodeComponent(ourId);
               await CloudJoin.deleteNode('$root/evictions/$encOur.json');
+              await CloudJoin.deleteNode('$root/joinRequests/$encOur.json');
               await CloudJoin.deleteNode('$root/roster/$encOur.json');
-            } catch (_) {}
+            } catch (e) {
+              DiagnosticLogger.instance.recordError(
+                'sync_engine.eviction_ack_cleanup',
+                e,
+                statusCode: e is CloudJoinException ? e.statusCode : null,
+              );
+            }
           }
           await repo.resetToStandaloneAfterExpulsion();
           await AccountWorkspace.removeWorkspaceFromLocalRegistry(
@@ -689,10 +941,14 @@ class SyncEngine {
           try {
             final db = await repo.database;
             await GoogleAuthService(db).signOut();
-          } catch (_) {}
+          } catch (e) {
+            DiagnosticLogger.instance.recordError('sync_engine.eviction_google_signout', e);
+          }
           try {
             onSelfRevoked?.call();
-          } catch (_) {}
+          } catch (e) {
+            DiagnosticLogger.instance.recordError('sync_engine.on_self_revoked', e);
+          }
           rootNavigatorKey.currentState?.pushAndRemoveUntil(
             MaterialPageRoute(
               builder: (_) => const OnboardingScreen(
@@ -719,78 +975,92 @@ class SyncEngine {
                 deviceRow: own.first,
               );
             }
-          } catch (_) {}
+          } catch (e) {
+            DiagnosticLogger.instance.recordError(
+              'sync_engine.ensure_roster_presence',
+              e,
+              statusCode: e is CloudJoinException ? e.statusCode : null,
+            );
+          }
         }
-      } catch (_) {}
-    } catch (_) {}
+      } catch (e) {
+        DiagnosticLogger.instance.recordError('sync_engine.check_member_eviction', e);
+      }
+    } catch (e) {
+      DiagnosticLogger.instance.recordError('sync_engine.check_member_permissions', e);
+    }
   }
 
   Future<void> _periodicCloudPull() async {
     if (_cloudPulling || !_started) return;
-    if (_cloudTransport == null) {
-      try {
-        await _ensureCloudTransport();
-      } catch (_) {}
-    }
-    if (_cloudTransport == null) return;
-    // 🔒 انتهاء التجربة يوقف السحب السحابي الدوري أيضاً.
-    if (await _trialBlocked()) {
-      if (!SyncDiagnostics.instance.snapshot.lastPullOk &&
-          !SyncDiagnostics.instance.snapshot.downloadFaulted) {
-        SyncDiagnostics.instance.pullFinished(
-          ok: true,
-          applied: 0,
-          context: '_periodicCloudPull → trial check ok',
-        );
-      }
-      return;
-    }
-
-    // 🔒 التحقق الصارم من صلاحيات العضو ومساحة العمل قبل السحب
+    _cloudPulling = true;
+    var pullDiagnosticActive = false;
     try {
-      final q = await _ensureQueue();
-      final activeWs = await repo.activeWorkspaceId();
-      final t = _cloudTransport!;
-      final isExpelled = await repo.amIExpelled();
-      // (دفعة التدقيق) سقوط احتياطي إلى currentUser(): جهاز بلا مستخدم
-      // معيَّن في سجل الجهاز (deviceAssignedUser == null) لا يُرفض بلا
-      // دور — هوية is_me وصلاحياتها المحلية معتمدة حتى يحدد المدير دوره.
-      final user =
-          await repo.deviceAssignedUser() ?? await repo.currentUser();
-      final access = await q.verifyMemberAccess(
-        activeWorkspaceId: activeWs,
-        expectedWorkspaceId: t.workspaceId,
-        userRole: user?.role.code,
-        userPermissions: user?.permissions.entries
-            .where((e) => e.value)
-            .map((e) => e.key)
-            .toList(),
-        isExpelledOrRevoked: isExpelled,
-        isPushOperation: false,
-      );
-      if (access['allowed'] != true) {
-        if (isExpelled) {
-          unawaited(_checkMemberPermissions());
+      if (_cloudTransport == null) {
+        try {
+          await _ensureCloudTransport();
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L829', e, stackTrace: st);
         }
+      }
+      if (_cloudTransport == null) return;
+      // 🔒 انتهاء التجربة يوقف السحب السحابي الدوري أيضاً.
+      if (await _trialBlocked()) {
+        if (!SyncDiagnostics.instance.snapshot.lastPullOk &&
+            !SyncDiagnostics.instance.snapshot.downloadFaulted) {
+          SyncDiagnostics.instance.pullFinished(
+            ok: true,
+            applied: 0,
+            context: '_periodicCloudPull → trial check ok',
+          );
+        }
+        return;
+      }
+
+      // 🔒 التحقق الصارم من صلاحيات العضو ومساحة العمل قبل السحب
+      try {
+        final q = await _ensureQueue();
+        final activeWs = await repo.activeWorkspaceId();
+        final t = _cloudTransport!;
+        final isExpelled = await repo.amIExpelled();
+        // (دفعة التدقيق) سقوط احتياطي إلى currentUser(): جهاز بلا مستخدم
+        // معيَّن في سجل الجهاز (deviceAssignedUser == null) لا يُرفض بلا
+        // دور — هوية is_me وصلاحياتها المحلية معتمدة حتى يحدد المدير دوره.
+        final user =
+            await repo.deviceAssignedUser() ?? await repo.currentUser();
+        final access = await q.verifyMemberAccess(
+          activeWorkspaceId: activeWs,
+          expectedWorkspaceId: t.workspaceId,
+          userRole: user?.role.code,
+          userPermissions: user?.permissions.entries
+              .where((e) => e.value)
+              .map((e) => e.key)
+              .toList(),
+          isExpelledOrRevoked: isExpelled,
+          isPushOperation: false,
+        );
+        if (access['allowed'] != true) {
+          if (isExpelled) {
+            unawaited(_checkMemberPermissions());
+          }
+          SyncDiagnostics.instance.pullFinished(
+            ok: false,
+            error: access['message'] ?? 'المزامنة متوقفة: المستخدم أو المنشأة غير مصرح بها.',
+            context: '_periodicCloudPull → verifyMemberAccess',
+          );
+          return;
+        }
+      } catch (e) {
         SyncDiagnostics.instance.pullFinished(
           ok: false,
-          error: access['message'] ?? 'المزامنة متوقفة: المستخدم أو المنشأة غير مصرح بها.',
-          context: '_periodicCloudPull → verifyMemberAccess',
+          error: e,
+          context: '_periodicCloudPull → verifyMemberAccess error',
         );
         return;
       }
-    } catch (e) {
-      SyncDiagnostics.instance.pullFinished(
-        ok: false,
-        error: e,
-        context: '_periodicCloudPull → verifyMemberAccess error',
-      );
-      return;
-    }
 
-    _cloudPulling = true;
-    try {
       // (3.71.0) تشخيص: سهم الاستقبال يومض أثناء الدورة وتُسجَّل نتيجتها.
+      pullDiagnosticActive = true;
       SyncDiagnostics.instance.pullStarted();
       await AppDatabase.ensureWorkspaceRow(
           await _db, _cloudTransport!.workspaceId);
@@ -798,78 +1068,152 @@ class SyncEngine {
       try {
         await _backfillMissedCloudOps();
         unawaited(processQueue());
-      } catch (_) {}
-      final applied = await _cloudTransport!.pull(resolver: ConflictResolver());
-      SyncDiagnostics.instance.pullFinished(
-        ok: true,
-        applied: applied,
-        context: '_periodicCloudPull → transport.pull',
-      );
-      if (applied > 0) {
-        try {
-          onSyncActivity?.call();
-        } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L896', e, stackTrace: st);
       }
-      // (3.71.0) الصلاحيات المنتدبة تُفحص كل دورة (5 ثوانٍ): تعديل المدير
-      // يُنفذ على جهاز العضو فوراً ويُخطر به بدون إغلاق التطبيق وفتحه.
-      await _checkMemberPermissions();
-      // سجل الأجهزة السحابي: يرى المدير أجهزة الأعضاء البعيدة (المنضمة عبر
-      // السحابة) ويعيّن لها مستخدمين، وتصل التعيينات/الحظر/الطرد للأعضاء.
-      try {
-        final t = _cloudTransport!;
-        final db = await _db;
-        await AppDatabase.ensureWorkspaceRow(db, t.workspaceId);
-        final changed = await CloudJoin.syncRoster(
-          repo,
-          db,
-          backendUrl: t.backendUrl,
-          workspaceId: t.workspaceId,
-        );
-        if (changed) {
-          await _checkMemberPermissions();
-          try {
-            onSyncActivity?.call();
-          } catch (_) {}
-        }
-        final healed = await CatalogSyncGuard.healStubEntities(
-          repo: repo,
-          backendUrl: t.backendUrl,
-          workspaceId: t.workspaceId,
-        );
-        if (healed > 0) {
-          try {
-            onSyncActivity?.call();
-          } catch (_) {}
-        }
-      } catch (_) {}
-
-      // (1) فحص تطابق الكتالوج محلياً دون إسقاط المؤشر أو سحب الشجرة كاملة (No Full Dumps)
-      // وتطهير الإشعارات القديمة بفاصل زمني هادئ (كل 3 دقائق).
       final now = DateTime.now();
+      final sseHealthy = _cloudTransport!.isSseHealthy;
+      final pullMinGap = computeAdaptivePullGap(
+        sseHealthy: sseHealthy,
+        idleStreak: _idlePullStreak,
+      );
+      // (Note #1) في وضع العضو: نفحص إشارات الطرد والمغادرة المعتمدة قبل السحب؛
+      // لأن حذف /members/{uid} يجعل transport.pull يرمي HTTP 401/403 مباشرة.
+      final currentMode = await repo.workspaceMode();
+      if (currentMode == 'member') {
+        await _checkMemberPermissions();
+        if (!_started || _cloudTransport == null) return;
+      }
+      final shouldPullNow =
+          _lastPeriodicPullAt.millisecondsSinceEpoch == 0 ||
+              now.difference(_lastPeriodicPullAt) >= pullMinGap;
+      if (shouldPullNow) {
+        _lastPeriodicPullAt = now;
+        final applied =
+            await _cloudTransport!.pull(resolver: ConflictResolver());
+        _recordPullOutcome(
+          applied: applied,
+          context: '_periodicCloudPull → transport.pull',
+        );
+        if (applied > 0) {
+          _idlePullStreak = 0;
+          try {
+            onSyncActivity?.call();
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('sync.engine.L923', e, stackTrace: st);
+          }
+        } else {
+          _idlePullStreak++;
+        }
+      } else if (!SyncDiagnostics.instance.snapshot.downloadFaulted) {
+        SyncDiagnostics.instance.pullFinished(
+          ok: true,
+          applied: 0,
+          context: '_periodicCloudPull → SSE healthy (throttled)',
+        );
+      }
+      // (3.71.0) إعادة فحص خفيفة للصلاحيات المنتدبة بعد السحب عند الحاجة.
+      if (currentMode != 'member') {
+        await _checkMemberPermissions();
+      }
+      // سجل الأجهزة السحابي (3 عقد كاملة): يُقيّد زمنياً إلى 120 ثانية عند استقرار SSE
+      // (أو 60 ثانية عند انقطاعها) لتقليل استهلاك الحزمة السحابية في المنشآت الخاملة.
+      final rosterMinGap =
+          sseHealthy ? const Duration(seconds: 120) : const Duration(seconds: 60);
+      final shouldSyncRosterNow =
+          _lastRosterSyncAt.millisecondsSinceEpoch == 0 ||
+              now.difference(_lastRosterSyncAt) >= rosterMinGap;
+      if (shouldSyncRosterNow) {
+        _lastRosterSyncAt = now;
+        try {
+          final t = _cloudTransport!;
+          final db = await _db;
+          await AppDatabase.ensureWorkspaceRow(db, t.workspaceId);
+          final changed = await CloudJoin.syncRoster(
+            repo,
+            db,
+            backendUrl: t.backendUrl,
+            workspaceId: t.workspaceId,
+          );
+          if (changed) {
+            await _checkMemberPermissions();
+            try {
+              onSyncActivity?.call();
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L959', e, stackTrace: st);
+            }
+          }
+          final healed = await CatalogSyncGuard.healStubEntities(
+            repo: repo,
+            backendUrl: t.backendUrl,
+            workspaceId: t.workspaceId,
+          );
+          if (healed > 0) {
+            try {
+              onSyncActivity?.call();
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L969', e, stackTrace: st);
+            }
+          }
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L971', e, stackTrace: st);
+        }
+      }
+      // (1) فحص تطابق الكتالوج ونشر اللقطة الخفيفة بفاصل هادئ (كل 15 دقيقة).
       if (now.difference(_lastHeavyMaintenanceCheck) >=
-          const Duration(minutes: 3)) {
+          const Duration(minutes: 15)) {
         _lastHeavyMaintenanceCheck = now;
         try {
           final t = _cloudTransport!;
           await CatalogSyncGuard.verifyAndPublish(repo: repo, transport: t);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L980', e, stackTrace: st);
+        }
 
         try {
           await repo.purgeOldNotifications();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L984', e, stackTrace: st);
+        }
       }
     } catch (e) {
       // شبكة غائبة/خادم بعيد — المحاولة القادمة بعد الدورة التالية.
       // (3.71.0) تشخيص: استثناء السحب يُصنَّف (كود/سحابة/شبكة) ويُعرض.
+      DiagnosticLogger.instance.recordError(
+        'sync_engine.periodic_pull',
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      );
       SyncDiagnostics.instance.pullFinished(
         ok: false,
         error: e,
         context: '_periodicCloudPull → transport.pull',
       );
+      // عند رفض 401/403 أثناء السحب، لا نتخطى فحص الطرد/المغادرة لوضع العضو.
+      if (DiagnosticLogger.isAuth401Or403(
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      )) {
+        try {
+          if ((await repo.workspaceMode()) == 'member') {
+            await _checkMemberPermissions();
+          }
+        } catch (permErr) {
+          DiagnosticLogger.instance.recordError(
+            'sync_engine.periodic_pull.post_auth_check',
+            permErr,
+          );
+        }
+      }
     } finally {
       _cloudPulling = false;
-      SyncDiagnostics.instance.pullIdle();
-      if (_needsRepull && _started) {
+      if (pullDiagnosticActive) {
+        SyncDiagnostics.instance.pullIdle();
+      }
+      if (_pendingDeepReconcile && _started && _cloudTransport != null) {
+        _needsRepull = false;
+        unawaited(forceSyncNow(deepReconcile: true));
+      } else if (_needsRepull && _started) {
         _needsRepull = false;
         unawaited(_periodicCloudPull());
       }
@@ -903,7 +1247,8 @@ class SyncEngine {
             WHERE q.operation_id = o.id AND q.target = 'cloud'
           )
       ''', [now, now, ourId]);
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync_engine.L1161', e, stackTrace: st);
       await db.rawInsert('''
         INSERT OR IGNORE INTO sync_queue
           (operation_id, status, target, attempts, last_error, next_try_at,
@@ -938,11 +1283,11 @@ class SyncEngine {
     final db = await _db;
     final ourId = (await repo.settings())['sync.deviceId'] ?? '';
     if (ourId.isEmpty) return;
-    // (1) تجريد base64 من العمليات المتزامنة فقط مع حماية العمليات المعلقة:
+    // (1) تجريد base64 (file_b64 و thumb_b64) من العمليات المتزامنة فقط مع حماية العمليات المعلقة:
     // AND op_id NOT IN (SELECT op_id FROM sync_queue WHERE status IN ('pending', 'syncing'))
     final fat = await db.rawQuery('''
       SELECT id, payload FROM operations
-      WHERE payload LIKE '%"file_b64"%'
+      WHERE (payload LIKE '%"file_b64"%' OR payload LIKE '%"thumb_b64"%')
         AND id NOT IN (SELECT operation_id FROM sync_queue WHERE status IN ('pending', 'syncing'))
       LIMIT 200
     ''');
@@ -950,12 +1295,24 @@ class SyncEngine {
       try {
         final decoded =
             jsonDecode((r['payload'] as String?) ?? '{}') as Map;
-        final slim = Map<String, Object?>.from(decoded)
-          ..remove('file_b64')
-          ..['file_pruned'] = 1;
+        final slim = Map<String, Object?>.from(decoded);
+        var changed = false;
+        if (slim.containsKey('file_b64')) {
+          slim.remove('file_b64');
+          slim['file_pruned'] = 1;
+          changed = true;
+        }
+        if (slim.containsKey('thumb_b64')) {
+          slim.remove('thumb_b64');
+          slim['thumb_pruned'] = 1;
+          changed = true;
+        }
+        if (!changed) continue;
         await db.update('operations', {'payload': jsonEncode(slim)},
             where: 'id = ?', whereArgs: [r['id']]);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L1119', e, stackTrace: st);
+      }
     }
     // (2) حذف عمليات الرسائل القديمة كلياً بعد فترة الاحتفاظ.
     final cutoff = DateTime.now()
@@ -1045,47 +1402,81 @@ class SyncEngine {
           final st = await repo.settings();
           final url = effectiveBackendUrl(st['cloudBackendUrl']);
           if (url.isNotEmpty) {
-            final ws = _cloudTransport?.workspaceId ?? 'default';
+            final ws = (_cloudTransport?.workspaceId ?? await repo.activeWorkspaceId()).trim();
+            if (ws.isEmpty || ws == 'default') return;
             // (تنظيف مؤجل) طلبات الانضمام التي سُوّي أمرها وانقضت مهلتها
             // (10 دقائق) تُقلَّم هنا — بلا حذف فوري يُعلّق العضو.
             try {
               await CloudJoin.pruneStaleJoinRequests(
                   backendUrl: url, workspaceId: ws);
-            } catch (_) {}
-            // (أ-2) مفاتيح فهرس الدعوات المنتهية على الجذر.
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1216', e, stackTrace: st);
+            }
+            // (أ-2) مفاتيح فهرس الدعوات المنتهية الخاصة بهذه المنشأة فقط (عزل متعدد المستأجرين).
             try {
-              await CloudJoin.pruneExpiredInviteIndex(backendUrl: url);
-            } catch (_) {}
+              await CloudJoin.pruneExpiredInviteIndex(
+                backendUrl: url,
+                workspaceId: ws,
+              );
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1223', e, stackTrace: st);
+            }
+            // تقليم شواهد حذف الأصناف المنتهية (TTL 90 يوماً).
+            try {
+              await CloudJoin.pruneExpiredDeletedItems(
+                backendUrl: url,
+                workspaceId: ws,
+              );
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1230', e, stackTrace: st);
+            }
             try {
               await compactCloudOperations(backendUrl: url, workspaceId: ws);
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1233', e, stackTrace: st);
+            }
             // (دفعة 58) عمليات الدردشة الأقدم من 24 ساعة تُطهَّر سحابياً.
             try {
               await CloudJoin.purgeOldChatOperations(
                   backendUrl: url, workspaceId: ws);
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1238', e, stackTrace: st);
+            }
             // 3) زوال اللقطة: دعوة منتهية بلا أخرى حية → حذف joinSnapshot.
             try {
               await CloudJoin.purgeStaleInviteArtifacts(
                   backendUrl: url, workspaceId: ws);
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1243', e, stackTrace: st);
+            }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L1245', e, stackTrace: st);
+        }
         return;
       }
       await _checkMemberPermissions();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1249', e, stackTrace: st);
+    }
   }
 
   /// (دفعة 53) المعالجة المركزية للطرد الذاتي — تُنفَّذ مرة واحدة فقط:
   void stop() {
     _started = false;
     _generation++;
+    _cloudPulling = false;
+    _needsRepull = false;
+    _memberPermsSig = null;
+    _lastDangerMsg = '';
     _queue = null;
     _timer?.cancel();
     _maintenanceTimer?.cancel();
     _cloudPullTimer?.cancel();
     _cloudPullTimer = null;
+    _lastPeriodicPullAt = DateTime.fromMillisecondsSinceEpoch(0);
+    _lastRosterSyncAt = DateTime.fromMillisecondsSinceEpoch(0);
+    _idlePullStreak = 0;
     unawaited(_cloudTransport?.stopListening() ?? Future.value());
     _cloudTransport = null;
     _cloudUrl = null;
@@ -1104,38 +1495,51 @@ class SyncEngine {
     if (_cloudTransport == null) {
       try {
         await _ensureCloudTransport();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L1285', e, stackTrace: st);
+      }
     }
     final q = await _ensureQueue();
     await q.retryFailed();
     await processQueue();
-    if (deepReconcile && _cloudTransport != null && !_cloudPulling) {
-      _cloudPulling = true;
-      SyncDiagnostics.instance.pullStarted();
-      try {
-        final applied = await _cloudTransport!.pull(
-          resolver: ConflictResolver(),
-          forceFullSync: true,
-        );
-        SyncDiagnostics.instance.pullFinished(
-          ok: true,
-          applied: applied,
-          context: 'forceSyncNow → transport.pull',
-        );
-        if (applied > 0) {
-          try {
-            onSyncActivity?.call();
-          } catch (_) {}
+    if (deepReconcile && _cloudTransport != null) {
+      if (_cloudPulling) {
+        // [R3-C04] جدولة المصالحة العميقة فور انتهاء السحب الجاري.
+        _pendingDeepReconcile = true;
+      } else {
+        _pendingDeepReconcile = false;
+        _cloudPulling = true;
+        SyncDiagnostics.instance.pullStarted();
+        try {
+          final applied = await _cloudTransport!.pull(
+            resolver: ConflictResolver(),
+            forceFullSync: true,
+          );
+          _recordPullOutcome(
+            applied: applied,
+            context: 'forceSyncNow → transport.pull',
+          );
+          if (applied > 0) {
+            try {
+              onSyncActivity?.call();
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1311', e, stackTrace: st);
+            }
+          }
+        } catch (e) {
+          SyncDiagnostics.instance.pullFinished(
+            ok: false,
+            error: e,
+            context: 'forceSyncNow → transport.pull',
+          );
+        } finally {
+          _cloudPulling = false;
+          SyncDiagnostics.instance.pullIdle();
+          if (_pendingDeepReconcile && _started) {
+            _pendingDeepReconcile = false;
+            unawaited(forceSyncNow(deepReconcile: true));
+          }
         }
-      } catch (e) {
-        SyncDiagnostics.instance.pullFinished(
-          ok: false,
-          error: e,
-          context: 'forceSyncNow → transport.pull',
-        );
-      } finally {
-        _cloudPulling = false;
-        SyncDiagnostics.instance.pullIdle();
       }
     }
     // (3.71.0) «إعادة المحاولة والفحص الآن» = دفع + سحب معاً: دورة سحب
@@ -1183,20 +1587,32 @@ class SyncEngine {
           "SELECT COUNT(*) c FROM sync_queue WHERE target = 'cloud' "
           "AND status IN ('pending','syncing','failed')");
       pending = (r.first['c'] as int?) ?? 0;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1374', e, stackTrace: st);
+    }
     String wsName = '';
     try {
       final w = await db.query('workspaces', limit: 1);
       if (w.isNotEmpty) {
         wsName = '${w.first['name'] ?? w.first['id'] ?? ''}';
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1381', e, stackTrace: st);
+    }
     int latencyMs = -1;
     try {
       final st = await repo.settings();
       final url = effectiveBackendUrl(st['cloudBackendUrl']);
       if (url.isNotEmpty) {
-        final ws = t?.workspaceId ?? 'default';
+        final ws = (t?.workspaceId ?? await repo.activeWorkspaceId()).trim();
+        if (ws.isEmpty || ws == 'default') {
+          return {
+            'sse': t?.isListening ?? false,
+            'workspace': wsName,
+            'pending': pending,
+            'latency_ms': latencyMs,
+          };
+        }
         final sw = Stopwatch()..start();
         // (F-1c) مسبار موثّق: roster للقراءة لأعضاء المساحة فقط —
         // الطلب العاري يُرفض 401 فتُظهر «السحابة بطيئة/غير متاحة»
@@ -1209,7 +1625,9 @@ class SyncEngine {
           latencyMs = sw.elapsedMilliseconds;
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1408', e, stackTrace: st);
+    }
     return {
       'sse': t?.isListening ?? false,
       'workspace': wsName,
@@ -1220,7 +1638,7 @@ class SyncEngine {
 
   /// (دفعة 57 — للمدير فقط) ضغط سجل العمليات السحابي:
   /// يحذف من /workspaces/$ws/operations كل عملية:
-  ///   • أقدم من 30 يوماً (بختم خادم فيربيس server_ts)، و
+  ///   • أقدم من 14 يوماً (بختم خادم فيربيس server_ts)، و
   ///   • مغطاة بلقطة موثّقة (server_ts ≤ snapshotThroughTs المسجلة عند
   ///     آخر createInvite) — المنضمون الجدد يرتوون من اللقطة فلا يحتاجون
   ///     إعادة تشغيل التاريخ القديم.
@@ -1228,7 +1646,7 @@ class SyncEngine {
   Future<int> compactCloudOperations({
     required String backendUrl,
     String workspaceId = 'default',
-    Duration olderThan = const Duration(days: 30),
+    Duration olderThan = const Duration(days: 14),
   }) async {
     if (!await repo.isWorkspaceOwner()) return 0;
     final db = await _db;
@@ -1240,7 +1658,7 @@ class SyncEngine {
         row.isEmpty ? 0 : (int.tryParse('${row.first['value']}') ?? 0);
     if (snapTs <= 0) return 0; // لا لقطة موثّقة → لا ضغط.
     final cutoff = DateTime.now().subtract(olderThan).millisecondsSinceEpoch;
-    // الحد الآمن: الأقدم من (30 يوماً) والمغطى باللقطة معاً.
+    // الحد الآمن: الأقدم من (14 يوماً) والمغطى باللقطة معاً.
     final limitTs = snapTs < cutoff ? snapTs : cutoff;
     if (limitTs <= 0) return 0;
     return CloudJoin.compactOperations(
@@ -1269,17 +1687,24 @@ class SyncEngine {
           workspaceId: ws,
         );
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1468', e, stackTrace: st);
+    }
     try {
       await broadcastRosterChange();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1471', e, stackTrace: st);
+    }
   }
 
   /// يبث شاهدة الإقصاء/الحظر في السحابة (`/evictions/{deviceId}`) ويحذف عضوية
   /// الجهاز من السجل السحابي (`/roster`) وفهرس الأجهزة؛ ليُقصى جهاز العضو
   /// فور اتصاله وتُحذف بيانات المجموعة من جهازه.
-  Future<void> broadcastEviction(String targetDeviceId,
-      {String reason = 'revoked_by_manager'}) async {
+  Future<void> broadcastEviction(
+    String targetDeviceId, {
+    String reason = 'revoked_by_manager',
+    bool keepLeaveApprovalSignal = false,
+  }) async {
     try {
       if (!await repo.isWorkspaceOwner()) return;
       final st = await repo.settings();
@@ -1294,11 +1719,17 @@ class SyncEngine {
         deviceId: targetDeviceId,
         workspaceId: ws,
         reason: reason,
+        keepLeaveApprovalSignal: keepLeaveApprovalSignal,
       );
       notifyNewOperation();
-    } catch (_) {
+    } catch (e) {
       // الشبكة غائبة — المصافحة الدورية لدى المستهدف تلتقط الطرد لاحقاً
       // عبر شواهد السحابة أو فحص العضوية عند عودة الاتصال.
+      DiagnosticLogger.instance.recordError(
+        'sync_engine.broadcast_eviction',
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      );
     }
   }
 
@@ -1310,7 +1741,9 @@ class SyncEngine {
       if (token == null || token.isEmpty) {
         try {
           token = await FirebaseAuthRest.cloudIdToken();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync.engine.L1518', e, stackTrace: st);
+        }
       }
       if (token == null || token.isEmpty) return null;
       var res = await http
@@ -1325,7 +1758,8 @@ class SyncEngine {
         }
       }
       return res;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync_engine.L1672', e, stackTrace: st);
       return null;
     }
   }
@@ -1371,7 +1805,9 @@ class SyncEngine {
         if (evToken == null || evToken.isEmpty) {
           try {
             evToken = await FirebaseAuthRest.cloudIdToken();
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('sync.engine.L1579', e, stackTrace: st);
+          }
         }
         if (evToken != null && evToken.isNotEmpty) {
           var evRes = await http
@@ -1387,7 +1823,9 @@ class SyncEngine {
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1595', e, stackTrace: st);
+    }
   }
 
   Future<void> broadcastRosterChange() async {
@@ -1403,7 +1841,9 @@ class SyncEngine {
           workspaceId: t.workspaceId,
         );
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1611', e, stackTrace: st);
+    }
     // (PR-6) دفع اسم جهازنا صراحةً إلى فهرس الأجهزة السحابي (وعقدة اشتراك
     // المدير) بعد أي بثّ سجل — الاسم لم يعد يُحمل في النبض الدوري.
     try {
@@ -1424,7 +1864,9 @@ class SyncEngine {
           );
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1632', e, stackTrace: st);
+    }
     notifyNewOperation();
   }
 
@@ -1440,12 +1882,15 @@ class SyncEngine {
       if (ws.isEmpty) return;
       await CloudJoin.pushDeviceNameIndex(
           backendUrl: url, workspaceId: ws, deviceId: deviceId, name: name);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync.engine.L1648', e, stackTrace: st);
+    }
   }
 
   /// جدولة push فورية (لا تنتظر دورة الـ Timer) — لتسريع Near-Real-Time.
   Timer? _immediate;
   void notifyNewOperation() {
+    _idlePullStreak = 0;
     if (!_started) return;
     _immediate?.cancel();
     // Debounce قصير جدًا (80ms) لتجميع العمليات السريعة مع بقاء المزامنة فورية.
@@ -1473,13 +1918,18 @@ class SyncEngine {
       return await SubscriptionGuard.isBlocked(repo,
               backendUrl: t.backendUrl, workspaceId: t.workspaceId)
           .timeout(const Duration(seconds: 15));
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('sync_engine.L1831', e, stackTrace: st);
       return false; // الشك لصالح الاستمرار — الفحص التالي يحسم.
     }
   }
 
   Future<void> processQueue() async {
-    if (_running) return;
+    if (_running) {
+      // [R3-H03] إعادة جدولة المعالجة فور انتهاء الدورة الجارية.
+      _resyncRequested = true;
+      return;
+    }
     _running = true;
     // (3.71.0) تشخيص: سهم الإرسال يومض أثناء الدفعة النشطة.
     SyncDiagnostics.instance.pushStarted();
@@ -1538,10 +1988,11 @@ class SyncEngine {
           rows = await q
               .pickPending(limit: 50, target: t.targetId)
               .timeout(const Duration(seconds: 10));
-        } catch (_) {
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('sync_engine.L1900', e, stackTrace: st);
           continue;
         }
-        const subBatchSize = 4;
+        final subBatchSize = t.targetId == SyncTarget.cloud ? 20 : 4;
         for (var i = 0; i < rows.length; i += subBatchSize) {
           final end =
               (i + subBatchSize < rows.length) ? i + subBatchSize : rows.length;
@@ -1553,30 +2004,101 @@ class SyncEngine {
             String entityId,
           })>[];
 
-          for (final r in chunkRows) {
-            final qid = r['id'] as int;
-            final opId = r['operation_id'] as String;
+          // [Phase 3] Non-Blocking Outbox: تحضير الدفعة ووسمها `syncing` في معاملة
+          // قصيرة واحدة، ثم تحرير قفل SQLite بالكامل أثناء نداء الشبكة `pushBatch`.
+          final chunkQids = [for (final r in chunkRows) r['id'] as int];
+          final chunkOpIds = [
+            for (final r in chunkRows) r['operation_id'] as String,
+          ];
+          try {
+            await q
+                .markSyncingBatch(chunkQids)
+                .timeout(const Duration(seconds: 5));
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('sync_engine.L1925', e, stackTrace: st);
+            continue; // Do not send without a durable queue state.
+          }
+          final opById = <String, Map<String, Object?>>{};
+          if (chunkOpIds.isNotEmpty) {
             try {
-              await q.markSyncing(qid).timeout(const Duration(seconds: 5));
-            } catch (_) {
-              continue; // Do not send without a durable queue state.
-            }
-            try {
+              final ph = List.filled(chunkOpIds.length, '?').join(',');
               final opRows = await db
                   .query(
                     'operations',
-                    where: 'id = ?',
-                    whereArgs: [opId],
-                    limit: 1,
+                    where: 'id IN ($ph)',
+                    whereArgs: chunkOpIds,
                   )
                   .timeout(const Duration(seconds: 5));
-              if (opRows.isEmpty) {
-                try {
-                  await q.markSynced(qid).timeout(const Duration(seconds: 3));
-                } catch (_) {}
+              for (final row in opRows) {
+                opById['${row['id']}'] = row;
+              }
+            } catch (e) {
+              try {
+                await q
+                    .markFailedBatch([
+                      for (final qid in chunkQids) (id: qid, error: e),
+                    ])
+                    .timeout(const Duration(seconds: 5));
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('sync.engine.L1799', e, stackTrace: st);
+              }
+              continue;
+            }
+          }
+          final orphanQids = <int>[];
+          final decodeFailures = <({int id, Object error})>[];
+          final syncingTxIds = <String>[];
+          final isOwnerForBatch = await repo.isWorkspaceOwner();
+          for (final r in chunkRows) {
+            final qid = r['id'] as int;
+            final opId = r['operation_id'] as String;
+            final opMap = opById[opId];
+            if (opMap == null) {
+              orphanQids.add(qid);
+              continue;
+            }
+            try {
+              final rawOp = SyncOperation.fromMap(opMap);
+              // حارس إرسال سيادي مركزي: حظر بث أي عملية users/userPermission من أجهزة الأعضاء.
+              if (!isOwnerForBatch &&
+                  (rawOp.entityType == EntityKind.user ||
+                      rawOp.entityType == EntityKind.userPermission)) {
+                orphanQids.add(qid);
                 continue;
               }
-              final op = SyncOperation.fromMap(opRows.first);
+              final activeWs = repo.requireWorkspaceId.trim();
+              final fixedWs = (activeWs.isNotEmpty &&
+                      activeWs != 'default' &&
+                      (rawOp.workspaceId.trim().isEmpty ||
+                          rawOp.workspaceId.trim() == 'default'))
+                  ? activeWs
+                  : rawOp.workspaceId;
+              final fixedPayload = Map<String, Object?>.from(rawOp.payload);
+              if (fixedWs.isNotEmpty && fixedWs != 'default') {
+                final pWs = '${fixedPayload['workspace_id'] ?? ''}'.trim();
+                if (pWs.isEmpty || pWs == 'default') {
+                  fixedPayload['workspace_id'] = fixedWs;
+                }
+              }
+              final op = (fixedWs != rawOp.workspaceId ||
+                      fixedPayload['workspace_id'] != rawOp.payload['workspace_id'])
+                  ? SyncOperation(
+                      id: rawOp.id,
+                      deviceId: rawOp.deviceId,
+                      workspaceId: fixedWs,
+                      userId: rawOp.userId,
+                      entityType: rawOp.entityType,
+                      entityId: rawOp.entityId,
+                      opType: rawOp.opType,
+                      version: rawOp.version,
+                      parentOpId: rawOp.parentOpId,
+                      payload: fixedPayload,
+                      deviceTime: rawOp.deviceTime,
+                      serverTime: rawOp.serverTime,
+                      timestamp: rawOp.timestamp,
+                      isSynced: rawOp.isSynced,
+                    )
+                  : rawOp;
               final entityTable = switch (op.entityType) {
                 EntityKind.tx => 'transactions',
                 EntityKind.account => 'accounts',
@@ -1595,19 +2117,24 @@ class SyncEngine {
                 EntityKind.userPermission => 'user_permissions',
                 EntityKind.reminder => 'reminders',
                 EntityKind.workShift => 'work_shifts',
+                EntityKind.cashbox => 'cashboxes',
+                EntityKind.cashboxMove => 'cashbox_moves',
+                EntityKind.expenseCategory => 'expense_categories',
+                EntityKind.warehouse => 'warehouses',
+                EntityKind.warehouseStock => 'warehouse_stocks',
+                EntityKind.warehouseTransfer => 'warehouse_transfers',
+                EntityKind.employee => 'employees',
+                EntityKind.employeeLedger => 'employee_ledger',
+                EntityKind.pharmacyDrug => 'pharmacy_drugs',
+                EntityKind.pharmacyBatch => 'pharmacy_batches',
+                EntityKind.pharmacyInvoice => 'pharmacy_invoices',
+                EntityKind.pharmacyPurchase => 'pharmacy_purchases',
+                EntityKind.pharmacyShift => 'pharmacy_shifts',
+                EntityKind.pharmacyMovement => 'pharmacy_movements',
               };
               final entityId = op.entityId;
               if (entityTable == 'transactions') {
-                try {
-                  await db
-                      .update(
-                        'transactions',
-                        {'sync_state': 'syncing'},
-                        where: 'id = ?',
-                        whereArgs: [entityId],
-                      )
-                      .timeout(const Duration(seconds: 3));
-                } catch (_) {}
+                syncingTxIds.add(entityId);
               }
               prepared.add((
                 qid: qid,
@@ -1616,9 +2143,38 @@ class SyncEngine {
                 entityId: entityId,
               ));
             } catch (e) {
-              try {
-                await q.markFailed(qid, e).timeout(const Duration(seconds: 3));
-              } catch (_) {}
+              decodeFailures.add((id: qid, error: e));
+            }
+          }
+          if (orphanQids.isNotEmpty) {
+            try {
+              await q
+                  .markSyncedBatch(orphanQids)
+                  .timeout(const Duration(seconds: 5));
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1862', e, stackTrace: st);
+            }
+          }
+          if (decodeFailures.isNotEmpty) {
+            try {
+              await q
+                  .markFailedBatch(decodeFailures)
+                  .timeout(const Duration(seconds: 5));
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1869', e, stackTrace: st);
+            }
+          }
+          if (syncingTxIds.isNotEmpty) {
+            try {
+              final txPh = List.filled(syncingTxIds.length, '?').join(',');
+              await db
+                  .rawUpdate(
+                    "UPDATE transactions SET sync_state = 'syncing' WHERE id IN ($txPh)",
+                    syncingTxIds,
+                  )
+                  .timeout(const Duration(seconds: 3));
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('sync.engine.L1880', e, stackTrace: st);
             }
           }
 
@@ -1636,36 +2192,42 @@ class SyncEngine {
           }
 
           if (canRunParallel) {
-            final results = await Future.wait(
-              prepared.map((item) async {
-                try {
-                  await t.push(item.op).timeout(const Duration(seconds: 20));
-                  return (item: item, error: null as Object?);
-                } catch (e) {
-                  return (item: item, error: e);
-                }
-              }),
-            );
+            final results = t is CloudFirebaseTransport
+                ? await () async {
+                    final byId = {
+                      for (final item in prepared) item.op.id: item
+                    };
+                    final batchRes = await t
+                        .pushBatch(prepared.map((i) => i.op).toList())
+                        .timeout(const Duration(seconds: 45));
+                    return [
+                      for (final r in batchRes)
+                        (item: byId[r.op.id]!, error: r.error),
+                    ];
+                  }()
+                : await Future.wait(
+                    prepared.map((item) async {
+                      try {
+                        await t
+                            .push(item.op)
+                            .timeout(const Duration(seconds: 20));
+                        return (item: item, error: null as Object?);
+                      } catch (e) {
+                        return (item: item, error: e);
+                      }
+                    }),
+                  );
+            final syncedQids = <int>[];
+            final syncedTxIds = <String>[];
+            final failedItems = <({int id, Object error})>[];
+            final failedTxIds = <String>[];
             for (final res in results) {
               final item = res.item;
               final err = res.error;
               if (err == null) {
-                try {
-                  await q
-                      .markSynced(item.qid)
-                      .timeout(const Duration(seconds: 3));
-                } catch (_) {}
+                syncedQids.add(item.qid);
                 if (item.entityTable == 'transactions') {
-                  try {
-                    await db
-                        .update(
-                          'transactions',
-                          {'sync_state': 'synced'},
-                          where: 'id = ?',
-                          whereArgs: [item.entityId],
-                        )
-                        .timeout(const Duration(seconds: 3));
-                  } catch (_) {}
+                  syncedTxIds.add(item.entityId);
                 }
               } else {
                 SyncDiagnostics.instance.recordPushError(
@@ -1673,23 +2235,34 @@ class SyncEngine {
                   context:
                       'processQueue → transport.push ← جدول ${item.entityTable}',
                 );
-                try {
-                  await q
-                      .markFailed(item.qid, err)
-                      .timeout(const Duration(seconds: 3));
-                } catch (_) {}
+                failedItems.add((id: item.qid, error: err));
                 if (item.entityTable == 'transactions') {
-                  try {
-                    await db
-                        .update(
-                          'transactions',
-                          {'sync_state': 'failed'},
-                          where: 'id = ?',
-                          whereArgs: [item.entityId],
-                        )
-                        .timeout(const Duration(seconds: 3));
-                  } catch (_) {}
+                  failedTxIds.add(item.entityId);
                 }
+              }
+            }
+            if (syncedQids.isNotEmpty || syncedTxIds.isNotEmpty) {
+              try {
+                await q
+                    .markSyncedBatch(
+                      syncedQids,
+                      syncedTxEntityIds: syncedTxIds,
+                    )
+                    .timeout(const Duration(seconds: 5));
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('sync.engine.L1954', e, stackTrace: st);
+              }
+            }
+            if (failedItems.isNotEmpty || failedTxIds.isNotEmpty) {
+              try {
+                await q
+                    .markFailedBatch(
+                      failedItems,
+                      failedTxEntityIds: failedTxIds,
+                    )
+                    .timeout(const Duration(seconds: 5));
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('sync.engine.L1964', e, stackTrace: st);
               }
             }
           } else {
@@ -1700,7 +2273,9 @@ class SyncEngine {
                   await q
                       .markSynced(item.qid)
                       .timeout(const Duration(seconds: 3));
-                } catch (_) {}
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('sync.engine.L1974', e, stackTrace: st);
+                }
                 if (item.entityTable == 'transactions') {
                   try {
                     await db
@@ -1711,7 +2286,9 @@ class SyncEngine {
                           whereArgs: [item.entityId],
                         )
                         .timeout(const Duration(seconds: 3));
-                  } catch (_) {}
+                  } catch (e, st) {
+                    DiagnosticLogger.instance.recordError('sync.engine.L1985', e, stackTrace: st);
+                  }
                 }
               } catch (e) {
                 SyncDiagnostics.instance.recordPushError(
@@ -1723,7 +2300,9 @@ class SyncEngine {
                   await q
                       .markFailed(item.qid, e)
                       .timeout(const Duration(seconds: 3));
-                } catch (_) {}
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('sync.engine.L1997', e, stackTrace: st);
+                }
                 if (item.entityTable == 'transactions') {
                   try {
                     await db
@@ -1734,7 +2313,9 @@ class SyncEngine {
                           whereArgs: [item.entityId],
                         )
                         .timeout(const Duration(seconds: 3));
-                  } catch (_) {}
+                  } catch (e, st) {
+                    DiagnosticLogger.instance.recordError('sync.engine.L2008', e, stackTrace: st);
+                  }
                 }
               }
             }
@@ -1743,19 +2324,29 @@ class SyncEngine {
       }
     } finally {
       _running = false;
+      if (_resyncRequested && _started) {
+        _resyncRequested = false;
+        unawaited(processQueue());
+      }
       // (3.71.0) تشخيص: عدّادات صادقة من sync_queue ثم نتيجة الدفعة.
       try {
         await SyncDiagnostics.instance.refreshQueue(await _db);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L2024', e, stackTrace: st);
+      }
       SyncDiagnostics.instance.pushFinished();
       try {
         onSyncActivity?.call();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L2028', e, stackTrace: st);
+      }
       // فحص حالة الخطر فور انتهاء الدورة: نجاح الدفع يخفي البانر لحظياً،
       // وحدوث خلل حقيقي غير شبكي يُظهر التنبيه دون انتظار.
       try {
         await _checkDangerState();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('sync.engine.L2033', e, stackTrace: st);
+      }
     }
   }
 }

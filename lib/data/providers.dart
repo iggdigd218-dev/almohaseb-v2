@@ -68,6 +68,12 @@ final isRestaurantActivityProvider = Provider<bool>((ref) {
   return isRestaurantBusinessActivity(st?['businessActivity']);
 });
 
+/// هل النشاط التجاري الحالي ينتمي لمنظومة الصيدليات والمستودعات الطبية؟
+final isPharmacyActivityProvider = Provider<bool>((ref) {
+  final st = ref.watch(settingsProvider).valueOrNull;
+  return isPharmacyBusinessActivity(st?['businessActivity']);
+});
+
 /// هل يدعم النشاط التجاري الحالي نظام الوحدات المتعددة ومعامل التحويل؟
 final supportsMultiUnitProvider = Provider<bool>((ref) {
   final st = ref.watch(settingsProvider).valueOrNull;
@@ -287,6 +293,17 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
   Set<int> posTxIds = const {};
   List<CurrencyDef> currencies = kDefaultCurrencies;
   var defCurrency = 'YER';
+  ({
+    bool isManagerScope,
+    String deviceId,
+    int? userId,
+    Map<int, String> opDeviceByTxId,
+  }) totalsScope = (
+    isManagerScope: true,
+    deviceId: '',
+    userId: null,
+    opDeviceByTxId: const <int, String>{},
+  );
   try {
     accounts = await repo.accounts().timeout(const Duration(seconds: 6));
     balances = await repo
@@ -295,6 +312,9 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
     txs = await repo.transactions().timeout(const Duration(seconds: 6));
     posTxIds = await repo.posInvoiceTxIds().timeout(const Duration(seconds: 6));
     currencies = await repo.currencies().timeout(const Duration(seconds: 6));
+    totalsScope = await repo
+        .totalsScopeContext()
+        .timeout(const Duration(seconds: 6));
     final st = await repo.settings().timeout(const Duration(seconds: 6));
     final dc = (st['defaultCurrency'] ?? '').trim();
     if (dc.isNotEmpty) defCurrency = dc;
@@ -328,10 +348,19 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
   var outflow = 0.0;
   var totalSales = 0.0;
   for (final t in txs) {
+    if (!Repo.txBelongsToTotalsScope(
+      t,
+      isManagerScope: totalsScope.isManagerScope,
+      deviceId: totalsScope.deviceId,
+      userId: totalsScope.userId,
+      opDeviceByTxId: totalsScope.opDeviceByTxId,
+    )) {
+      continue;
+    }
     final converted = ShiftService.convertToDefaultCurrency(
       amount: t.amount,
       txCurrency: t.currency,
-      txRate: t.rate,
+      txRate: t.type == OpType.transfer ? null : t.rate,
       defaultCurrencyCode: defCurrency,
       currencyRates: curRates,
     );
@@ -341,6 +370,7 @@ final summaryProvider = FutureProvider<Summary>((ref) async {
 
     if (t.docKind == 'purchase' ||
         t.docKind == 'purchase_payment' ||
+        t.docKind == 'purchase_return' ||
         t.docKind == 'sale_payment') {
       continue;
     }
@@ -388,6 +418,15 @@ final recentTxProvider = FutureProvider<List<Tx>>((ref) async {
   ref.watch(refreshProvider);
   final all = await ref.read(repoProvider).transactions();
   return all.take(12).toList();
+});
+
+/// العدد الفعلي لطلبات اليوم في وضع المطعم (استعلام SQLite مباشر).
+final todayRestaurantOrdersCountProvider = FutureProvider<int>((ref) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .countTodayRestaurantOrders(DateTime.now())
+      .timeout(const Duration(seconds: 6), onTimeout: () => 0);
 });
 
 /// عمليات حساب بعينه.
@@ -626,6 +665,18 @@ final txTotalsPeriodProvider = StateProvider<TxTotalsPeriod>(
 
 final txFilterProvider = StateProvider<TxFilter>((ref) => const TxFilter());
 
+/// سياق نطاق عرض الإجماليات (المدير يرى المنشأة كاملة؛ العضو يرى إجمالي عمليات جهازه فقط).
+final totalsScopeContextProvider = FutureProvider<
+    ({
+      bool isManagerScope,
+      String deviceId,
+      int? userId,
+      Map<int, String> opDeviceByTxId,
+    })>((ref) async {
+  ref.watch(refreshProvider);
+  return ref.read(repoProvider).totalsScopeContext();
+});
+
 /// نتيجة شاشة العمليات: العمليات المصفّاة + خريطة أسماء الحسابات + الإجماليات.
 class TxPage {
   final List<Tx> items;
@@ -635,6 +686,7 @@ class TxPage {
   final Map<String, double> salesByCurrency;
   final Map<int, String> itemsSummaryByTxId;
   final Map<int, String> executorByTxId;
+  final bool isDeviceScopedTotals;
 
   const TxPage({
     required this.items,
@@ -644,6 +696,7 @@ class TxPage {
     this.salesByCurrency = const {},
     this.itemsSummaryByTxId = const {},
     this.executorByTxId = const {},
+    this.isDeviceScopedTotals = false,
   });
 }
 
@@ -662,10 +715,17 @@ final txPageProvider = FutureProvider<TxPage>((ref) async {
     ),
     repo.accounts(includeArchived: true),
     repo.posInvoiceTxIds(),
+    repo.totalsScopeContext(),
   ]);
   final all = initialBatch[0] as List<Tx>;
   final accs = initialBatch[1] as List<Account>;
   final posTxIds = initialBatch[2] as Set<int>;
+  final totalsScope = initialBatch[3] as ({
+    bool isManagerScope,
+    String deviceId,
+    int? userId,
+    Map<int, String> opDeviceByTxId,
+  });
   final byId = {for (final a in accs) a.id!: a};
 
   final q = f.query.trim();
@@ -714,6 +774,15 @@ final txPageProvider = FutureProvider<TxPage>((ref) async {
   }
 
   for (final t in list) {
+    if (!Repo.txBelongsToTotalsScope(
+      t,
+      isManagerScope: totalsScope.isManagerScope,
+      deviceId: totalsScope.deviceId,
+      userId: totalsScope.userId,
+      opDeviceByTxId: totalsScope.opDeviceByTxId,
+    )) {
+      continue;
+    }
     final inPeriod = periodStart == null || !t.date.isBefore(periodStart);
     if (!inPeriod) continue;
     final g = opGroup(t.type);
@@ -766,6 +835,7 @@ final txPageProvider = FutureProvider<TxPage>((ref) async {
     salesByCurrency: sales,
     itemsSummaryByTxId: itemsSummaries,
     executorByTxId: executors,
+    isDeviceScopedTotals: !totalsScope.isManagerScope,
   );
 });
 
@@ -877,12 +947,28 @@ class ReportData {
   final List<Account> accounts;
   final Map<int, double> balances;
   final Map<int, int> txCount;
+  final Map<String, String> deviceNames;
+  final Map<int, String> userNames;
+  final List<Item> items;
+  final Map<String, double> inventoryStats;
+  final Map<String, dynamic> salesSummary;
+  final bool isManagerScope;
+  final String ownDeviceId;
+  final Map<int, String> opDeviceByTxId;
 
   const ReportData({
     required this.txs,
     required this.accounts,
     required this.balances,
     required this.txCount,
+    this.deviceNames = const {},
+    this.userNames = const {},
+    this.items = const [],
+    this.inventoryStats = const {},
+    this.salesSummary = const {},
+    this.isManagerScope = true,
+    this.ownDeviceId = '',
+    this.opDeviceByTxId = const {},
   });
 }
 
@@ -891,11 +977,38 @@ final reportDataProvider = FutureProvider<ReportData>((ref) async {
   final s = ref.watch(reportScopeProvider);
   final repo = ref.watch(repoProvider);
 
+  var isManagerScope = true;
+  var scopeDeviceId = '';
+  int? scopeUserId;
+  var opDevByTxId = const <int, String>{};
+  try {
+    final scopeCtx = await repo.totalsScopeContext();
+    isManagerScope = scopeCtx.isManagerScope;
+    scopeDeviceId = scopeCtx.deviceId;
+    scopeUserId = scopeCtx.userId;
+    opDevByTxId = scopeCtx.opDeviceByTxId;
+  } catch (_) {}
+
   var txs = (await repo.transactions(
     from: s.from,
     to: s.to,
     accountId: s.accountId,
   )).where((t) => s.currency == null || t.currency == s.currency).toList();
+
+  // عزل العمليات حسب صلاحيات العضو: غير المدير يرى حركاته/جهازه فقط.
+  if (!isManagerScope) {
+    txs = txs
+        .where(
+          (t) => Repo.txBelongsToTotalsScope(
+            t,
+            isManagerScope: false,
+            deviceId: scopeDeviceId,
+            userId: scopeUserId,
+            opDeviceByTxId: opDevByTxId,
+          ),
+        )
+        .toList();
+  }
 
   if (s.cashier != null && s.cashier!.isNotEmpty) {
     txs = txs.where((t) {
@@ -925,11 +1038,59 @@ final reportDataProvider = FutureProvider<ReportData>((ref) async {
     counts[a.id!] = n;
   }
 
+  final deviceNames = <String, String>{};
+  final userNames = <int, String>{};
+  List<Item> items = const [];
+  Map<String, double> invStats = const {};
+  Map<String, dynamic> salesSummary = const {};
+
+  try {
+    final db = await repo.database;
+    final devRows = await db.query('devices', columns: ['id', 'name']);
+    for (final r in devRows) {
+      final id = '${r['id'] ?? ''}'.trim();
+      final name = '${r['name'] ?? ''}'.trim();
+      if (id.isNotEmpty && name.isNotEmpty) {
+        deviceNames[id] = name;
+      }
+    }
+  } catch (_) {}
+
+  try {
+    final users = await repo.users();
+    for (final u in users) {
+      if (u.id != null && u.name.trim().isNotEmpty) {
+        userNames[u.id!] = u.name.trim();
+      }
+    }
+  } catch (_) {}
+
+  try {
+    items = await repo.items();
+    invStats = await repo.inventorySummary();
+  } catch (_) {}
+
+  try {
+    salesSummary = await repo.posSalesSummary(
+      from: s.from,
+      to: s.to,
+      currency: s.currency,
+    );
+  } catch (_) {}
+
   return ReportData(
     txs: txs,
     accounts: accounts,
     balances: balances,
     txCount: counts,
+    deviceNames: deviceNames,
+    userNames: userNames,
+    items: items,
+    inventoryStats: invStats,
+    salesSummary: salesSummary,
+    isManagerScope: isManagerScope,
+    ownDeviceId: scopeDeviceId,
+    opDeviceByTxId: opDevByTxId,
   );
 });
 
@@ -1307,22 +1468,12 @@ final activeShiftProvider = FutureProvider<WorkShift?>((ref) async {
   ref.watch(refreshProvider);
   final repo = ref.read(repoProvider);
   final db = await repo.database;
-  if (repo.isVisitMode) {
-    final op = await repo.activeShiftOperatorUser();
-    return ShiftService.getOpenShift(
-      db,
-      workspaceId: repo.requireWorkspaceId,
-      deviceId: repo.deviceId ?? '',
-      userId: op?.id,
-    );
-  }
-  final user = await ref.watch(currentUserProvider.future);
-  if (user == null) return null;
-  return ShiftService.ensureOpenShift(
+  final op = await repo.activeShiftOperatorUser();
+  return ShiftService.getOpenShift(
     db,
     workspaceId: repo.requireWorkspaceId,
     deviceId: repo.deviceId ?? '',
-    user: user,
+    userId: op?.id,
   );
 });
 
@@ -2149,3 +2300,95 @@ final pendingRemindersCountProvider = FutureProvider<int>((ref) async {
   }
 });
 
+// ==================== الصناديق والمخازن والموظفون (ERP) ====================
+
+final cashboxesProvider = FutureProvider<List<Cashbox>>((ref) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .cashboxes()
+      .timeout(const Duration(seconds: 8), onTimeout: () => const <Cashbox>[]);
+});
+
+final cashboxMovesProvider =
+    FutureProvider.family<List<CashboxMove>, int>((ref, cashboxId) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .cashboxMoves(cashboxId, limit: 250)
+      .timeout(const Duration(seconds: 8), onTimeout: () => const <CashboxMove>[]);
+});
+
+final expenseCategoriesProvider =
+    FutureProvider<List<ExpenseCategory>>((ref) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .expenseCategories()
+      .timeout(const Duration(seconds: 8),
+          onTimeout: () => const <ExpenseCategory>[]);
+});
+
+final expenseBreakdownProvider = FutureProvider<
+    List<({ExpenseCategory? category, String label, double total, int count})>>(
+  (ref) async {
+    ref.watch(refreshProvider);
+    final now = DateTime.now();
+    final monthStart = DateTime(now.year, now.month, 1);
+    return ref
+        .read(repoProvider)
+        .expenseBreakdown(from: monthStart)
+        .timeout(const Duration(seconds: 8), onTimeout: () => const []);
+  },
+);
+
+final warehousesProvider = FutureProvider<List<Warehouse>>((ref) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .warehouses()
+      .timeout(const Duration(seconds: 8), onTimeout: () => const <Warehouse>[]);
+});
+
+final defaultWarehouseIdProvider = FutureProvider<int?>((ref) async {
+  ref.watch(refreshProvider);
+  return ref.read(repoProvider).defaultWarehouseId();
+});
+
+final warehouseStocksProvider =
+    FutureProvider.family<List<WarehouseStock>, int?>((ref, warehouseId) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .warehouseStocks(warehouseId: warehouseId)
+      .timeout(const Duration(seconds: 8),
+          onTimeout: () => const <WarehouseStock>[]);
+});
+
+final warehouseTransfersProvider =
+    FutureProvider<List<WarehouseTransfer>>((ref) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .warehouseTransfers(limit: 120)
+      .timeout(const Duration(seconds: 8),
+          onTimeout: () => const <WarehouseTransfer>[]);
+});
+
+final employeesProvider = FutureProvider<List<Employee>>((ref) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .employees(includeInactive: true)
+      .timeout(const Duration(seconds: 8), onTimeout: () => const <Employee>[]);
+});
+
+final employeeLedgerProvider =
+    FutureProvider.family<List<EmployeeLedgerEntry>, int>((ref, employeeId) async {
+  ref.watch(refreshProvider);
+  return ref
+      .read(repoProvider)
+      .employeeLedger(employeeId)
+      .timeout(const Duration(seconds: 8),
+          onTimeout: () => const <EmployeeLedgerEntry>[]);
+});

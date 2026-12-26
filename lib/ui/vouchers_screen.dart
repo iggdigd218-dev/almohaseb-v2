@@ -4,17 +4,20 @@ import 'package:printing/printing.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/accounting.dart';
+import '../core/desktop.dart';
 import '../core/format.dart';
 import '../core/models.dart';
 import '../core/receipt_image.dart';
 import '../core/theme.dart';
 import '../core/whatsapp.dart';
 import '../data/providers.dart';
-import '../data/repository.dart' show AccountCreditSuspendedException;
+import '../data/repository.dart';
 import '../data/sync/subscription_guard.dart' show Feature;
+import 'desktop_widgets.dart';
 import 'trial_ui.dart' show featureNeedsStamp;
 import 'voucher_doc.dart';
 import 'widgets.dart';
+import 'widgets/first_visit_tip.dart';
 
 class VouchersScreen extends ConsumerWidget {
   const VouchersScreen({super.key});
@@ -24,10 +27,240 @@ class VouchersScreen extends ConsumerWidget {
     final list = ref.watch(vouchersProvider);
     final accounts = ref.watch(allAccountsProvider).valueOrNull ?? [];
     final byId = {for (final a in accounts) a.id!: a};
+    final isDesktop = isDesktopLayout(context);
+
+    if (isDesktop) {
+      return Column(
+        children: [
+          DesktopPageHeader(
+            icon: Icons.receipt_long_rounded,
+            title: 'السندات المالية والقيود',
+            subtitle: 'إصدار واعتماد سندات القبض والصرف والتحويل والطباعة الرسمية',
+            countLabel: list.valueOrNull != null
+                ? '${list.valueOrNull!.length} سند'
+                : null,
+            actions: [
+              FilledButton.icon(
+                onPressed: () => openVoucherForm(context, ref),
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text(
+                  'سند جديد',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          const _DesktopVoucherFilterBar(),
+          const SizedBox(height: 10),
+          Expanded(
+            child: list.when(
+              skipLoadingOnReload: true,
+              skipLoadingOnRefresh: true,
+              loading: () => const Center(child: CircularProgressIndicator()),
+              error: (e, _) => EmptyState(
+                icon: Icons.error_outline,
+                title: 'تعذّر تحميل السندات',
+                message: '$e',
+              ),
+              data: (items) {
+                if (items.isEmpty) {
+                  return EmptyState(
+                    icon: Icons.receipt_outlined,
+                    title: 'لا توجد سندات',
+                    message:
+                        'ابدأ بأول سند قبض أو صرف لتوثيق دفعاتك بترقيم تلقائي وطباعة جاهزة.',
+                    action: FilledButton.icon(
+                      onPressed: () => openVoucherForm(context, ref),
+                      icon: const Icon(Icons.add),
+                      label: const Text('سند جديد'),
+                    ),
+                  );
+                }
+                final approvedReceipts = items
+                    .where((v) =>
+                        v.status == 'approved' &&
+                        v.kind == VoucherKind.receipt)
+                    .fold<double>(0, (s, v) => s + v.amount);
+                final approvedPayments = items
+                    .where((v) =>
+                        v.status == 'approved' &&
+                        v.kind == VoucherKind.payment)
+                    .fold<double>(0, (s, v) => s + v.amount);
+                final draftCount =
+                    items.where((v) => v.status == 'draft').length;
+
+                return Column(
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: DesktopHeroStatCard(
+                            title: 'سندات القبض المعتمدة',
+                            value: Fmt.money(approvedReceipts),
+                            icon: Icons.arrow_downward_rounded,
+                            color: AppColors.greenOf(context),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: DesktopHeroStatCard(
+                            title: 'سندات الصرف المعتمدة',
+                            value: Fmt.money(approvedPayments),
+                            icon: Icons.arrow_upward_rounded,
+                            color: AppColors.dangerOf(context),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: DesktopHeroStatCard(
+                            title: 'مسودات قيد الاعتماد',
+                            value: '$draftCount',
+                            caption: 'من إجمالي ${items.length} سند',
+                            icon: Icons.pending_actions_rounded,
+                            color: AppColors.accentOf(context),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Expanded(
+                      child: DesktopDataTable(
+                        shrinkWrap: false,
+                        columns: const [
+                          DesktopTableColumn(
+                            label: 'رقم السند',
+                            minWidth: 100,
+                            flex: 1,
+                          ),
+                          DesktopTableColumn(
+                            label: 'النوع',
+                            minWidth: 105,
+                            flex: 1,
+                          ),
+                          DesktopTableColumn(
+                            label: 'الحساب / الطرف',
+                            minWidth: 150,
+                            flex: 2,
+                          ),
+                          DesktopTableColumn(
+                            label: 'البيان',
+                            minWidth: 170,
+                            flex: 2,
+                          ),
+                          DesktopTableColumn(
+                            label: 'التاريخ',
+                            minWidth: 100,
+                            flex: 1,
+                          ),
+                          DesktopTableColumn(
+                            label: 'الحالة',
+                            minWidth: 92,
+                            flex: 1,
+                            alignment: AlignmentDirectional.center,
+                          ),
+                          DesktopTableColumn(
+                            label: 'المبلغ',
+                            minWidth: 110,
+                            flex: 1,
+                            alignment: AlignmentDirectional.centerEnd,
+                          ),
+                        ],
+                        rows: [
+                          for (final v in items)
+                            () {
+                              final acc = byId[v.accountId];
+                              final statusColor = switch (v.status) {
+                                'approved' => AppColors.greenOf(context),
+                                'cancelled' => AppColors.dangerOf(context),
+                                _ => AppColors.accentOf(context),
+                              };
+                              return DesktopTableRowData(
+                                onTap: () =>
+                                    openVoucherPreview(context, ref, v),
+                                cells: [
+                                  Text(
+                                    v.number,
+                                    style: desktopTabularStyle(context,
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w900),
+                                  ),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(v.kind.icon,
+                                          style:
+                                              const TextStyle(fontSize: 14)),
+                                      const SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          v.kind.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w700),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  Text(
+                                    acc?.name ?? '—',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  Text(
+                                    v.statement.isEmpty ? '—' : v.statement,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        color: AppColors.text2Of(context)),
+                                  ),
+                                  Text(
+                                    Fmt.date(v.date),
+                                    style: desktopTabularStyle(context,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: AppColors.text3Of(context)),
+                                  ),
+                                  DesktopStatusBadge(
+                                    label: v.statusLabel,
+                                    color: statusColor,
+                                  ),
+                                  Text(
+                                    '${Fmt.money(v.amount)} ${v.currency}',
+                                    style: desktopTabularStyle(
+                                      context,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w900,
+                                      color: AppColors.primaryOf(context),
+                                    ),
+                                  ),
+                                ],
+                              );
+                            }(),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      );
+    }
 
     return Column(
       children: [
         const _VoucherFilterBar(),
+        const FirstVisitTip(
+          tipId: 'vouchers',
+          message: 'استخدم السندات لتوثيق القبض والصرف بترقيم تلقائي جاهز للطباعة.',
+        ),
         // (قانون 2026-09-19) زر «سند جديد» صريح داخل الشاشة نفسها.
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
@@ -56,7 +289,7 @@ class VouchersScreen extends ConsumerWidget {
                   icon: Icons.receipt_outlined,
                   title: 'لا توجد سندات',
                   message:
-                      'أنشئ سند قبض أو صرف أو قيد — بترقيم تلقائي وطباعة A4.',
+                      'ابدأ بأول سند قبض أو صرف لتوثيق دفعاتك بترقيم تلقائي وطباعة جاهزة.',
                   action: FilledButton.icon(
                     onPressed: () => openVoucherForm(context, ref),
                     icon: const Icon(Icons.add),
@@ -78,6 +311,118 @@ class VouchersScreen extends ConsumerWidget {
                 ),
               );
             },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DesktopVoucherFilterBar extends ConsumerStatefulWidget {
+  const _DesktopVoucherFilterBar();
+
+  @override
+  ConsumerState<_DesktopVoucherFilterBar> createState() =>
+      _DesktopVoucherFilterBarState();
+}
+
+class _DesktopVoucherFilterBarState
+    extends ConsumerState<_DesktopVoucherFilterBar> {
+  late final TextEditingController _q;
+
+  @override
+  void initState() {
+    super.initState();
+    _q = TextEditingController(text: ref.read(voucherFilterProvider).query);
+  }
+
+  @override
+  void dispose() {
+    _q.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final f = ref.watch(voucherFilterProvider);
+    void set(VoucherFilter v) =>
+        ref.read(voucherFilterProvider.notifier).state = v;
+
+    return DesktopToolbar(
+      searchField: SizedBox(
+        height: 38,
+        child: TextField(
+          controller: _q,
+          style: TextStyle(fontSize: 13, color: AppColors.textOf(context)),
+          decoration: const InputDecoration(
+            hintText: 'ابحث برقم السند أو الحساب أو البيان…',
+            prefixIcon: Icon(Icons.search_rounded, size: 18),
+            isDense: true,
+          ),
+          onChanged: (v) => set(f.copyWith(query: v)),
+        ),
+      ),
+      filters: [
+        Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(
+            color: AppColors.surface2Of(context),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: AppColors.borderOf(context)),
+          ),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<VoucherKind?>(
+              value: f.kind,
+              isDense: true,
+              icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 18),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppColors.textOf(context),
+              ),
+              items: [
+                const DropdownMenuItem(value: null, child: Text('كل الأنواع')),
+                for (final k in VoucherKind.values)
+                  DropdownMenuItem(
+                    value: k,
+                    child: Text('${k.icon} ${k.label}'),
+                  ),
+              ],
+              onChanged: (v) => v == null
+                  ? set(f.copyWith(clearKind: true))
+                  : set(f.copyWith(kind: v)),
+            ),
+          ),
+        ),
+        Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(
+            color: AppColors.surface2Of(context),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: AppColors.borderOf(context)),
+          ),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<String?>(
+              value: f.status,
+              isDense: true,
+              icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 18),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppColors.textOf(context),
+              ),
+              items: const [
+                DropdownMenuItem(value: null, child: Text('كل الحالات')),
+                DropdownMenuItem(value: 'approved', child: Text('معتمد')),
+                DropdownMenuItem(value: 'draft', child: Text('مسودة')),
+                DropdownMenuItem(value: 'cancelled', child: Text('ملغى')),
+              ],
+              onChanged: (v) => v == null
+                  ? set(f.copyWith(clearStatus: true))
+                  : set(f.copyWith(status: v)),
+            ),
           ),
         ),
       ],
@@ -547,6 +892,8 @@ class _VoucherFormState extends ConsumerState<_VoucherForm> {
   DateTime _date = DateTime.now();
   List<Account> _accounts = [];
   List<CurrencyDef> _currencies = [];
+  List<Cashbox> _cashboxes = [];
+  int? _cashboxId;
   Map<int, double> _balances = {};
   bool _loading = true;
   bool _saving = false;
@@ -605,10 +952,15 @@ class _VoucherFormState extends ConsumerState<_VoucherForm> {
     final curs = await repo.currencies();
     final st = await repo.settings();
     final bals = await repo.allBalances(accs);
+    var cbs = const <Cashbox>[];
+    try {
+      cbs = await repo.cashboxes();
+    } catch (_) {}
     if (!mounted) return;
     setState(() {
       _accounts = accs;
       _currencies = curs;
+      _cashboxes = cbs;
       _balances = bals;
       _accountId = accs.isNotEmpty ? accs.first.id : null;
       final firstCur = accs.isNotEmpty ? accs.first.currency.trim() : '';
@@ -691,6 +1043,7 @@ class _VoucherFormState extends ConsumerState<_VoucherForm> {
         currency: effectiveCurrency,
         statement: statementText,
         notes: notesText,
+        cashboxId: isTransfer ? null : _cashboxId,
         status: 'draft',
         date: _date,
         createdByUserId: me?.id,
@@ -890,6 +1243,41 @@ class _VoucherFormState extends ConsumerState<_VoucherForm> {
                         ),
                       ],
                     ],
+                  ],
+                  if (_kind != VoucherKind.transfer &&
+                      (_kind == VoucherKind.receipt ||
+                          _kind == VoucherKind.payment) &&
+                      _cashboxes.length > 1) ...[
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<int?>(
+                      key: ValueKey('voucher_cb_${_cashboxId ?? 0}_${_cashboxes.length}'),
+                      initialValue: _cashboxes.any((c) => c.id == _cashboxId)
+                          ? _cashboxId
+                          : null,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'الصندوق / الخزينة',
+                        prefixIcon: Icon(Icons.account_balance_wallet_outlined),
+                      ),
+                      items: [
+                        const DropdownMenuItem<int?>(
+                          value: null,
+                          child: Text(
+                            'تلقائي (الصندوق الافتراضي)',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        for (final c in _cashboxes)
+                          DropdownMenuItem<int?>(
+                            value: c.id,
+                            child: Text(
+                              '${c.name} (${c.currency})',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: (v) => setState(() => _cashboxId = v),
+                    ),
                   ],
                   if (_kind == VoucherKind.debit &&
                       _accounts.any((a) =>

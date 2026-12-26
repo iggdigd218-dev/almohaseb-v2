@@ -2,6 +2,7 @@
 // تُستخدم حصرياً في مسار الانضمام السحابي (CloudJoin.join/completeApprovedJoin):
 // تمسح بيانات الجهاز المحلية كاملة وتستبدلها بنسخة المجموعة.
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
@@ -17,7 +18,95 @@ import 'sync_quarantine.dart';
 
 enum SnapshotApplyMode { memberJoin, ownerRestore }
 
+/// ضغط حمولة اللقطة بصيغة `gzip_v1` داخل Isolate لتفادي تجميد واجهة المستخدم.
+Map<String, Object?> encodeSnapshotGzipPayload(Map<String, Object?> snap) {
+  final rawBytes = utf8.encode(jsonEncode(snap));
+  final gzBytes = gzip.encode(rawBytes);
+  return <String, Object?>{
+    'encoding': SnapshotApply.kGzipEncoding,
+    'data_gz': base64Encode(gzBytes),
+    'raw_bytes': rawBytes.length,
+    'gz_bytes': gzBytes.length,
+    'checksum': SnapshotApply.computeSnapshotChecksum(snap),
+    'counts': SnapshotApply.computeTableCounts(snap),
+  };
+}
+
+/// فك ضغط حمولة اللقطة من صيغة `gzip_v1` داخل Isolate.
+Map<String, Object?> decodeSnapshotGzipPayload(String dataGz) {
+  final gzBytes = base64Decode(dataGz.trim());
+  final rawBytes = gzip.decode(gzBytes);
+  final decoded = jsonDecode(utf8.decode(rawBytes));
+  if (decoded is Map) {
+    return Map<String, Object?>.from(decoded);
+  }
+  throw const FormatException('INVALID_GZIP_SNAPSHOT_PAYLOAD');
+}
+
 class SnapshotApply {
+  static const String kGzipEncoding = 'gzip_v1';
+
+  /// يبني غلاف لقطة مضغوط بـ GZIP متوافق مع المسار الشقيق `snapshot_gz`/`joinSnapshot_gz`.
+  static Future<Map<String, Object?>> buildGzipEnvelopeAsync(
+    Map<String, Object?> snap, {
+    required int schemaVersion,
+    required String hostDeviceId,
+    required int compactedThroughTs,
+    String kind = 'full_accounting',
+    String? createdAt,
+    Object? serverWatermarkMs,
+  }) async {
+    final encoded = await compute(encodeSnapshotGzipPayload, snap);
+    return <String, Object?>{
+      'schemaVersion': schemaVersion,
+      'kind': kind,
+      'createdAt': createdAt ?? DateTime.now().toIso8601String(),
+      'hostDeviceId': hostDeviceId,
+      'compacted_through_ts': compactedThroughTs,
+      'serverWatermarkMs': serverWatermarkMs ?? {'.sv': 'timestamp'},
+      'encoding': encoded['encoding'],
+      'data_gz': encoded['data_gz'],
+      'raw_bytes': encoded['raw_bytes'],
+      'gz_bytes': encoded['gz_bytes'],
+      'checksum': encoded['checksum'],
+      'counts': encoded['counts'],
+    };
+  }
+
+  /// يستخرج خريطة الجداول من أي لقطة (مضغوطة `gzip_v1` أو قياسية غير مضغوطة).
+  static Future<Map<String, Object?>?> extractSnapshotDataAsync(
+    Map<dynamic, dynamic>? rec,
+  ) async {
+    if (rec == null) return null;
+    final encoding = '${rec['encoding'] ?? ''}'.trim();
+    final dataGz = rec['data_gz'];
+    if (encoding == kGzipEncoding &&
+        dataGz is String &&
+        dataGz.trim().isNotEmpty) {
+      return compute(decodeSnapshotGzipPayload, dataGz);
+    }
+    if (rec['payload'] is Map) {
+      final inner = rec['payload'] as Map;
+      if ('${inner['encoding'] ?? ''}'.trim() == kGzipEncoding &&
+          inner['data_gz'] is String &&
+          (inner['data_gz'] as String).trim().isNotEmpty) {
+        return compute(decodeSnapshotGzipPayload, inner['data_gz'] as String);
+      }
+      if (inner['data'] is Map) {
+        return Map<String, Object?>.from(inner['data'] as Map);
+      }
+    }
+    if (rec['data'] is Map) {
+      return Map<String, Object?>.from(rec['data'] as Map);
+    }
+    if (rec['accounts'] != null ||
+        rec['items'] != null ||
+        rec['transactions'] != null) {
+      return Map<String, Object?>.from(rec);
+    }
+    return null;
+  }
+
   static const List<String> kCoreSnapshotTables = [
     'workspaces',
     'sections',
@@ -35,6 +124,22 @@ class SnapshotApply {
     'currencies',
     'conversations',
     'messages',
+    'cashboxes',
+    'expense_categories',
+    'cashbox_moves',
+    'warehouses',
+    'warehouse_stocks',
+    'warehouse_transfers',
+    'warehouse_transfer_items',
+    'employees',
+    'employee_ledger',
+    'pharmacy_drugs',
+    'pharmacy_batches',
+    'pharmacy_invoices',
+    'pharmacy_invoice_lines',
+    'pharmacy_purchases',
+    'pharmacy_shifts',
+    'pharmacy_movements',
     'trash',
     'activity',
     'templates',
@@ -234,23 +339,41 @@ class SnapshotApply {
           '${snapAllowRaw ?? ''}'.trim() == '1';
       // 1) مسح جداول الكيانات المحلية (مع حظر مسح جدول operations نهائياً لمنع إعادة تشغيل التاريخ).
       // نُبقي أيضاً devices/workspaces/sync_meta جزئياً.
+      // ترتيب المسح يحترم قيود المفاتيح الأجنبية (الأبناء أولاً ثم الآباء).
       const clearTables = [
-        'sections',
-        'templates',
-        'notifications',
-        'accounts',
-        'transactions',
         'transaction_items',
-        'vouchers',
-        'currencies',
-        'categories',
-        'item_categories',
-        'items',
+        'cashbox_moves',
+        'warehouse_transfer_items',
+        'warehouse_stocks',
+        'item_valuations',
+        'employee_ledger',
+        'pharmacy_movements',
+        'pharmacy_shifts',
+        'pharmacy_purchases',
+        'pharmacy_invoice_lines',
+        'pharmacy_invoices',
+        'pharmacy_batches',
+        'pharmacy_drugs',
         'stock_moves',
-        'conversations',
         'messages',
-        'users',
+        'conversations',
+        'vouchers',
         'work_shifts',
+        'transactions',
+        'warehouse_transfers',
+        'cashboxes',
+        'expense_categories',
+        'warehouses',
+        'employees',
+        'items',
+        'item_categories',
+        'categories',
+        'sections',
+        'accounts',
+        'currencies',
+        'users',
+        'notifications',
+        'templates',
         'trash',
         'activity',
         'sync_queue',
@@ -291,9 +414,11 @@ class SnapshotApply {
         }
       } catch (_) {}
 
-      for (final t in clearTables) {
-        await txn.delete(t);
-      }
+      await AppDatabase.runWithStockMoveResetAllowed(txn, () async {
+        for (final t in clearTables) {
+          await txn.delete(t);
+        }
+      });
       // وسم أي عمليات سابقة في operations كمُزامَنة ومفصولة ما قبل اللقطة (is_pre_snapshot = 1)
       // بدلاً من مسحها: لحماية عدم تكرار التطبيق السحابي ومنع إعادة الرفع فوق اللقطة النظيفة،
       // وعزلها تماماً عن مرجعية reconcileInventoryQuantities وحسم التعارضات بعد اللقطة.
@@ -351,7 +476,28 @@ class SnapshotApply {
       };
       final embeddedTxItems = <Map>[];
 
-      // 2) نسخ الجداول من اللقطة.
+      // 2) نسخ الجداول من اللقطة (مع استخدام txn.batch للسرعة العالية).
+      const criticalTables = <String>{
+        'workspaces',
+        'accounts',
+        'items',
+        'transactions',
+        'transaction_items',
+        'vouchers',
+        'stock_moves',
+        'devices',
+        'users',
+        // جداول ERP التسعة (v35): أي فشل فيها يوقف الاستعادة الذرية لمنع ضياع الأرصدة بصمت.
+        'cashboxes',
+        'expense_categories',
+        'cashbox_moves',
+        'warehouses',
+        'warehouse_stocks',
+        'warehouse_transfers',
+        'warehouse_transfer_items',
+        'employees',
+        'employee_ledger',
+      };
       Future<void> insertAll(String table) async {
         final raw = snap[table];
         if (raw is! List) return;
@@ -359,6 +505,7 @@ class SnapshotApply {
         final cols = {for (final c in tableInfo) c['name'] as String};
         if (cols.isEmpty) return;
 
+        final preparedRows = <Map<String, Object?>>[];
         for (final r in raw) {
           if (r is! Map) continue;
           try {
@@ -538,11 +685,7 @@ class SnapshotApply {
               map['is_synced'] = 1;
             }
             map.removeWhere((k, _) => !cols.contains(k));
-            await txn.insert(
-              table,
-              map,
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
+            preparedRows.add(map);
             if (table == 'sections' && map['id'] != null) {
               knownSectionIds.add(map['id']);
             }
@@ -554,19 +697,37 @@ class SnapshotApply {
             }
           } catch (e) {
             debugPrint('SnapshotApply insertAll($table) error: $e');
-            const criticalTables = {
-              'workspaces',
-              'accounts',
-              'items',
-              'transactions',
-              'transaction_items',
-              'vouchers',
-              'stock_moves',
-              'devices',
-              'users',
-            };
             if (criticalTables.contains(table)) {
               rethrow;
+            }
+          }
+        }
+        if (preparedRows.isEmpty) return;
+        try {
+          final batch = txn.batch();
+          for (final row in preparedRows) {
+            batch.insert(
+              table,
+              row,
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+          await batch.commit(noResult: true);
+        } catch (e) {
+          if (criticalTables.contains(table)) {
+            debugPrint('SnapshotApply batch($table) critical error: $e');
+            rethrow;
+          }
+          // للجداول غير الحرجة فقط: تراجع صفي لعزل أي صف تالف دون إسقاط الجدول كله.
+          for (final row in preparedRows) {
+            try {
+              await txn.insert(
+                table,
+                row,
+                conflictAlgorithm: ConflictAlgorithm.replace,
+              );
+            } catch (rowErr) {
+              debugPrint('SnapshotApply insertAll($table) row error: $rowErr');
             }
           }
         }
@@ -603,12 +764,17 @@ class SnapshotApply {
       } catch (e) {
         debugPrint('SnapshotApply cleanup extra workspaces error: $e');
       }
-      // ترتيب محكم يحترم قيود المفاتيح الأجنبية: الأقسام والفئات أولاً ثم الأصناف والحسابات ثم الفواتير
+      // ترتيب محكم يحترم قيود المفاتيح الأجنبية: الأقسام/الفئات/الصناديق/المصروفات/المخازن/الموظفين أولاً ثم الأصناف والحسابات ثم الفواتير والحركات
       await insertAll('sections');
       await insertAll('categories');
       await insertAll('item_categories');
       await insertAll('users');
       await insertAll('devices');
+      await insertAll('currencies');
+      await insertAll('cashboxes');
+      await insertAll('expense_categories');
+      await insertAll('warehouses');
+      await insertAll('employees');
       await insertAll('accounts');
       await insertAll('items');
       await insertAll('transactions');
@@ -643,12 +809,52 @@ class SnapshotApply {
       await insertAll('vouchers');
       await insertAll('work_shifts');
       await insertAll('stock_moves');
-      await insertAll('currencies');
+      await insertAll('cashbox_moves');
+      await insertAll('warehouse_stocks');
+      await insertAll('warehouse_transfers');
+      await insertAll('warehouse_transfer_items');
+      await insertAll('employee_ledger');
+      await insertAll('pharmacy_drugs');
+      await insertAll('pharmacy_batches');
+      await insertAll('pharmacy_invoices');
+      await insertAll('pharmacy_invoice_lines');
+      await insertAll('pharmacy_purchases');
+      await insertAll('pharmacy_shifts');
+      await insertAll('pharmacy_movements');
       await insertAll('conversations');
       await insertAll('messages');
       await insertAll('trash');
       await insertAll('activity');
       await insertAll('templates');
+      // ضمان البذر التلقائي لأرصدة المخازن والمصروفات وطبقة WAC إذا كانت اللقطة من إصدار سابق.
+      try {
+        await AppDatabase.migrateToV35(txn, workspaceId: wsId, allowCreateMainWarehouse: false);
+      } catch (e) {
+        debugPrint('SnapshotApply migrateToV35 warning: $e');
+      }
+      try {
+        await AppDatabase.consolidateLegacyMainWarehouse(
+          txn,
+          workspaceId: wsId,
+          allowCreateCanonical: false,
+        );
+      } catch (e) {
+        debugPrint('SnapshotApply consolidateLegacyMainWarehouse warning: $e');
+      }
+      try {
+        await AppDatabase.consolidateLegacyMainCashbox(
+          txn,
+          workspaceId: wsId,
+          allowCreateCanonical: false,
+        );
+      } catch (e) {
+        debugPrint('SnapshotApply consolidateLegacyMainCashbox warning: $e');
+      }
+      try {
+        await AppDatabase.migrateToV36(txn, workspaceId: wsId);
+      } catch (e) {
+        debugPrint('SnapshotApply migrateToV36 warning: $e');
+      }
 
       // 2ب) إعدادات المؤسسة: تُمسح إعدادات العمل القديمة على الجهاز المنضم
       // (اسم المؤسسة/العنوان/التذييل/الشعار القديم...) وتُستبدل بإعدادات
@@ -801,6 +1007,33 @@ class SnapshotApply {
           where: 'id = ?',
           whereArgs: [ourDeviceId],
         );
+        // [R3-H04] تثبيت هوية المالك (users.is_me = 1) ذرياً داخل نفس المعاملة.
+        if (mode == SnapshotApplyMode.ownerRestore) {
+          final existingMe = await txn.query(
+            'users',
+            columns: const ['id'],
+            where: "is_me = 1 AND COALESCE(deleted_at, '') = ''",
+            limit: 1,
+          );
+          if (existingMe.isEmpty) {
+            final adminRows = await txn.query(
+              'users',
+              columns: const ['id'],
+              where: "role = 'admin' AND COALESCE(deleted_at, '') = ''",
+              orderBy: 'id ASC',
+              limit: 1,
+            );
+            if (adminRows.isNotEmpty) {
+              await txn.update('users', {'is_me': 0});
+              await txn.update(
+                'users',
+                {'is_me': 1, 'updated_at': nowIso},
+                where: 'id = ?',
+                whereArgs: [adminRows.first['id']],
+              );
+            }
+          }
+        }
         await txn.insert(
             'sync_meta',
             {

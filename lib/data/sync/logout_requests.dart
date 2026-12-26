@@ -216,10 +216,12 @@ class LogoutRequests {
       }
     } catch (_) {}
 
+    final authUid = FirebaseAuthRest.currentUid.trim();
     await _putJson(
       '${_root(backendUrl, workspaceId)}/logout_requests/${Uri.encodeComponent(id)}.json',
       {
         'id': id,
+        if (authUid.isNotEmpty && !authUid.startsWith('email:')) 'uid': authUid,
         'email': em,
         'name': name,
         'deviceId': devId,
@@ -240,11 +242,28 @@ class LogoutRequests {
     required String workspaceId,
     Repo? repo,
   }) async {
-    final node = await _getJson(
-      '${_root(backendUrl, workspaceId)}/logout_requests.json',
-      repo: repo,
-      workspaceId: workspaceId,
-    );
+    final baseUrl = '${_root(backendUrl, workspaceId)}/logout_requests.json';
+    final indexedUrl = Uri.parse(baseUrl).replace(
+      queryParameters: const {
+        'orderBy': '"status"',
+        'equalTo': '"pending"',
+      },
+    ).toString();
+    Map<String, dynamic>? node;
+    try {
+      node = await _getJson(
+        indexedUrl,
+        repo: repo,
+        workspaceId: workspaceId,
+      );
+    } on StateError catch (e) {
+      if (!e.message.contains('HTTP 400')) rethrow;
+      node = await _getJson(
+        baseUrl,
+        repo: repo,
+        workspaceId: workspaceId,
+      );
+    }
     if (node == null) return const [];
     final allPending = <LogoutRequestInfo>[];
     for (final e in node.entries) {

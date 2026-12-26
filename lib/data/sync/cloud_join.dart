@@ -22,6 +22,7 @@ import 'package:http/http.dart' as http;
 import 'package:sqflite/sqflite.dart';
 
 import '../../core/database.dart';
+import '../../core/diagnostic_logger.dart';
 import '../../core/device_names.dart';
 import '../../core/factory_reset.dart';
 import '../../core/ids.dart';
@@ -37,10 +38,86 @@ import 'apply_remote.dart';
 import 'firebase_auth_service.dart';
 import 'snapshot_apply.dart';
 import 'subscription_guard.dart';
+import 'sync_diagnostics.dart';
 import '../../core/cloud_config.dart';
 import '../../core/rbac.dart';
 
 const _tokenChars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/// تطبيع وترتيب سلسلة الصلاحيات (CSV) لتجاهل اختلافات الترتيب والفراغات والتكرار.
+String normalizePermCsv(Object? raw) {
+  final str = '${raw ?? ''}'.trim();
+  if (str.isEmpty) return '';
+  final items = str
+      .split(',')
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty)
+      .toSet()
+      .toList()
+    ..sort();
+  return items.join(',');
+}
+
+/// حسم ما إذا كان يجب على الجهاز (عضو أو مالك) اعتماد الدور/الصلاحيات القادمة من
+/// `/roster/$devId` بدلاً من نسخته المحلية — يعتمد حصرياً على `role_updated_at_ms`
+/// وليس على نبضة الجهاز (`updated_at`).
+bool shouldAdoptRemoteRosterRole({
+  required bool hasValidRemoteRole,
+  required int remoteRoleUpdMs,
+  required int localUserUpdMs,
+}) {
+  if (!hasValidRemoteRole) return false;
+  if (remoteRoleUpdMs > 0) {
+    return localUserUpdMs == 0 || remoteRoleUpdMs > localUserUpdMs;
+  }
+  return false;
+}
+
+/// تحديد حقول الدور المرفوعة في `/roster/$devId` دون السقوط إلى `DateTime.now()`
+/// لمنع حلقة التنازع (Role Ping-Pong) بين أجهزة المالك.
+Map<String, Object?> resolveRosterPushRoleFields({
+  required bool remoteHasFresherUserRole,
+  required Map<dynamic, dynamic>? remoteEntry,
+  required Object? localRole,
+  required Object? localPermissions,
+  required int localUserUpdMs,
+  required bool canManage,
+  Object? localUserId,
+}) {
+  final out = <String, Object?>{};
+  if (remoteHasFresherUserRole && remoteEntry != null) {
+    if (remoteEntry['user_id'] != null) {
+      out['user_id'] = remoteEntry['user_id'];
+    } else if (localUserId != null) {
+      out['user_id'] = localUserId;
+    }
+    if ('${remoteEntry['user_role'] ?? ''}'.trim().isNotEmpty) {
+      out['user_role'] = remoteEntry['user_role'];
+    }
+    if (remoteEntry['user_permissions'] != null) {
+      out['user_permissions'] = normalizePermCsv(remoteEntry['user_permissions']);
+    }
+    if (remoteEntry['role_updated_at_ms'] != null) {
+      out['role_updated_at_ms'] = remoteEntry['role_updated_at_ms'];
+    }
+    return out;
+  }
+  if (localUserId != null) {
+    out['user_id'] = localUserId;
+  }
+  if (localRole != null) {
+    out['user_role'] = localRole;
+  }
+  if (localPermissions != null) {
+    out['user_permissions'] = normalizePermCsv(localPermissions);
+  }
+  if (canManage && localUserUpdMs > 0) {
+    out['role_updated_at_ms'] = localUserUpdMs;
+  } else if (remoteEntry != null && remoteEntry['role_updated_at_ms'] != null) {
+    out['role_updated_at_ms'] = remoteEntry['role_updated_at_ms'];
+  }
+  return out;
+}
 
 /// مهلة بقاء طلب الانضمام بعد أن يُسوّى أمره (قبولاً أو رفضاً).
 /// تُحذف العقدة بعد هذه المدة إن لم يحذفها العضو بنفسه بعد إكمال الربط.
@@ -141,7 +218,8 @@ class CloudInviteInfo {
         'tok': uri.queryParameters['tok'] ?? '',
         'code': uri.queryParameters['code'] ?? '',
       };
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L145', e, stackTrace: st);
       return null;
     }
   }
@@ -165,9 +243,12 @@ class JoinRequestWatcher {
   JoinRequestWatcher({
     required this.backendUrl,
     this.workspaceId = 'default',
-    this.nodePath = 'joinRequests',
+    String nodePath = 'joinRequests',
+    String? reqKey,
     required this.onRequestsChanged,
-  });
+  }) : nodePath = (reqKey != null && reqKey.trim().isNotEmpty)
+            ? 'joinRequests/${Uri.encodeComponent(reqKey.trim())}'
+            : (nodePath.trim().isEmpty ? 'joinRequests' : nodePath.trim());
 
   bool _running = false;
   HttpClient? _client;
@@ -185,7 +266,9 @@ class JoinRequestWatcher {
     _running = false;
     try {
       _client?.close(force: true);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L192', e, stackTrace: st);
+    }
     _client = null;
   }
 
@@ -235,7 +318,9 @@ class JoinRequestWatcher {
                 if (m is Map && m['data'] != null) {
                   onRequestsChanged();
                 }
-              } catch (_) {}
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('cloud_join.L242', e, stackTrace: st);
+              }
             } else if (eventName == 'auth_revoked') {
               // أعد الاتصال بتوكن جديد فوراً
               await FirebaseAuthRest.forceRefreshToken();
@@ -243,12 +328,15 @@ class JoinRequestWatcher {
             }
           }
         }
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L250', e, stackTrace: st);
         // شبكة — تراجع ثم إعادة محاولة.
       } finally {
         try {
           _client?.close(force: true);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L255', e, stackTrace: st);
+        }
         _client = null;
       }
       if (!_running) break;
@@ -273,16 +361,292 @@ const Duration kCloudOpTimeout = Duration(seconds: 15);
 const Duration kCloudSnapshotUploadTimeout = Duration(minutes: 3);
 
 /// المهلة الكلية لإنشاء دعوة انضمام من الواجهة بعد فصل رفع اللقطة عن توليد الرمز.
-const Duration kCloudInviteTimeout = Duration(seconds: 20);
+const Duration kCloudInviteTimeout = Duration(seconds: 40);
+
+/// نتيجة فحص إشارة الطرد/المغادرة مع التمييز الصريح بين رفض الصلاحية (401/403)
+/// وأعطال الشبكة العابرة.
+class EvictionProbeResult {
+  final String kind;
+  final bool authDenied;
+  final bool networkError;
+  const EvictionProbeResult({
+    required this.kind,
+    this.authDenied = false,
+    this.networkError = false,
+  });
+}
 
 class CloudJoinException implements Exception {
   final String message;
-  const CloudJoinException(this.message);
+  final int? statusCode;
+  const CloudJoinException(this.message, {this.statusCode});
   @override
   String toString() => message;
 }
 
 class CloudJoin {
+  /// يدمج خرائط السحابة (`/roster` + `/devices` + `/members`) مع نقل أحدث
+  /// الطوابع الزمنية (`last_seen_at`, `last_seen`, `lastSeenAt`, `last_sync_at`,
+  /// `last_synced_time`) ومنع إدراج جهاز مكرر غير متصل لنفس `hw_fingerprint`.
+  @visibleForTesting
+  static Map<String, dynamic>? mergeCloudRosterMaps({
+    Map<String, dynamic>? rosterMap,
+    Map<String, dynamic>? devicesMap,
+    Map<String, dynamic>? membersMap,
+  }) {
+    if ((rosterMap == null || rosterMap.isEmpty) &&
+        (devicesMap == null || devicesMap.isEmpty)) {
+      return rosterMap;
+    }
+    final merged = <String, dynamic>{
+      if (rosterMap != null) ...rosterMap,
+    };
+    final memberByDev = <String, Map<String, dynamic>>{};
+    if (membersMap != null) {
+      for (final me in membersMap.entries) {
+        final mv = me.value;
+        if (mv is! Map) continue;
+        final mDev = '${mv['deviceId'] ?? mv['device_id'] ?? ''}'.trim();
+        if (mDev.isNotEmpty) {
+          memberByDev[mDev] = Map<String, dynamic>.from(mv);
+        }
+      }
+    }
+
+    int recordActivityMs(Map<String, dynamic> m) => [
+          parseSyncMs(m['last_seen_at']),
+          parseSyncMs(m['last_seen']),
+          parseSyncMs(m['lastSeenAt']),
+          parseSyncMs(m['last_sync_at']),
+          parseSyncMs(m['last_synced_time']),
+          parseSyncMs(m['updated_at']),
+        ].reduce((a, b) => a > b ? a : b);
+
+    void mergeNewerTimestamp(
+      Map<String, dynamic> target,
+      Map<String, dynamic> source,
+      String field,
+    ) {
+      final srcVal = source[field];
+      final srcMs = parseSyncMs(srcVal);
+      if (srcMs <= 0) return;
+      final curMs = parseSyncMs(target[field]);
+      if (srcMs > curMs) {
+        target[field] = srcVal;
+      }
+    }
+
+    if (devicesMap != null) {
+      for (final de in devicesMap.entries) {
+        final dv = de.value;
+        if (dv is! Map) continue;
+        final devId =
+            '${dv['device_id'] ?? dv['deviceId'] ?? dv['id'] ?? Uri.decodeComponent(de.key)}'
+                .trim();
+        if (devId.isEmpty) continue;
+        final dMap = Map<String, dynamic>.from(dv);
+        final mInfo = memberByDev[devId];
+        final dFpRaw =
+            '${dMap['hw_fingerprint'] ?? dMap['fingerprint'] ?? dMap['device_fingerprint'] ?? ''}'
+                .trim();
+        final existingRaw = merged[devId] ?? merged[de.key];
+        if (existingRaw is Map) {
+          final ex = Map<String, dynamic>.from(existingRaw);
+          final exExpelled =
+              '${ex['revoked_at'] ?? ''}'.trim().isNotEmpty ||
+                  '${ex['expelled_at'] ?? ''}'.trim().isNotEmpty ||
+                  _isUnpairedValue(ex['is_paired']) ||
+                  '${ex['status'] ?? ''}' == 'expelled';
+          final dVer = extractDeviceAppVersion(dMap);
+          final exVer = extractDeviceAppVersion(ex);
+          if (dVer.isNotEmpty) {
+            ex['app_version'] = dVer;
+          } else if (exVer.isNotEmpty) {
+            ex['app_version'] = exVer;
+          }
+          final dPlat = extractDevicePlatform(dMap);
+          final exPlat = extractDevicePlatform(ex);
+          if (dPlat.isNotEmpty) {
+            ex['platform'] = dPlat;
+          } else if (exPlat.isNotEmpty) {
+            ex['platform'] = exPlat;
+          }
+          if (dFpRaw.isNotEmpty &&
+              '${ex['hw_fingerprint'] ?? ex['fingerprint'] ?? ''}'
+                  .trim()
+                  .isEmpty) {
+            ex['hw_fingerprint'] = dFpRaw;
+          }
+          for (final field in const [
+            'last_seen_at',
+            'last_seen',
+            'lastSeenAt',
+            'last_sync_at',
+            'last_synced_time',
+            'updated_at',
+          ]) {
+            mergeNewerTimestamp(ex, dMap, field);
+          }
+          final dBestSeen = [
+            parseSyncMs(dMap['last_seen_at']),
+            parseSyncMs(dMap['last_seen']),
+            parseSyncMs(dMap['lastSeenAt']),
+          ].reduce((a, b) => a > b ? a : b);
+          final exBestSeen = [
+            parseSyncMs(ex['last_seen_at']),
+            parseSyncMs(ex['last_seen']),
+            parseSyncMs(ex['lastSeenAt']),
+          ].reduce((a, b) => a > b ? a : b);
+          if (dBestSeen > exBestSeen && dBestSeen > 0) {
+            ex['last_seen_at'] = dMap['last_seen_at'] ??
+                dMap['lastSeenAt'] ??
+                DateTime.fromMillisecondsSinceEpoch(dBestSeen)
+                    .toIso8601String();
+          }
+          final dBestSync = [
+            parseSyncMs(dMap['last_sync_at']),
+            parseSyncMs(dMap['last_synced_time']),
+          ].reduce((a, b) => a > b ? a : b);
+          final exBestSync = [
+            parseSyncMs(ex['last_sync_at']),
+            parseSyncMs(ex['last_synced_time']),
+          ].reduce((a, b) => a > b ? a : b);
+          if (dBestSync > exBestSync && dBestSync > 0) {
+            ex['last_sync_at'] = dMap['last_sync_at'] ??
+                dMap['last_synced_time'] ??
+                DateTime.fromMillisecondsSinceEpoch(dBestSync)
+                    .toIso8601String();
+          }
+          if (!exExpelled && mInfo != null) {
+            final mRole = normalizeRosterUserRoleCode(mInfo['role']);
+            if (normalizeRosterUserRoleCode(ex['user_role']).isEmpty &&
+                mRole.isNotEmpty) {
+              ex['user_role'] = mRole;
+            }
+          }
+          merged[devId] = ex;
+          continue;
+        }
+        final remExp = '${dMap['revoked_at'] ?? ''}'.trim().isNotEmpty ||
+            '${dMap['expelled_at'] ?? ''}'.trim().isNotEmpty ||
+            _isUnpairedValue(dMap['is_paired']) ||
+            '${dMap['status'] ?? ''}' == 'expelled';
+        if (remExp) continue;
+        // منع إدراج جهاز مكرر غير متصل إذا وُجد سجل نشط أحدث بنفس hw_fingerprint.
+        if (dFpRaw.isNotEmpty) {
+          final dFpLower = dFpRaw.toLowerCase();
+          final dLatestMs = recordActivityMs(dMap);
+          final hasNewerActivePeer = merged.entries.any((entry) {
+            final mv = entry.value;
+            if (mv is! Map) return false;
+            final m = Map<String, dynamic>.from(mv);
+            final mId = '${m['id'] ?? m['device_id'] ?? entry.key}'.trim();
+            if (mId == devId) return false;
+            final mFp =
+                '${m['hw_fingerprint'] ?? m['fingerprint'] ?? m['device_fingerprint'] ?? ''}'
+                    .trim()
+                    .toLowerCase();
+            if (mFp != dFpLower) return false;
+            final mInactive =
+                '${m['revoked_at'] ?? ''}'.trim().isNotEmpty ||
+                    '${m['expelled_at'] ?? ''}'.trim().isNotEmpty ||
+                    _isUnpairedValue(m['is_paired']) ||
+                    '${m['status'] ?? ''}' == 'expelled';
+            if (mInactive) return false;
+            return recordActivityMs(m) >= dLatestMs;
+          });
+          if (hasNewerActivePeer) continue;
+        }
+        final resolvedName =
+            '${dMap['name'] ?? dMap['deviceName'] ?? dMap['device_name'] ?? mInfo?['name'] ?? 'جهاز عضو'}'
+                .trim();
+        final rawMemberRole =
+            '${dMap['role'] ?? mInfo?['role'] ?? ''}'.trim().toLowerCase();
+        final isDevOwner = dMap['is_owner'] == 1 ||
+            dMap['is_owner'] == true ||
+            '${dMap['is_owner'] ?? 0}' == '1' ||
+            rawMemberRole == 'owner';
+        final normRoleStr = [
+          normalizeRosterUserRoleCode(dMap['user_role']),
+          normalizeRosterUserRoleCode(mInfo?['role']),
+          normalizeRosterUserRoleCode(dMap['role']),
+        ].firstWhere(
+          (s) => s.isNotEmpty,
+          orElse: () => isDevOwner ? 'admin' : '',
+        );
+        final devAppVer = extractDeviceAppVersion(dMap);
+        final devPlatform = extractDevicePlatform(dMap);
+        merged[devId] = <String, Object?>{
+          'id': devId,
+          'device_id': devId,
+          'name': resolvedName.isEmpty ? 'جهاز عضو' : resolvedName,
+          if (devAppVer.isNotEmpty) 'app_version': devAppVer,
+          if (devPlatform.isNotEmpty) 'platform': devPlatform,
+          if (dFpRaw.isNotEmpty) 'hw_fingerprint': dFpRaw,
+          'is_paired': 1,
+          'is_owner': isDevOwner ? 1 : 0,
+          if (isDevOwner) 'role': 'owner',
+          if (normRoleStr.isNotEmpty) 'user_role': normRoleStr,
+          if ('${dMap['email'] ?? ''}'.trim().isNotEmpty)
+            'email': dMap['email'],
+          if ('${dMap['owner_email'] ?? ''}'.trim().isNotEmpty)
+            'owner_email': dMap['owner_email'],
+          if ('${dMap['owner_uid'] ?? ''}'.trim().isNotEmpty)
+            'owner_uid': dMap['owner_uid'],
+          if ('${dMap['phone'] ?? ''}'.trim().isNotEmpty)
+            'phone': dMap['phone'],
+          if (dMap['user_id'] != null) 'user_id': dMap['user_id'],
+          if ('${dMap['user_permissions'] ?? ''}'.trim().isNotEmpty)
+            'user_permissions': dMap['user_permissions'],
+          'revoked_at': '',
+          'expelled_at': '',
+          if (dMap['last_seen'] != null) 'last_seen': dMap['last_seen'],
+          if (dMap['last_seen_at'] != null || dMap['lastSeenAt'] != null)
+            'last_seen_at': dMap['last_seen_at'] ?? dMap['lastSeenAt'],
+          if (dMap['last_synced_time'] != null)
+            'last_synced_time': dMap['last_synced_time'],
+          if (dMap['last_sync_at'] != null)
+            'last_sync_at': dMap['last_sync_at'],
+          'created_at': dMap['created_at'] ??
+              dMap['linked_at'] ??
+              dMap['linkedAt'] ??
+              DateTime.now().toIso8601String(),
+          'updated_at': dMap['updated_at'] ??
+              dMap['last_seen_at'] ??
+              dMap['lastSeenAt'] ??
+              dMap['linked_at'] ??
+              DateTime.now().toIso8601String(),
+        };
+      }
+    }
+    return merged;
+  }
+
+  static http.Client? _httpClient;
+  static Zone? _httpClientZone;
+
+  /// عميل HTTP مشترك لتجميع اتصالات TLS/TCP وتجنب إعادة المصافحة في كل طلب،
+  /// مع ربطه بـ Zone الحالية كي لا تتسرّب عملاء الاختبار الوهمية عبر runWithClient.
+  static http.Client get _client {
+    final zone = Zone.current;
+    if (_httpClient == null || !identical(zone, _httpClientZone)) {
+      _httpClientZone = zone;
+      _httpClient = http.Client();
+    }
+    return _httpClient!;
+  }
+
+  /// إغلاق وإعادة تهيئة العميل المشترك عند تسجيل الخروج أو تغيّر الشبكة.
+  static void resetClient() {
+    try {
+      _httpClient?.close();
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L559', e, stackTrace: st);
+    }
+    _httpClient = null;
+    _httpClientZone = null;
+  }
+
   /// (المرحلة 2) تثبيت عضوية **مالك المساحة** في `/members/{uid}`.
   ///
   /// أول عضو في المنشأة ودوره `owner` — هذه العقدة هي ما تقرأه قواعد
@@ -292,6 +656,7 @@ class CloudJoin {
     Repo repo, {
     required String backendUrl,
     String? workspaceId,
+    bool allowUpgradeFromMember = false,
   }) async {
     // يضمن وجود هوية (مجهولة) قبل قراءة uid — إن كانت التهيئة الصامتة لم
     // تنجح عند الإقلاع لغياب الشبكة، تُحاول هنا عند أول اتصال سحابي.
@@ -302,23 +667,41 @@ class CloudJoin {
     // الإلكتروني (حساب Google) فقط: هوية مجهولة بلا بريد لا تكتب عضوية
     // مالك في السحابة — لا مساحات أشباح بعد اليوم.
     final stGate = await repo.settings();
-    if ((stGate[FirebaseAuthRest.emailKey] ?? '').trim().isEmpty) return;
+    final ownerEmail = (stGate[FirebaseAuthRest.emailKey] ?? '').trim().toLowerCase();
+    if (ownerEmail.isEmpty) return;
     if (!(await SubscriptionGuard.isWorkspaceCloudReady(repo))) return;
     final ws = workspaceId ?? repo.requireWorkspaceId;
     final path =
         '${_root(backendUrl, ws)}/members/${Uri.encodeComponent(uid)}.json';
     try {
       final existing = await _getJson(path);
-      if (existing != null) return; // المالك الأول يثبت للأبد.
-      final st = await repo.settings();
+      if (existing != null) {
+        final existingRole = '${existing['role'] ?? ''}'.trim().toLowerCase();
+        if (existingRole == 'owner' || !allowUpgradeFromMember) {
+          return; // المالك الأول يثبت للأبد؛ لا يُعدَّل عضو إلا عند ترقية صريحة موثّقة.
+        }
+      }
       await _putJson(path, {
         'role': 'owner',
         'uid': uid,
         'deviceId': repo.requireDeviceId,
-        'email': (st[FirebaseAuthRest.emailKey] ?? '').trim(),
-        'joined_at': {'.sv': 'timestamp'},
+        'email': ownerEmail,
+        'joined_at': (existing != null && existing['joined_at'] != null)
+            ? existing['joined_at']
+            : {'.sv': 'timestamp'},
+        if (existing != null) 'upgraded_from': '${existing['role'] ?? 'member'}',
       }, timeout: const Duration(seconds: 20));
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L599', e, stackTrace: st);
+      if (e is CloudJoinException ||
+          RegExp(r'40[13]|permission|unauthorized|forbidden', caseSensitive: false)
+              .hasMatch(e.toString())) {
+        SyncDiagnostics.instance.recordPushError(
+          e,
+          context: 'cloud_join.ensureOwnerMembership',
+        );
+      }
+    }
   }
 
   /// (401) ترحيل هوية المالك بعد ربط حساب Google: يتغيّر `auth.uid` من الهوية
@@ -342,7 +725,9 @@ class CloudJoin {
     try {
       await _delete('${_root(backendUrl, ws)}/members/'
           '${Uri.encodeComponent(previousUid)}.json');
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L623', e, stackTrace: st);
+    }
   }
 
   /// (دفعة 53) خطاف الطرد الذاتي: يضبطه SyncEngine عند الإقلاع ليتولى
@@ -367,7 +752,8 @@ class CloudJoin {
       }
     } on CloudJoinException {
       rethrow;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L648', e, stackTrace: st);
       // تعذر الفحص (شبكة) — لا نمنع؛ بوابة المزامنة الدورية تحسم لاحقاً.
     }
   }
@@ -414,10 +800,24 @@ class CloudJoin {
   }) async {
     int? maxDevices;
     Map<String, dynamic>? rosterCloud;
+    Map<String, dynamic>? invitesCloud;
     bool subscriptionRead = false;
+    final rootUrl = _root(backendUrl, workspaceId);
+    final checkLiveInvites = joiningDeviceId == '__new__';
     try {
-      final rec = await _getJson(
-          '${_root(backendUrl, workspaceId)}/subscription.json');
+      final subFuture = _getJson('$rootUrl/subscription.json');
+      final rosterFuture = _getJson('$rootUrl/roster.json')
+          .then<Map<String, dynamic>?>((v) => v, onError: (_) => null);
+      final invitesFuture = checkLiveInvites
+          ? _getJson('$rootUrl/invites.json')
+              .then<Map<String, dynamic>?>((v) => v, onError: (_) => null)
+          : Future<Map<String, dynamic>?>.value(null);
+      final results = await Future.wait<Map<String, dynamic>?>([
+        subFuture,
+        rosterFuture,
+        invitesFuture,
+      ]);
+      final rec = results[0];
       if (rec == null) return; // لا عقدة اشتراك بعد — يحفظ توافق الاختبارات السابقة.
       subscriptionRead = true;
       final v = rec['max_devices'] ?? rec['max_seats'];
@@ -429,14 +829,12 @@ class CloudJoin {
       }
       // (احتساب ذري) roster السحابي هو المصدر المشترك اللحظي بين كل
       // الأجهزة — يشمل أجهزة المالك والأعضاء كافة ضمن حد الباقة الموحّد.
-      try {
-        final r =
-            await _getJson('${_root(backendUrl, workspaceId)}/roster.json');
-        if (r != null) rosterCloud = Map<String, dynamic>.from(r);
-      } catch (_) {
-        rosterCloud = null;
+      if (results[1] != null) {
+        rosterCloud = Map<String, dynamic>.from(results[1]!);
       }
-    } catch (_) {
+      invitesCloud = results[2];
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L728', e, stackTrace: st);
       if (!subscriptionRead) return;
     }
     if (maxDevices == null) return;
@@ -483,21 +881,15 @@ class CloudJoin {
     } else {
       current = await connectedDevicesCount(repo);
     }
-    if (joiningDeviceId == '__new__') {
-      try {
-        final invites =
-            await _getJson('${_root(backendUrl, workspaceId)}/invites.json');
-        if (invites != null) {
-          var liveInvites = 0;
-          final now = DateTime.now();
-          for (final v in invites.values) {
-            if (v is! Map) continue;
-            final exp = DateTime.tryParse('${v['expiresAt'] ?? ''}');
-            if (exp != null && now.isBefore(exp)) liveInvites++;
-          }
-          current += liveInvites;
-        }
-      } catch (_) {}
+    if (checkLiveInvites && invitesCloud != null) {
+      var liveInvites = 0;
+      final now = DateTime.now();
+      for (final v in invitesCloud.values) {
+        if (v is! Map) continue;
+        final exp = DateTime.tryParse('${v['expiresAt'] ?? ''}');
+        if (exp != null && now.isBefore(exp)) liveInvites++;
+      }
+      current += liveInvites;
     }
     if (current >= maxDevices) {
       throw CloudJoinException(
@@ -526,7 +918,8 @@ class CloudJoin {
       if (rec == null || rec.isEmpty) return false;
       return '${rec['revoked_at'] ?? ''}'.trim().isEmpty &&
           '${rec['expelled_at'] ?? ''}'.trim().isEmpty;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L812', e, stackTrace: st);
       return false;
     }
   }
@@ -561,11 +954,15 @@ class CloudJoin {
     // نسخة محلية للعرض السريع دون شبكة.
     try {
       await repo.setSetting('creatorDeviceId', deviceId);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L847', e, stackTrace: st);
+    }
     try {
       await reserveDevicePrefixInCloud(repo,
           backendUrl: backendUrl, workspaceId: workspaceId, deviceId: deviceId);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L851', e, stackTrace: st);
+    }
   }
 
   /// (PR-3+) حجز بادئة فريدة للجهاز في السحابة لمنع تصادم أرقام السندات والفواتير:
@@ -636,7 +1033,8 @@ class CloudJoin {
       await _putJson(singlePrefixUrl, devId, timeout: const Duration(seconds: 15));
       await repo.setSetting('devicePrefix', chosenPrefix);
       return chosenPrefix;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L922', e, stackTrace: st);
       // شبكة غير متصلة أو خطأ سحابي: الاعتماد على الاشتقاق المحلي الآمن
       return await repo.resolveDevicePrefix();
     }
@@ -728,10 +1126,14 @@ class CloudJoin {
               updated,
               timeout: const Duration(seconds: 15),
             );
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L1014', e, stackTrace: st);
+          }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1017', e, stackTrace: st);
+    }
   }
 
   /// يجلب معرف جهاز منشئ المساحة من السحابة (أو '' إن لم يسجل بعد).
@@ -846,22 +1248,25 @@ class CloudJoin {
     String key,
   ) async {
     CloudJoinException? primaryErr;
-    try {
-      final primary = await _getJson(_workspaceInviteIndexPath(base, key));
-      if (primary != null) return primary;
-    } on CloudJoinException catch (e) {
-      primaryErr = e;
-    }
-    try {
-      final legacy = await _getJson(
-        _inviteIndexPath(base, key),
-        refreshOnReject: primaryErr != null,
-      );
-      if (legacy != null) return legacy;
-    } catch (_) {
-      // الجذر /invite_index قد يكون محجوباً في القواعد المنشورة (401/403).
-    }
-    if (primaryErr != null) throw primaryErr;
+    final primaryFuture = _getJson(_workspaceInviteIndexPath(base, key))
+        .then<Map<String, dynamic>?>(
+          (v) => v,
+          onError: (Object e) {
+            if (e is CloudJoinException) primaryErr = e;
+            return null;
+          },
+        );
+    final legacyFuture = _getJson(
+      _inviteIndexPath(base, key),
+      refreshOnReject: false,
+    ).then<Map<String, dynamic>?>((v) => v, onError: (_) => null);
+    final results = await Future.wait<Map<String, dynamic>?>([
+      primaryFuture,
+      legacyFuture,
+    ]);
+    if (results[0] != null) return results[0];
+    if (results[1] != null) return results[1];
+    if (primaryErr != null) throw primaryErr!;
     return null;
   }
 
@@ -883,6 +1288,18 @@ class CloudJoin {
     } on CloudJoinException catch (e) {
       primaryErr = e;
     }
+    if (primaryOk) {
+      // الفهرس التراثي يُحدَّث في الخلفية لعدم تأخير توليد رمز الدعوة.
+      unawaited(
+        _putJson(
+          _inviteIndexPath(base, key),
+          body,
+          timeout: timeout,
+          refreshOnReject: false,
+        ).catchError((_) {}),
+      );
+      return;
+    }
     try {
       await _putJson(
         _inviteIndexPath(base, key),
@@ -890,9 +1307,9 @@ class CloudJoin {
         timeout: timeout,
         refreshOnReject: false,
       );
-      primaryOk = true;
-    } catch (_) {
-      if (!primaryOk && primaryErr != null) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1191', e, stackTrace: st);
+      if (primaryErr != null) {
         throw primaryErr;
       }
     }
@@ -908,7 +1325,9 @@ class CloudJoin {
     // محاولة إنشاء/تجديد هوية مجهولة تلقائياً
     try {
       t = await FirebaseAuthRest.cloudIdToken();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1208', e, stackTrace: st);
+    }
     return t;
   }
 
@@ -922,54 +1341,9 @@ class CloudJoin {
           .where((p) => p.isNotEmpty && !p.endsWith('.json'))
           .toList();
       return parts.isEmpty ? '' : parts.last;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1222', e, stackTrace: st);
       return '';
-    }
-  }
-
-  /// (3.98.57) فحص تشخيصي مبكر **بقراءة فقط** لصلاحية مساحة العمل.
-  ///
-  /// إنشاء الدعوة يكتب ٤ عقد (`invites/{tok}`، فهرسي `/invite_index`،
-  /// وربما `members/{uid}`). كان أول فشل يظهر كـ HTTP 401/403 عام يُترجم
-  /// إلى «ليس لديك الصلاحية… راجع مدير النظام» — رسالة خاطئة تماماً على
-  /// جهاز المالك، فلا يعرف أن المشكلة في قواعد RTDB أو في هويته السحابية.
-  ///
-  /// الإصدار السابق من هذا الفحص كتب عقدة جديدة `_probe` — وهذا خطأ في
-  /// بيئة تكون فيها القواعد غير منشورة أو قديمة: كان الفحص نفسه يُرفض بـ 403
-  /// فيصير هو سبب العطل بدل أن يوضّحه. الفحص الآن **لا يكتب شيئاً**:
-  ///   • يقرأ عقدة قائمة (`meta.json`) — إن رُفضت القراءة فالقواعد/الهوية لا
-  ///     تسمح أصلاً، والرسالة تقول ذلك صراحةً.
-  ///   • يتحقق من وجود هوية وتوكن فعّال قبل أي كتابة.
-  ///
-  /// النتيجة: صفر تغييرات مطلوبة على قاعدة Firebase، وصفر عقد جديدة، ومعرفة
-  /// دقيقة للسبب (401 هوية / 403 قواعد) قبل الإبلاغ عنه.
-  static Future<void> _probeWorkspaceAccess(String backendUrl,
-      String workspaceId) async {
-    final token = await _requireToken(action: 'التحقق من مساحة العمل السحابية');
-    final url = '${_root(backendUrl, workspaceId)}/meta.json';
-    try {
-      var res = await http
-          .get(_authedUrl(url, token))
-          .timeout(const Duration(seconds: 10));
-      if (res.statusCode == 401 || res.statusCode == 403) {
-        final fresh = await FirebaseAuthRest.forceRefreshToken();
-        if (fresh != null && fresh.isNotEmpty) {
-          res = await http
-              .get(_authedUrl(url, fresh))
-              .timeout(const Duration(seconds: 10));
-        }
-      }
-      if (res.statusCode == 401 || res.statusCode == 403) {
-        throw CloudJoinException(_cloudRejectedMessage(
-          res.statusCode,
-          node: 'بيانات المنشأة',
-          responseBody: res.body,
-        ));
-      }
-    } on CloudJoinException {
-      rethrow;
-    } catch (_) {
-      // شبكة/مهلة: لا نمنع الإنشاء — بقية المسار سيبلّغ عن الخطأ الحقيقي.
     }
   }
 
@@ -987,7 +1361,9 @@ class CloudJoin {
       // التوكن يعني طلباً بلا `?auth` ⇒ 401 ⇒ «راجع مدير النظام» زوراً.
       try {
         t = await FirebaseAuthRest.forceRefreshToken();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L1241', e, stackTrace: st);
+      }
     }
     if (t == null || t.isEmpty) {
       throw CloudJoinException(
@@ -1131,26 +1507,32 @@ class CloudJoin {
   }) async {
     var token = await _ensureToken();
     var uri = _authedUrl(url, token);
-    var res = await http.get(uri).timeout(const Duration(seconds: 30));
+    var res = await _client.get(uri).timeout(const Duration(seconds: 30));
     if (refreshOnReject &&
         _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
       final fresh = await FirebaseAuthRest.forceRefreshToken();
       if (fresh != null && fresh.isNotEmpty) {
         token = fresh;
-        res = await http
+        res = await _client
             .get(_authedUrl(url, fresh))
             .timeout(const Duration(seconds: 30));
       }
     }
     if (res.statusCode == 401 || res.statusCode == 403) {
-      throw CloudJoinException(_cloudRejectedMessage(
-        res.statusCode,
-        node: _nodeName(url),
-        responseBody: res.body,
-      ));
+      throw CloudJoinException(
+        _cloudRejectedMessage(
+          res.statusCode,
+          node: _nodeName(url),
+          responseBody: res.body,
+        ),
+        statusCode: res.statusCode,
+      );
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw CloudJoinException('تعذّر الاتصال بالسحابة (HTTP ${res.statusCode})');
+      throw CloudJoinException(
+        'تعذّر الاتصال بالسحابة (HTTP ${res.statusCode})',
+        statusCode: res.statusCode,
+      );
     }
     final t = res.body.trim();
     if (t.isEmpty || t == 'null') return null;
@@ -1163,12 +1545,13 @@ class CloudJoin {
     Object body, {
     Duration timeout = const Duration(seconds: 60),
     bool refreshOnReject = true,
+    String? overrideToken,
   }) async {
     final safeBody = _sanitizeRtdbValue(body) ?? body;
     final encodedBody = jsonEncode(safeBody);
-    var token = await _ensureToken();
+    var token = await _ensureToken(overrideToken);
     var uri = _authedUrl(url, token);
-    var res = await http
+    var res = await _client
         .put(uri,
             headers: {'Content-Type': 'application/json'},
             body: encodedBody)
@@ -1177,7 +1560,7 @@ class CloudJoin {
         _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
       final fresh = await FirebaseAuthRest.forceRefreshToken();
       if (fresh != null && fresh.isNotEmpty) {
-        res = await http
+        res = await _client
             .put(_authedUrl(url, fresh),
                 headers: {'Content-Type': 'application/json'},
                 body: encodedBody)
@@ -1205,7 +1588,7 @@ class CloudJoin {
       final safeBody = _sanitizeRtdbValue(body) ?? body;
       final encodedBody = jsonEncode(safeBody);
       var token = await _ensureToken();
-      var res = await http
+      var res = await _client
           .patch(_authedUrl(url, token),
               headers: {'Content-Type': 'application/json'},
               body: encodedBody)
@@ -1213,14 +1596,88 @@ class CloudJoin {
       if (_shouldRefreshTokenOnReject(res.statusCode, res.body)) {
         final fresh = await FirebaseAuthRest.forceRefreshToken();
         if (fresh != null && fresh.isNotEmpty) {
-          res = await http
+          res = await _client
               .patch(_authedUrl(url, fresh),
                   headers: {'Content-Type': 'application/json'},
                   body: encodedBody)
               .timeout(timeout);
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1481', e, stackTrace: st);
+    }
+  }
+
+  /// فحص خفيف لوجود عقدة عبر `?shallow=true` دون تنزيل محتواها الكامل.
+  static Future<bool> _existsShallow(String url) async {
+    try {
+      final sep = url.contains('?') ? '&' : '?';
+      final shallowUrl = url.contains('shallow=') ? url : '$url${sep}shallow=true';
+      var token = await _ensureToken();
+      var res = await _client
+          .get(_authedUrl(shallowUrl, token))
+          .timeout(const Duration(seconds: 15));
+      if (_shouldRefreshTokenOnReject(res.statusCode, res.body)) {
+        final fresh = await FirebaseAuthRest.forceRefreshToken();
+        if (fresh != null && fresh.isNotEmpty) {
+          res = await _client
+              .get(_authedUrl(shallowUrl, fresh))
+              .timeout(const Duration(seconds: 15));
+        }
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) return false;
+      final t = res.body.trim();
+      return t.isNotEmpty && t != 'null' && t != 'false';
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1504', e, stackTrace: st);
+      return false;
+    }
+  }
+
+  /// تنفيذ REST PATCH متعدد المسارات مع التحقق من نجاح HTTP 2xx (يُستخدم للحذف الدفعي بـ null).
+  static Future<bool> _patchJsonChecked(
+    String url,
+    Map<String, dynamic> body, {
+    Duration timeout = const Duration(seconds: 25),
+    bool refreshOnReject = true,
+  }) async {
+    if (body.isEmpty) return true;
+    try {
+      final safeBody = _sanitizeRtdbValue(body) ?? body;
+      final encodedBody = jsonEncode(safeBody);
+      var token = await _ensureToken();
+      var res = await _client
+          .patch(
+            _authedUrl(url, token),
+            headers: {'Content-Type': 'application/json'},
+            body: encodedBody,
+          )
+          .timeout(timeout);
+      if (refreshOnReject &&
+          _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
+        final fresh = await FirebaseAuthRest.forceRefreshToken();
+        if (fresh != null && fresh.isNotEmpty) {
+          res = await _client
+              .patch(
+                _authedUrl(url, fresh),
+                headers: {'Content-Type': 'application/json'},
+                body: encodedBody,
+              )
+              .timeout(timeout);
+        }
+      }
+      return res.statusCode >= 200 && res.statusCode < 300;
+    } catch (e) {
+      debugPrint('CloudJoin._patchJsonChecked warning ($url): $e');
+      return false;
+    }
+  }
+
+  /// استخلاص وقت الخادم بالملي ثانية مع دعم server_time و server_ts معاً.
+  static int _extractOpServerMs(Map v) {
+    final st = parseSyncMs(v['server_time']);
+    if (st > 0) return st;
+    return parseSyncMs(v['server_ts']);
   }
 
   /// (PR-6) الدفع الذري لاسم جهاز إلى فهرس الأجهزة السحابي (`/devices/{id}`)
@@ -1246,7 +1703,9 @@ class CloudJoin {
         'deviceName': n,
         'updated_at': nowUtc,
       });
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1578', e, stackTrace: st);
+    }
     if (includeSubscription) {
       try {
         await _patchJson('$root/subscription.json', {
@@ -1255,7 +1714,9 @@ class CloudJoin {
           'deviceName': n,
           'updated_at': nowUtc,
         });
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L1587', e, stackTrace: st);
+      }
     }
   }
 
@@ -1266,17 +1727,19 @@ class CloudJoin {
     try {
       var token = await _ensureToken();
       var uri = _authedUrl(url, token);
-      var res = await http.delete(uri).timeout(const Duration(seconds: 20));
+      var res = await _client.delete(uri).timeout(const Duration(seconds: 20));
       if (refreshOnReject &&
           _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
         final fresh = await FirebaseAuthRest.forceRefreshToken();
         if (fresh != null) {
-          await http
+          await _client
               .delete(_authedUrl(url, fresh))
               .timeout(const Duration(seconds: 20));
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L1608', e, stackTrace: st);
+    }
   }
 
   /// حذف حتمي: يفشل بصوت عالٍ إن لم يتأكد الحذف من الخادم
@@ -1284,20 +1747,22 @@ class CloudJoin {
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
         var token = await _ensureToken();
-        final res = await http
+        final res = await _client
             .delete(_authedUrl(url, token))
             .timeout(const Duration(seconds: 20));
         if (res.statusCode >= 200 && res.statusCode < 300) return;
         if (res.statusCode == 401 || res.statusCode == 403) {
           final fresh = await FirebaseAuthRest.forceRefreshToken();
           if (fresh != null) {
-            final r2 = await http
+            final r2 = await _client
                 .delete(_authedUrl(url, fresh))
                 .timeout(const Duration(seconds: 20));
             if (r2.statusCode >= 200 && r2.statusCode < 300) return;
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L1629', e, stackTrace: st);
+      }
     }
     throw const CloudJoinException(
         'تعذّر إبطال رمز الدعوة على السحابة — أُلغي الانضمام حفاظاً على الأمان. '
@@ -1310,6 +1775,29 @@ class CloudJoin {
       throw const CloudJoinException(
           'رابط قاعدة البيانات يجب أن يبدأ بـ https://');
     }
+  }
+
+  /// يستخرج إصدار التطبيق من حمولة الجهاز السحابية بترتيب البدائل القياسي.
+  static String extractDeviceAppVersion(Map<Object?, Object?> raw) {
+    for (final key in const [
+      'app_version',
+      'installed_version',
+      'installedVersion',
+      'appVersion',
+    ]) {
+      final v = '${raw[key] ?? ''}'.trim();
+      if (v.isNotEmpty) return v;
+    }
+    return '';
+  }
+
+  /// يستخرج منصة الجهاز من حمولة السحابة مع قراءة `model` كبديل إن غابت `platform`.
+  static String extractDevicePlatform(Map<Object?, Object?> raw) {
+    for (final key in const ['platform', 'model']) {
+      final v = '${raw[key] ?? ''}'.trim();
+      if (v.isNotEmpty) return v;
+    }
+    return '';
   }
 
   static const Set<String> _dbDeviceColumns = {
@@ -1377,12 +1865,24 @@ class CloudJoin {
   }
 
   /// يستخرج أحدث طابع زمني بالملي ثانية من سجل طرد أو حظر سحابي (بغض النظر عن اسم المفتاح).
+  /// يستخرج طابع زمن الطرد/الحظر بالاعتماد أولاً على ختم الخادم (`server_ts` /
+  /// `server_time`) لمنع تلاعب ساعة الجهاز أو انحرافها؛ ولا يرجع إلى الطوابع
+  /// المحلية إلا عند غياب ختم خادم صالح.
   static int extractEvictionTimeMs(Map<dynamic, dynamic> map) {
-    final rawCandidates = <Object?>[
-      map['evictedAtMs'],
-      map['revokedAtMs'],
+    final serverCandidates = <Object?>[
       map['server_ts'],
       map['server_time'],
+    ];
+    var serverBest = 0;
+    for (final raw in serverCandidates) {
+      final ms = parseSyncMs(raw);
+      if (ms > serverBest) serverBest = ms;
+    }
+    if (serverBest > 0) return serverBest;
+
+    final localCandidates = <Object?>[
+      map['evictedAtMs'],
+      map['revokedAtMs'],
       map['timestamp'],
       map['ejected_at'],
       map['evictedAt'],
@@ -1391,12 +1891,73 @@ class CloudJoin {
       map['revoked_at'],
       map['updated_at'],
     ];
-    var best = 0;
-    for (final raw in rawCandidates) {
+    var localBest = 0;
+    for (final raw in localCandidates) {
       final ms = parseSyncMs(raw);
-      if (ms > best) best = ms;
+      if (ms > localBest) localBest = ms;
     }
-    return best;
+    return localBest;
+  }
+
+  /// يبني حمولة اعتماد طلب المغادرة مع ضمان الحفاظ على `uid` و`kind: 'leave'`
+  /// وختم الخادم الذري.
+  @visibleForTesting
+  static Map<String, dynamic> buildApprovedLeavePayload(
+    Map<dynamic, dynamic>? existingReq, {
+    required String deviceId,
+    String fallbackUid = '',
+    required String approvedAtIso,
+  }) {
+    final out = <String, dynamic>{
+      if (existingReq != null)
+        for (final e in existingReq.entries) '${e.key}': e.value,
+    };
+    final existingUid = '${out['uid'] ?? ''}'.trim();
+    final fbUid = fallbackUid.trim();
+    if (existingUid.isEmpty && fbUid.isNotEmpty && !fbUid.startsWith('email:')) {
+      out['uid'] = fbUid;
+    }
+    out['deviceId'] = '${out['deviceId'] ?? deviceId}'.trim().isEmpty
+        ? deviceId
+        : '${out['deviceId'] ?? deviceId}'.trim();
+    out['kind'] = 'leave';
+    out['status'] = 'approved';
+    out['approvedAt'] = approvedAtIso;
+    out['server_ts'] = {'.sv': 'timestamp'};
+    return out;
+  }
+
+  /// يدمج حمولة شاهد الطرد مع الحفاظ دائماً على أي `uid` غير فارغ سابقاً حتى
+  /// لا يُمسح عند إعادة البث أو الحذف اللاحق لسجل العضو.
+  @visibleForTesting
+  static Map<String, dynamic> mergeEvictionPayload({
+    required String deviceId,
+    String targetUid = '',
+    Map<dynamic, dynamic>? existingEviction,
+    required String reason,
+    required int nowMs,
+    required String nowIso,
+  }) {
+    final existingUid = '${existingEviction?['uid'] ?? ''}'.trim();
+    final candidateUid = targetUid.trim();
+    final effectiveUid = (candidateUid.isNotEmpty && !candidateUid.startsWith('email:'))
+        ? candidateUid
+        : (existingUid.isNotEmpty && !existingUid.startsWith('email:')
+            ? existingUid
+            : '');
+    final cleanReason = reason.trim();
+    return <String, dynamic>{
+      'deviceId': deviceId,
+      if (effectiveUid.isNotEmpty) 'uid': effectiveUid,
+      'status': 'expelled',
+      'ack_by_member': false,
+      'evictedAt': nowIso,
+      'evictedAtMs': nowMs,
+      'expelled_at': nowIso,
+      'revoked_at': nowIso,
+      'server_ts': {'.sv': 'timestamp'},
+      'reason': cleanReason.isEmpty ? 'expelled_by_manager' : cleanReason,
+    };
   }
 
   /// يفحص بأمان هل قيمة `is_paired` تمثل فك الاقتران (0 أو false) دون خطأ تحويل أنواع.
@@ -1423,6 +1984,14 @@ class CloudJoin {
         m[k] = v;
       }
     });
+    final extractedVer = extractDeviceAppVersion(raw);
+    if (extractedVer.isNotEmpty) {
+      m['app_version'] = extractedVer;
+    }
+    final extractedPlat = extractDevicePlatform(raw);
+    if (extractedPlat.isNotEmpty) {
+      m['platform'] = extractedPlat;
+    }
     final syncMs = [
       parseSyncMs(raw['last_synced_time']),
       parseSyncMs(raw['last_sync_at']),
@@ -1463,7 +2032,8 @@ class CloudJoin {
           final uHit = await db.query('users',
               columns: ['id'], where: 'id = ?', whereArgs: [uid], limit: 1);
           m['user_id'] = uHit.isNotEmpty ? uid : null;
-        } catch (_) {
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L1899', e, stackTrace: st);
           m['user_id'] = null;
         }
       }
@@ -1477,24 +2047,79 @@ class CloudJoin {
   }
 
   /// بناء لقطة عمل متكاملة للمنشأة (حسابات، أصناف، أقسام، فئات، فواتير، مستخدمين).
-  static Future<Map<String, Object?>> buildWorkspaceSnapshot(
+  /// بناء لقطة كتالوج خفيفة (بدون فواتير أو سندات أو حركات مخزون أو محادثات).
+  /// تُستخدم في `/catalog_snapshot.json` لترميم الحسابات والأصناف المؤقتة بأقل استهلاك للإنترنت.
+  static Future<Map<String, Object?>> buildCatalogSnapshot(
     Repo repo, {
-    String? hostDeviceId,
-    bool includeMediaThumbs = true,
     bool skipCatalogHeal = false,
   }) async {
     final db = await repo.database;
     if (!skipCatalogHeal) {
       try {
         await ApplyRemoteOp.healCorruptedItemCatalog(db);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L1923', e, stackTrace: st);
+      }
+    }
+    final allowMediaSync =
+        (await repo.getSetting('allow_cloud_media_sync')) == '1' ||
+            SubscriptionGuard.lastState.features.allowCloudMediaSync;
+    const catalogTables = [
+      'sections',
+      'accounts',
+      'currencies',
+      'categories',
+      'item_categories',
+      'items',
+      'pharmacy_drugs',
+    ];
+    final snapshot = <String, Object?>{};
+    for (final t in catalogTables) {
+      List<Map<String, Object?>> rows;
+      try {
+        rows = await db.query(t);
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L1941', e, stackTrace: st);
+        snapshot[t] = const <Map<String, Object?>>[];
+        continue;
+      }
+      final outList = <Map<String, Object?>>[];
+      for (final source in rows) {
+        final row = Map<String, Object?>.from(source);
+        if (t == 'items') {
+          final itemId = (row['id'] as num?)?.toInt() ?? 0;
+          if (isKnownAutoSplitItemId(itemId)) continue;
+          if (!allowMediaSync) {
+            row['image'] = '';
+          }
+        }
+        outList.add(row);
+      }
+      snapshot[t] = outList;
+    }
+    return snapshot;
+  }
+
+  static Future<Map<String, Object?>> buildWorkspaceSnapshot(
+    Repo repo, {
+    String? hostDeviceId,
+    bool includeMediaThumbs = true,
+    bool skipCatalogHeal = false,
+    bool includeChatHistory = false,
+  }) async {
+    final db = await repo.database;
+    if (!skipCatalogHeal) {
+      try {
+        await ApplyRemoteOp.healCorruptedItemCatalog(db);
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L1973', e, stackTrace: st);
+      }
     }
     final ourId = await ensureDeviceId(repo);
     final ownerDevs = await db.query('devices',
         columns: ['id'], where: 'is_owner = 1', limit: 1);
     final hostDevId = hostDeviceId ??
         (ownerDevs.isNotEmpty ? '${ownerDevs.first['id'] ?? ourId}' : ourId);
-
     final snapshot = <String, Object?>{};
     const tables = [
       'sections',
@@ -1515,17 +2140,46 @@ class CloudJoin {
       'activity',
       'workspaces',
       'devices',
+      // جداول ERP v35 (مطابقة لـ SnapshotApply.criticalTables لمنع فقدان أي أرصدة عند الاستعادة أو الضغط).
+      'cashboxes',
+      'expense_categories',
+      'cashbox_moves',
+      'warehouses',
+      'warehouse_stocks',
+      'warehouse_transfers',
+      'warehouse_transfer_items',
+      'employees',
+      'employee_ledger',
+      // جداول نشاط الصيدلية (مطابقة لـ SnapshotApply.kCoreSnapshotTables لضمان عدم فقدان أي بيانات عند الانضمام أو الاستعادة).
+      'pharmacy_drugs',
+      'pharmacy_batches',
+      'pharmacy_invoices',
+      'pharmacy_invoice_lines',
+      'pharmacy_purchases',
+      'pharmacy_shifts',
+      'pharmacy_movements',
     ];
     final allowMediaSync =
         (await repo.getSetting('allow_cloud_media_sync')) == '1' ||
             SubscriptionGuard.lastState.features.allowCloudMediaSync;
     for (final t in tables) {
-      // في لقطة الانضمام السريعة، نتجنب تضخيم الحمولة بسجل النشاط أو سلة المحذوفات التاريخية
+      // استبعاد المحادثات المؤقتة (24 ساعة) وسجل النشاط وسلة المحذوفات من اللقطة الافتراضية لتقليص الحجم.
+      if (!includeChatHistory && (t == 'conversations' || t == 'messages')) {
+        snapshot[t] = const <Map<String, Object?>>[];
+        continue;
+      }
       if (!includeMediaThumbs && (t == 'trash' || t == 'activity')) {
         snapshot[t] = const <Map<String, Object?>>[];
         continue;
       }
-      final rows = await db.query(t);
+      List<Map<String, Object?>> rows;
+      try {
+        rows = await db.query(t);
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L2027', e, stackTrace: st);
+        snapshot[t] = const <Map<String, Object?>>[];
+        continue;
+      }
       final filteredRows = t == 'devices'
           ? rows.where((r) =>
               '${r['revoked_at'] ?? ''}'.trim().isEmpty &&
@@ -1604,10 +2258,14 @@ class CloudJoin {
               orgMap['org_icon_b64'] = compact;
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L2109', e, stackTrace: st);
+        }
       }
       snapshot['orgSettings'] = orgMap;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2112', e, stackTrace: st);
+    }
     return snapshot;
   }
 
@@ -1642,32 +2300,40 @@ class CloudJoin {
     final ws = await repo.activeWorkspaceId();
     final ourId = await ensureDeviceId(repo);
 
-    // (3.98.56) هوية إلزامية قبل أي كتابة: بلا توكن كان الطلب يُرسل عارياً
-    // فيرد RTDB بـ 401/403 ويظهر «ليس لديك الصلاحية» للمالك نفسه.
+    // هوية إلزامية قبل أي كتابة — تم الاستغناء عن _probeWorkspaceAccess الزائد
+    // الذي كان يضيف تأخيراً 10–20 ثانية قبل أول طلب فعلي.
     await _requireToken(action: 'إنشاء دعوة الانضمام');
-    // (3.98.56) فحص كتابة مبكر: يكشف قواعد RTDB غير المنشورة أو هوية غير
-    // عضوة قبل توليد الرمز، برسالة تشرح السبب الحقيقي بدل «راجع المدير».
-    await _probeWorkspaceAccess(url, ws);
 
-    // التحقق من المقاعد وتهيئة سجل المالك بالتوازي لتسريع التوليد
+    // تهيئة سجل المالك وترقية الاشتراك في الخلفية كي لا تحجب توليد الرمز أو
+    // تستهلك مهلة الانتظار عند رفض 401/403 على مسارات غير حرجة.
+    unawaited(
+      SubscriptionGuard.promoteToEnterprise(repo,
+              backendUrl: url, workspaceId: ws)
+          .catchError((_) {}),
+    );
+    unawaited(
+      registerCreatorIfAbsent(repo,
+              backendUrl: url, workspaceId: ws, deviceId: ourId)
+          .catchError((_) {}),
+    );
+    unawaited(
+      ensureOwnerMembership(repo, backendUrl: url, workspaceId: ws)
+          .catchError((_) {}),
+    );
+
+    // التحقق من توفر المقعد هو الفحص الإلزامي الوحيد قبل توليد الرمز (ويعمل بالتوازي داخلياً).
     try {
-      await Future.wait<void>([
-        _ensureSeatAvailable(repo,
-            backendUrl: url,
-            workspaceId: ws,
-            joiningDeviceId: '__new__'),
-        SubscriptionGuard.promoteToEnterprise(repo,
-                backendUrl: url, workspaceId: ws)
-            .catchError((_) {}),
-        registerCreatorIfAbsent(repo,
-                backendUrl: url, workspaceId: ws, deviceId: ourId)
-            .catchError((_) {}),
-        ensureOwnerMembership(repo, backendUrl: url, workspaceId: ws)
-            .catchError((_) {}),
-      ]);
+      await _ensureSeatAvailable(
+        repo,
+        backendUrl: url,
+        workspaceId: ws,
+        joiningDeviceId: '__new__',
+      );
     } on CloudJoinException {
       rethrow;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2178', e, stackTrace: st);
+    }
 
     final now = DateTime.now();
     final root = _root(url, ws);
@@ -1696,7 +2362,8 @@ class CloudJoin {
           }
         }
         if (!collision) break;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L2207', e, stackTrace: st);
         break;
       }
     }
@@ -1753,7 +2420,9 @@ class CloudJoin {
               timeout: const Duration(seconds: 15)),
         ]);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2264', e, stackTrace: st);
+    }
 
     return CloudInviteInfo(
       backendUrl: url,
@@ -1801,20 +2470,26 @@ class CloudJoin {
 
     final root = _root(url, workspaceId);
     final invite = tok.isNotEmpty ? await _getJson('$root/invites/$tok.json') : null;
+    Map<String, Object?>? approvedReqRec;
     bool isApprovedInCloud = preApproved;
-    if (!isApprovedInCloud) {
-      try {
-        final ourIdCheck = await ensureDeviceId(repo);
-        final reqRec = await _getJson(requestPath(url, workspaceId, ourIdCheck));
-        if (reqRec != null && '${reqRec['status'] ?? ''}' == 'approved') {
+    try {
+      final ourIdCheck = await ensureDeviceId(repo);
+      final reqRec = await _getJson(requestPath(url, workspaceId, ourIdCheck));
+      if (reqRec != null && '${reqRec['status'] ?? ''}' == 'approved') {
+        approvedReqRec = reqRec;
+        isApprovedInCloud = true;
+      } else if (!isApprovedInCloud) {
+        final rosRec = await _getJson(
+            '$root/roster/${Uri.encodeComponent(ourIdCheck)}.json');
+        if (rosRec != null &&
+            (rosRec['is_paired'] as int? ?? 0) == 1 &&
+            '${rosRec['revoked_at'] ?? ''}'.isEmpty &&
+            '${rosRec['expelled_at'] ?? ''}'.isEmpty) {
           isApprovedInCloud = true;
-        } else {
-          final rosRec = await _getJson('$root/roster/${Uri.encodeComponent(ourIdCheck)}.json');
-          if (rosRec != null && (rosRec['is_paired'] as int? ?? 0) == 1 && '${rosRec['revoked_at'] ?? ''}'.isEmpty && '${rosRec['expelled_at'] ?? ''}'.isEmpty) {
-            isApprovedInCloud = true;
-          }
         }
-      } catch (_) {}
+      }
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2330', e, stackTrace: st);
     }
 
     if (!isApprovedInCloud) {
@@ -1825,7 +2500,9 @@ class CloudJoin {
       if (_isInviteExpired(invite)) {
         try {
           await _delete('$root/invites/$tok.json');
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L2340', e, stackTrace: st);
+        }
         throw const CloudJoinException(
             'انتهت صلاحية رمز الدعوة — اطلب من المدير إنشاء دعوة جديدة.');
       }
@@ -1835,23 +2512,82 @@ class CloudJoin {
     var snapshotWatermarkMs = 0;
     var snapChecksum = '';
     Map<String, int>? snapCounts;
-    Map<String, Object?>? snapRec = await _getJson('$root/joinSnapshot.json');
-    // انتظار ذكي لضمان اكتمال اللقطة الذرية قبل تطبيق أي سطر
-    if (snapRec?['data'] is! Map && isApprovedInCloud) {
-      for (var retry = 0; retry < 8; retry++) {
-        await Future<void>.delayed(const Duration(milliseconds: 350));
-        snapRec = await _getJson('$root/joinSnapshot.json');
-        if (snapRec?['data'] is Map) break;
-      }
-      // تراجع تلقائي سلس إلى snapshot.json إن تأخرت أو حُذفت joinSnapshot.json
-      if (snapRec?['data'] is! Map) {
-        try {
-          snapRec = await _getJson('$root/snapshot.json');
-        } catch (_) {}
+    final hintedSource = '${approvedReqRec?['snapshotSource'] ?? ''}'.trim();
+    final candidateNodes = <String>[
+      if (hintedSource == 'joinSnapshot_gz' ||
+          hintedSource == 'snapshot_gz' ||
+          hintedSource == 'joinSnapshot' ||
+          hintedSource == 'snapshot')
+        hintedSource,
+      'joinSnapshot_gz',
+      'joinSnapshot',
+      'snapshot_gz',
+      'snapshot',
+    ];
+    final orderedNodes = <String>[];
+    for (final node in candidateNodes) {
+      if (!orderedNodes.contains(node)) orderedNodes.add(node);
+    }
+
+    Map<String, Object?>? snapRec;
+    for (final node in orderedNodes) {
+      try {
+        final candidate = await _getJson('$root/$node.json');
+        final extracted = await SnapshotApply.extractSnapshotDataAsync(candidate);
+        if (extracted != null) {
+          snapRec = candidate;
+          snap = extracted;
+          break;
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L2377', e, stackTrace: st);
       }
     }
-    if (snapRec?['data'] is Map) {
-      snap = Map<String, Object?>.from(snapRec!['data'] as Map);
+
+    // انتظار ذكي لضمان اكتمال اللقطة الذرية قبل تطبيق أي سطر
+    if (snap == null && isApprovedInCloud) {
+      final retryNodes = <String>[
+        if (hintedSource.isNotEmpty) hintedSource,
+        'joinSnapshot_gz',
+        'joinSnapshot',
+      ];
+      for (var retry = 0; retry < 8 && snap == null; retry++) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        for (final node in retryNodes.toSet()) {
+          try {
+            final candidate = await _getJson('$root/$node.json');
+            final extracted =
+                await SnapshotApply.extractSnapshotDataAsync(candidate);
+            if (extracted != null) {
+              snapRec = candidate;
+              snap = extracted;
+              break;
+            }
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L2399', e, stackTrace: st);
+          }
+        }
+      }
+      // تراجع تلقائي سلس إلى snapshot_gz.json ثم snapshot.json
+      if (snap == null) {
+        for (final node in const ['snapshot_gz', 'snapshot']) {
+          try {
+            final candidate = await _getJson('$root/$node.json');
+            final extracted =
+                await SnapshotApply.extractSnapshotDataAsync(candidate);
+            if (extracted != null) {
+              snapRec = candidate;
+              snap = extracted;
+              break;
+            }
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L2414', e, stackTrace: st);
+          }
+        }
+      }
+    }
+
+    if (snap != null && snapRec != null) {
       snapshotWatermarkMs = extractSnapshotWatermarkMs(snapRec);
       snapChecksum = '${snapRec['checksum'] ?? ''}'.trim();
       if (snapRec['counts'] is Map) {
@@ -1860,12 +2596,6 @@ class CloudJoin {
             if (e.value is num) '${e.key}': (e.value as num).toInt(),
         };
       }
-    } else if (snapRec != null &&
-        (snapRec['accounts'] != null ||
-            snapRec['items'] != null ||
-            snapRec['transactions'] != null)) {
-      snap = Map<String, Object?>.from(snapRec);
-      snapshotWatermarkMs = extractSnapshotWatermarkMs(snapRec);
     }
 
     if (isApprovedInCloud) {
@@ -1913,7 +2643,9 @@ class CloudJoin {
               }
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L2475', e, stackTrace: st);
+        }
       }
 
       if (snap == null) {
@@ -1943,7 +2675,9 @@ class CloudJoin {
       if (metaRec is Map) {
         snap['meta'] = metaRec;
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2505', e, stackTrace: st);
+    }
     // ضمان احتواء اللقطة دائماً على سجل المنشأة المستهدفة (workspaceId)
     {
       final snapNow = DateTime.now().toIso8601String();
@@ -2098,7 +2832,9 @@ class CloudJoin {
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2660', e, stackTrace: st);
+    }
 
     if (matchedExistingId != null &&
         matchedExistingId.isNotEmpty &&
@@ -2124,7 +2860,9 @@ class CloudJoin {
       await db.delete('settings',
           where: "key = 'creatorDeviceId' AND value = ?",
           whereArgs: [ourId]);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2686', e, stackTrace: st);
+    }
     // استبدال قاعدة بيانات العضو باللقطة الذرية النهائية وتثبيت مؤشر الاستئناف مباشرة
     await SnapshotApply.applySnapshot(
       () => repo.database,
@@ -2174,7 +2912,9 @@ class CloudJoin {
               orElse: () => UserRole.cashier);
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2736', e, stackTrace: st);
+    }
 
     final cloudPerms = '${oldRec?['user_permissions'] ?? ''}'.trim();
     final memberPermStr = cloudPerms.isNotEmpty
@@ -2227,8 +2967,11 @@ class CloudJoin {
         canDeleteTx: memberPermStr.contains('delete_tx'),
         canViewReports: memberPermStr.contains('view_reports'),
         canManageItems: memberPermStr.contains('manage_items') || memberPermStr.contains('items'),
+        sync: false,
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2791', e, stackTrace: st);
+    }
 
     if (ourRowAfter.isEmpty) {
       await db.insert(
@@ -2284,7 +3027,10 @@ class CloudJoin {
     await repo.setSetting('account.type', 'enterprise');
     await repo.setSetting('onboardingCompleted', '1');
     await repo.setSetting('has_completed_onboarding', '1');
-    await FirebaseAuthRest.persistActiveSession(repo);
+    await FirebaseAuthRest.persistActiveSession(
+      repo,
+      workspaceId: workspaceId,
+    );
     await db.delete('settings', where: "key IN ('account.email', 'email')");
     await db.insert(
         'sync_meta',
@@ -2313,7 +3059,9 @@ class CloudJoin {
       if (creator.isNotEmpty) {
         await repo.setSetting('creatorDeviceId', creator);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2879', e, stackTrace: st);
+    }
     if (cloudCode.trim().isNotEmpty) {
       await repo.setSetting('cloudCode', cloudCode.trim().toUpperCase());
     }
@@ -2331,7 +3079,9 @@ class CloudJoin {
       if (bRows.isNotEmpty) {
         existingBarrierMs = parseSyncMs(bRows.first['value']);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2897', e, stackTrace: st);
+    }
     await db.delete('sync_meta',
         where: "key LIKE 'last_synced_cursor%' OR key LIKE 'lastCloudTs:%' "
             "OR key LIKE 'lastRosterPush:%' OR key LIKE 'lastLanTs:%'");
@@ -2403,7 +3153,9 @@ class CloudJoin {
           whereArgs: [ourId],
         );
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2969', e, stackTrace: st);
+    }
 
     // سجّل جهازنا في السجل السحابي حتى يراه المدير ويعيّن له الصلاحيات،
     // وتأكد من مسح أي شاهدة طرد قديمة أو علم عزل محلي عند الانضمام المعتمد.
@@ -2423,7 +3175,9 @@ class CloudJoin {
           'deviceRevoked:$initialOurId',
         ],
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L2989', e, stackTrace: st);
+    }
     // (PR-5) فك حظر الطرد عند الانضمام المعتمد: تُمسح كل شواهد الطرد والحظر
     // السحابية — evictions و revoked_devices و ejected_devices — لكل من المعرّف
     // الحالي وأي معرّف أولي قبل التوحيد لمنع بقاء أي أثر طرد قديم.
@@ -2441,7 +3195,9 @@ class CloudJoin {
       ]) {
         try {
           await _delete('$root/$node/$encId.json');
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L3007', e, stackTrace: st);
+        }
       }
     }
     // (PR-5) طابع «آخر انضمام ناجح» محصّن ضد فروق التوقيت بين هاتف المدير وهاتف العضو:
@@ -2459,7 +3215,9 @@ class CloudJoin {
     ].reduce((a, b) => a > b ? a : b);
     try {
       await repo.setSetting('sync.joinedAtMs', '$effectiveJoinedAtMs');
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L3025', e, stackTrace: st);
+    }
     final encOurId = Uri.encodeComponent(ourId);
     final activeMemberUid = FirebaseAuthRest.currentUid.trim().isNotEmpty
         ? FirebaseAuthRest.currentUid.trim()
@@ -2484,7 +3242,9 @@ class CloudJoin {
         'joined_at_ms': effectiveJoinedAtMs,
         'last_seen': localJoinNowMs,
       });
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L3050', e, stackTrace: st);
+    }
     final own = await db.query('devices',
         where: 'id = ?', whereArgs: [ourId], limit: 1);
     if (own.isNotEmpty) {
@@ -2547,9 +3307,13 @@ class CloudJoin {
                 refreshOnReject: false,
               );
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L3113', e, stackTrace: st);
+          }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L3115', e, stackTrace: st);
+      }
     }
 
     // 🔒 تحديث فهرس الأجهزة السحابي فوراً: تسجيل هذا الجهاز كعضو في المساحة الجديدة
@@ -2557,25 +3321,33 @@ class CloudJoin {
     try {
       await DeviceRegistry.upsertBinding(repo,
           backendUrl: url, force: true);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L3123', e, stackTrace: st);
+    }
 
     // (PR-3+) حجز بادئة الجهاز في السحابة لمنع تصادم أرقام السندات والفواتير
     try {
       await reserveDevicePrefixInCloud(repo,
           backendUrl: url, workspaceId: workspaceId, deviceId: ourId);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L3129', e, stackTrace: st);
+    }
 
     // الدعوة تُستخدم مرة واحدة (حُذفت مبكراً؛ هذا حذف احتياطي idempotent).
     try {
       await _delete('$root/invites/$tok.json');
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L3134', e, stackTrace: st);
+    }
     // تأكيد أن اتصال قاعدة البيانات نشط ومفتوح بعد اكتمال استيراد نسخة المجموعة.
     try {
       final finalDb = await repo.database;
       if (!finalDb.isOpen && !repo.hasCustomDatabaseProvider) {
         await AppDatabase.instance.openForWorkspace(workspaceId);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L3141', e, stackTrace: st);
+    }
   }
 
   // ==================== سجل الأجهزة السحابي (roster) ====================
@@ -2584,7 +3356,146 @@ class CloudJoin {
   ///  - الدمج: أي سجل سحابي أحدث من المحلي (updated_at) يُطبَّق محلياً
   ///    (بلا مساس بأسرار المصادقة المحلية ولا بملكية جهازنا).
   ///  - الرفع: المدير يرفع سجلات كل الأجهزة التي تغيّرت، والعضو يرفع سجله فقط.
+  static final Map<String, Future<bool>> _syncRosterInFlight = {};
+  static final Set<String> _syncRosterRerun = {};
+
   static Future<bool> syncRoster(
+    Repo repo,
+    Database db, {
+    required String backendUrl,
+    required String workspaceId,
+  }) async {
+    final key = '${backendUrl.trim()}|${workspaceId.trim()}';
+    final existing = _syncRosterInFlight[key];
+    if (existing != null) {
+      _syncRosterRerun.add(key);
+      return existing;
+    }
+    Future<bool> run() async {
+      var changed = false;
+      do {
+        _syncRosterRerun.remove(key);
+        final c = await _syncRosterImpl(
+          repo,
+          db,
+          backendUrl: backendUrl,
+          workspaceId: workspaceId,
+        );
+        if (c) changed = true;
+      } while (_syncRosterRerun.contains(key));
+      return changed;
+    }
+    final fut = run();
+    _syncRosterInFlight[key] = fut;
+    try {
+      return await fut;
+    } finally {
+      if (identical(_syncRosterInFlight[key], fut)) {
+        _syncRosterInFlight.remove(key);
+      }
+      _syncRosterRerun.remove(key);
+    }
+  }
+
+  /// يعلّق (`status = 'parked'`) أي ورديات مفتوحة تعود لأجهزة مطرودة/موقوفة/مفصولة
+  /// أو يتيمة بلا جهاز، وكذلك يبقي أحدث وردية مفتوحة فقط لكل جهاز ويعلّق التكرارات الأقدم.
+  @visibleForTesting
+  static Future<int> parkOrphanedWorkShiftsForWorkspace(
+    Database db, {
+    required String workspaceId,
+    String ownerDeviceId = '',
+  }) async {
+    try {
+      final openShifts = await db.query(
+        'work_shifts',
+        where: "workspace_id = ? AND status = 'open'",
+        whereArgs: [workspaceId],
+        orderBy: 'opened_at DESC, id DESC',
+      );
+      if (openShifts.isEmpty) return 0;
+
+      final devRows = await db.query(
+        'devices',
+        columns: ['id', 'is_paired', 'revoked_at', 'expelled_at'],
+        where: 'workspace_id = ?',
+        whereArgs: [workspaceId],
+      );
+      final activeDevIds = <String>{};
+      final inactiveDevIds = <String>{};
+      for (final d in devRows) {
+        final did = '${d['id'] ?? ''}'.trim();
+        if (did.isEmpty) continue;
+        final isPaired = ((d['is_paired'] as num?)?.toInt() ?? 0) == 1;
+        final revoked = '${d['revoked_at'] ?? ''}'.trim().isNotEmpty;
+        final expelled = '${d['expelled_at'] ?? ''}'.trim().isNotEmpty;
+        if (isPaired && !revoked && !expelled) {
+          activeDevIds.add(did);
+        } else {
+          inactiveDevIds.add(did);
+        }
+      }
+
+      final nowIso = DateTime.now().toIso8601String();
+      final seenOpenByDev = <String>{};
+      var parked = 0;
+
+      for (final row in openShifts) {
+        final sid = (row['id'] as num?)?.toInt();
+        if (sid == null) continue;
+        final devId = '${row['device_id'] ?? ''}'.trim();
+        if (ownerDeviceId.isNotEmpty && devId == ownerDeviceId) {
+          // لا نعلّق وردية المالك نفسه إلا إذا كان هناك تكرار أقدم لنفس جهازه.
+          if (!seenOpenByDev.add(devId)) {
+            final curNotes = '${row['notes'] ?? ''}'.trim();
+            final note = curNotes.isEmpty
+                ? 'تعليق تلقائي: وردية مكررة أقدم'
+                : '$curNotes | تعليق تلقائي: وردية مكررة أقدم';
+            await db.update(
+              'work_shifts',
+              {'status': 'parked', 'notes': note, 'updated_at': nowIso},
+              where: 'id = ?',
+              whereArgs: [sid],
+            );
+            parked++;
+          }
+          continue;
+        }
+
+        String? reason;
+        if (devId.isEmpty) {
+          reason = 'تعليق تلقائي: وردية يتيمة بلا جهاز';
+        } else if (inactiveDevIds.contains(devId)) {
+          reason = 'تعليق تلقائي: جهاز غير نشط أو مطرود';
+        } else if (devRows.isNotEmpty && !activeDevIds.contains(devId)) {
+          reason = 'تعليق تلقائي: جهاز مستبدل أو خارج السجل';
+        } else if (!seenOpenByDev.add(devId)) {
+          reason = 'تعليق تلقائي: وردية مكررة أقدم';
+        }
+
+        if (reason != null) {
+          final curNotes = '${row['notes'] ?? ''}'.trim();
+          final nextNotes = curNotes.isEmpty ? reason : '$curNotes | $reason';
+          await db.update(
+            'work_shifts',
+            {'status': 'parked', 'notes': nextNotes, 'updated_at': nowIso},
+            where: 'id = ?',
+            whereArgs: [sid],
+          );
+          parked++;
+        }
+      }
+      return parked;
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError(
+        'cloud_join.parkOrphanedWorkShiftsForWorkspace',
+        e,
+        stackTrace: st,
+      );
+      return 0;
+    }
+  }
+
+  static Future<bool> _syncRosterImpl(
     Repo repo,
     Database db, {
     required String backendUrl,
@@ -2600,6 +3511,33 @@ class CloudJoin {
     final canManage = isOwner;
     var changed = false;
     final coOwnerIds = <String>{};
+
+    Future<bool> isAssignablePeerUserId(int candidateUid, String peerDevId) async {
+      try {
+        final uRows = await db.query(
+          'users',
+          columns: ['is_me', 'role'],
+          where: 'id = ?',
+          whereArgs: [candidateUid],
+          limit: 1,
+        );
+        if (uRows.isEmpty) return false;
+        final isMeRow = ((uRows.first['is_me'] as num?)?.toInt() ?? 0) == 1;
+        final uRole = '${uRows.first['role'] ?? ''}'.trim().toLowerCase();
+        if (isMeRow || uRole == 'admin' || uRole == 'owner') return false;
+        final shared = await db.query(
+          'devices',
+          columns: ['id'],
+          where: 'user_id = ? AND id <> ?',
+          whereArgs: [candidateUid, peerDevId],
+          limit: 1,
+        );
+        return shared.isEmpty;
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.isAssignablePeerUserId', e, stackTrace: st);
+        return false;
+      }
+    }
 
     Future<void> syncUserFromRoster(
       Map<String, Object?> r, {
@@ -2623,12 +3561,14 @@ class CloudJoin {
       if (!isOwner && role == UserRole.admin) return;
       final rawPerms = '${r['user_permissions'] ?? ''}'.trim();
       final permStr = rawPerms.isNotEmpty
-          ? rawPerms
-          : defaultPerms(role)
+          ? normalizePermCsv(rawPerms)
+          : normalizePermCsv(defaultPerms(role)
               .entries
               .where((e) => e.value)
               .map((e) => e.key)
-              .join(',');
+              .join(','));
+      final remRoleUpdMs = parseSyncMs(r['role_updated_at_ms']);
+      var roleAcceptedForUser = true;
       final devName = '${r['name'] ?? 'عضو'}'.trim();
       final upd = fallbackUpd.isNotEmpty
           ? fallbackUpd
@@ -2659,6 +3599,19 @@ class CloudJoin {
             },
             conflictAlgorithm: ConflictAlgorithm.ignore,
           );
+          if (peerDevId.isNotEmpty) {
+            await db.update(
+              'users',
+              {
+                'active': 0,
+                'deleted_at': upd,
+                'updated_at': upd,
+              },
+              where:
+                  "device_id = ? AND id != ? AND COALESCE(is_me, 0) = 0 AND active = 1 AND COALESCE(TRIM(deleted_at), '') = ''",
+              whereArgs: [peerDevId, uid],
+            );
+          }
           changed = true;
         } else if (!isOwner) {
           // المدير هو مصدر الحقيقة لتعيين الأدوار والصلاحيات، فلا نسمح لـ roster السحابي
@@ -2675,12 +3628,21 @@ class CloudJoin {
                       ? updMs >= curUpdMs
                       : upd.compareTo(curUpd) >= 0));
           final needsDeviceBind = peerDevId.isNotEmpty && curDevId.isEmpty;
-          final isIncomingRoleFresher =
-              curUpdMs == 0 || updMs == 0 || updMs >= curUpdMs;
+          final curPermsNorm = normalizePermCsv(existing.first['permissions']);
+          final isIncomingRoleFresher = curUpdMs == 0 ||
+              shouldAdoptRemoteRosterRole(
+                hasValidRemoteRole: roleCode.isNotEmpty,
+                remoteRoleUpdMs: remRoleUpdMs,
+                localUserUpdMs: curUpdMs,
+              );
+          roleAcceptedForUser = isIncomingRoleFresher;
           final roleOrPermsChanged = isIncomingRoleFresher &&
-              (curRole != role.code ||
-                  '${existing.first['permissions'] ?? ''}' != permStr);
+              (curRole != role.code || curPermsNorm != permStr);
           if (roleOrPermsChanged || shouldSyncName || needsDeviceBind) {
+            final nextUpdatedAt = roleOrPermsChanged && remRoleUpdMs > 0
+                ? DateTime.fromMillisecondsSinceEpoch(remRoleUpdMs)
+                    .toIso8601String()
+                : (curUpd.isNotEmpty ? curUpd : upd);
             final patch = <String, Object?>{
               if (isIncomingRoleFresher) 'role': role.code,
               if (isIncomingRoleFresher) 'permissions': permStr,
@@ -2688,7 +3650,7 @@ class CloudJoin {
               if (needsDeviceBind) 'device_id': peerDevId,
               'active': 1,
               'deleted_at': '',
-              'updated_at': (updMs >= curUpdMs || curUpd.isEmpty) ? upd : curUpd,
+              'updated_at': nextUpdatedAt,
             };
             if (isSelf) {
               await db.update('users', {'is_me': 0});
@@ -2697,6 +3659,20 @@ class CloudJoin {
             await db.update('users', patch,
                 where: 'id = ?', whereArgs: [uid]);
             changed = true;
+          }
+          if (peerDevId.isNotEmpty) {
+            final deact = await db.update(
+              'users',
+              {
+                'active': 0,
+                'deleted_at': upd,
+                'updated_at': upd,
+              },
+              where:
+                  "device_id = ? AND id != ? AND COALESCE(is_me, 0) = 0 AND active = 1 AND COALESCE(TRIM(deleted_at), '') = ''",
+              whereArgs: [peerDevId, uid],
+            );
+            if (deact > 0) changed = true;
           }
         } else if (isOwner && !isSelf) {
           // تقارب أجهزة المالك المتعددة (مثل البلس وv2): يعتمد التحديث الأحدث زمنياً دون كسر صلاحيات المالك.
@@ -2714,10 +3690,12 @@ class CloudJoin {
                       ? updMs >= curUpdMs
                       : upd.compareTo(curUpd) >= 0));
           final needsDeviceBind = peerDevId.isNotEmpty && curDevId.isEmpty;
-          final isStrictlyNewerRole = updMs > 0 &&
-              curUpdMs > 0 &&
-              updMs > curUpdMs &&
-              (curRole != role.code || curPerms != permStr);
+          final isStrictlyNewerRole = shouldAdoptRemoteRosterRole(
+                hasValidRemoteRole: roleCode.isNotEmpty,
+                remoteRoleUpdMs: remRoleUpdMs,
+                localUserUpdMs: curUpdMs,
+              ) &&
+              (curRole != role.code || normalizePermCsv(curPerms) != permStr);
           if (shouldSyncName || needsDeviceBind || isStrictlyNewerRole) {
             await db.update(
               'users',
@@ -2726,7 +3704,11 @@ class CloudJoin {
                 if (isStrictlyNewerRole) 'permissions': permStr,
                 if (shouldSyncName) 'name': devName,
                 if (needsDeviceBind) 'device_id': peerDevId,
-                'updated_at': (updMs >= curUpdMs || curUpd.isEmpty) ? upd : curUpd,
+                if (isStrictlyNewerRole || curUpd.isEmpty)
+                  'updated_at': isStrictlyNewerRole
+                      ? DateTime.fromMillisecondsSinceEpoch(remRoleUpdMs)
+                          .toIso8601String()
+                      : upd,
               },
               where: 'id = ? AND COALESCE(is_me, 0) = 0',
               whereArgs: [uid],
@@ -2734,23 +3716,33 @@ class CloudJoin {
             if (isStrictlyNewerRole) {
               final uEm = '${existing.first['email'] ?? ''}'.trim().toLowerCase();
               final effEm = uEm.isNotEmpty ? uEm : 'user_$uid@local';
+              final eff = deriveFromRolePerms(effEm, role.code, permStr);
               await repo.upsertUserPermission(
                 email: effEm,
-                role: role.code,
+                role: eff.role,
                 userId: uid,
-                canDiscount: permStr.contains('discount') ||
-                    permStr.contains('edit_tx') ||
-                    roleGrantsAdvanced(role),
-                canDeleteTx: permStr.contains('delete_tx'),
-                canViewReports: permStr.contains('view_reports'),
-                canManageItems: permStr.contains('manage_items') ||
-                    permStr.contains('items') ||
-                    permStr.contains('edit_tx') ||
-                    roleGrantsAdvanced(role),
+                canDiscount: eff.canDiscount || permStr.contains('edit_tx'),
+                canDeleteTx: eff.canDeleteTx,
+                canViewReports: eff.canViewReports,
+                canManageItems: eff.canManageItems || permStr.contains('edit_tx'),
                 sync: false,
               );
             }
             changed = true;
+          }
+          if (peerDevId.isNotEmpty) {
+            final deact = await db.update(
+              'users',
+              {
+                'active': 0,
+                'deleted_at': upd,
+                'updated_at': upd,
+              },
+              where:
+                  "device_id = ? AND id != ? AND COALESCE(is_me, 0) = 0 AND active = 1 AND COALESCE(TRIM(deleted_at), '') = ''",
+              whereArgs: [peerDevId, uid],
+            );
+            if (deact > 0) changed = true;
           }
         }
         if (isSelf && !isOwner) {
@@ -2760,27 +3752,33 @@ class CloudJoin {
             'updated_at': upd,
           }, where: 'id = ?', whereArgs: [ourId]);
 
-          final email = '${existing.isNotEmpty ? existing.first['email'] ?? '' : ''}'.trim().toLowerCase();
-          final effectiveEm = email.isNotEmpty ? email : 'user_$uid@local';
-          try {
-            await db.delete(
-              'user_permissions',
-              where: 'user_id = ? AND user_email != ?',
-              whereArgs: [uid, effectiveEm],
+          if (roleAcceptedForUser) {
+            final email = '${existing.isNotEmpty ? existing.first['email'] ?? '' : ''}'.trim().toLowerCase();
+            final effectiveEm = email.isNotEmpty ? email : 'user_$uid@local';
+            try {
+              await db.delete(
+                'user_permissions',
+                where: 'user_id = ? AND user_email != ?',
+                whereArgs: [uid, effectiveEm],
+              );
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('cloud_join.L3375', e, stackTrace: st);
+            }
+            await repo.upsertUserPermission(
+              email: effectiveEm,
+              role: role.code,
+              userId: uid,
+              canDiscount: permStr.contains('discount') || permStr.contains('edit_tx') || roleGrantsAdvanced(role),
+              canDeleteTx: permStr.contains('delete_tx'),
+              canViewReports: permStr.contains('view_reports'),
+              canManageItems: permStr.contains('manage_items') || permStr.contains('items') || permStr.contains('edit_tx') || roleGrantsAdvanced(role),
+              sync: false,
             );
-          } catch (_) {}
-          await repo.upsertUserPermission(
-            email: effectiveEm,
-            role: role.code,
-            userId: uid,
-            canDiscount: permStr.contains('discount') || permStr.contains('edit_tx') || roleGrantsAdvanced(role),
-            canDeleteTx: permStr.contains('delete_tx'),
-            canViewReports: permStr.contains('view_reports'),
-            canManageItems: permStr.contains('manage_items') || permStr.contains('items') || permStr.contains('edit_tx') || roleGrantsAdvanced(role),
-            sync: false,
-          );
+          }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L3387', e, stackTrace: st);
+      }
     }
 
     Future<Map<String, dynamic>?> fetchMergedCloudRoster() async {
@@ -2789,125 +3787,19 @@ class CloudJoin {
         _getJson('$root/devices.json').catchError((_) => null),
         _getJson('$root/members.json').catchError((_) => null),
       ]);
-      final rosterMap = results[0];
-      final devicesMap = results[1];
-      final membersMap = results[2];
-      if ((rosterMap == null || rosterMap.isEmpty) &&
-          (devicesMap == null || devicesMap.isEmpty)) {
-        return rosterMap;
-      }
-      final merged = <String, dynamic>{
-        if (rosterMap != null) ...rosterMap,
-      };
-      final memberByDev = <String, Map<String, dynamic>>{};
-      if (membersMap != null) {
-        for (final me in membersMap.entries) {
-          final mv = me.value;
-          if (mv is! Map) continue;
-          final mDev = '${mv['deviceId'] ?? mv['device_id'] ?? ''}'.trim();
-          if (mDev.isNotEmpty) {
-            memberByDev[mDev] = Map<String, dynamic>.from(mv);
-          }
-        }
-      }
-      if (devicesMap != null) {
-        for (final de in devicesMap.entries) {
-          final dv = de.value;
-          if (dv is! Map) continue;
-          final devId =
-              '${dv['device_id'] ?? dv['deviceId'] ?? dv['id'] ?? Uri.decodeComponent(de.key)}'
-                  .trim();
-          if (devId.isEmpty) continue;
-          final dMap = Map<String, dynamic>.from(dv);
-          final mInfo = memberByDev[devId];
-          final existingRaw = merged[devId] ?? merged[de.key];
-          if (existingRaw is Map) {
-            final ex = Map<String, dynamic>.from(existingRaw);
-            final exExpelled =
-                '${ex['revoked_at'] ?? ''}'.trim().isNotEmpty ||
-                    '${ex['expelled_at'] ?? ''}'.trim().isNotEmpty ||
-                    _isUnpairedValue(ex['is_paired']) ||
-                    '${ex['status'] ?? ''}' == 'expelled';
-            if (!exExpelled && mInfo != null) {
-              final mRole = normalizeRosterUserRoleCode(mInfo['role']);
-              if (normalizeRosterUserRoleCode(ex['user_role']).isEmpty &&
-                  mRole.isNotEmpty) {
-                ex['user_role'] = mRole;
-              }
-            }
-            merged[devId] = ex;
-            continue;
-          }
-          final remExp = '${dMap['revoked_at'] ?? ''}'.trim().isNotEmpty ||
-              '${dMap['expelled_at'] ?? ''}'.trim().isNotEmpty ||
-              _isUnpairedValue(dMap['is_paired']) ||
-              '${dMap['status'] ?? ''}' == 'expelled';
-          if (remExp) continue;
-          final resolvedName =
-              '${dMap['name'] ?? dMap['deviceName'] ?? dMap['device_name'] ?? mInfo?['name'] ?? 'جهاز عضو'}'
-                  .trim();
-          final rawMemberRole =
-              '${dMap['role'] ?? mInfo?['role'] ?? ''}'.trim().toLowerCase();
-          final isDevOwner = dMap['is_owner'] == 1 ||
-              dMap['is_owner'] == true ||
-              '${dMap['is_owner'] ?? 0}' == '1' ||
-              rawMemberRole == 'owner';
-          final normRoleStr = [
-            normalizeRosterUserRoleCode(dMap['user_role']),
-            normalizeRosterUserRoleCode(mInfo?['role']),
-            normalizeRosterUserRoleCode(dMap['role']),
-          ].firstWhere(
-            (s) => s.isNotEmpty,
-            orElse: () => isDevOwner ? 'admin' : '',
-          );
-          merged[devId] = <String, Object?>{
-            'id': devId,
-            'device_id': devId,
-            'name': resolvedName.isEmpty ? 'جهاز عضو' : resolvedName,
-            'is_paired': 1,
-            'is_owner': isDevOwner ? 1 : 0,
-            if (isDevOwner) 'role': 'owner',
-            if (normRoleStr.isNotEmpty) 'user_role': normRoleStr,
-            if ('${dMap['email'] ?? ''}'.trim().isNotEmpty)
-              'email': dMap['email'],
-            if ('${dMap['owner_email'] ?? ''}'.trim().isNotEmpty)
-              'owner_email': dMap['owner_email'],
-            if ('${dMap['owner_uid'] ?? ''}'.trim().isNotEmpty)
-              'owner_uid': dMap['owner_uid'],
-            if ('${dMap['phone'] ?? ''}'.trim().isNotEmpty)
-              'phone': dMap['phone'],
-            if (dMap['user_id'] != null) 'user_id': dMap['user_id'],
-            if ('${dMap['user_permissions'] ?? ''}'.trim().isNotEmpty)
-              'user_permissions': dMap['user_permissions'],
-            'revoked_at': '',
-            'expelled_at': '',
-            if (dMap['last_seen'] != null) 'last_seen': dMap['last_seen'],
-            if (dMap['last_seen_at'] != null || dMap['lastSeenAt'] != null)
-              'last_seen_at': dMap['last_seen_at'] ?? dMap['lastSeenAt'],
-            if (dMap['last_synced_time'] != null)
-              'last_synced_time': dMap['last_synced_time'],
-            if (dMap['last_sync_at'] != null)
-              'last_sync_at': dMap['last_sync_at'],
-            'created_at': dMap['created_at'] ??
-                dMap['linked_at'] ??
-                dMap['linkedAt'] ??
-                DateTime.now().toIso8601String(),
-            'updated_at': dMap['updated_at'] ??
-                dMap['last_seen_at'] ??
-                dMap['lastSeenAt'] ??
-                dMap['linked_at'] ??
-                DateTime.now().toIso8601String(),
-          };
-        }
-      }
-      return merged;
+      return mergeCloudRosterMaps(
+        rosterMap: results[0],
+        devicesMap: results[1],
+        membersMap: results[2],
+      );
     }
 
     // 1) الدمج من السحابة (/roster + /devices + /members لضمان ظهور كافة الأجهزة المعتمدة حتى بعد مسح البيانات).
     Map<String, dynamic>? remote;
     try {
       remote = await fetchMergedCloudRoster();
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L3407', e, stackTrace: st);
       remote = null;
     }
     if (remote != null && remote.isNotEmpty) {
@@ -3012,7 +3904,9 @@ class CloudJoin {
               selfRenameAtMs =
                   int.tryParse('${rrRows.first['value'] ?? ''}'.trim()) ?? 0;
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L3512', e, stackTrace: st);
+          }
           final effLocalMs =
               localUpdMs > selfRenameAtMs ? localUpdMs : selfRenameAtMs;
           if (!(!isOwner && remoteRevokedOrExpelled) &&
@@ -3076,7 +3970,9 @@ class CloudJoin {
               );
               hadSelfRevokedFlag =
                   srRows.isNotEmpty && '${srRows.first['value'] ?? ''}' == '1';
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('cloud_join.L3576', e, stackTrace: st);
+            }
           }
           final reinstatedAtStr = '${r['reinstated_at'] ?? ''}'.trim();
           final reinstatedMs = parseSyncMs(reinstatedAtStr);
@@ -3109,14 +4005,18 @@ class CloudJoin {
               );
             }
             changed = true;
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L3609', e, stackTrace: st);
+          }
           if (needsCleanSlateReentry) {
             try {
               await repo.wipeLocalAndImportCloudSnapshot();
               if (reinstatedAtStr.isNotEmpty) {
                 await repo.setSetting('sync.lastReinstatedAt', reinstatedAtStr);
               }
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('cloud_join.L3616', e, stackTrace: st);
+            }
           }
           continue;
         }
@@ -3196,7 +4096,17 @@ class CloudJoin {
           row['id'] = id;
           row['workspace_id'] = localWs;
           // نحافظ محلياً على صف is_owner = 1 لجهازنا المالك فقط (قاعدة EMAIL-03) بينما يُحفظ coOwnerDeviceIds في sync_meta
-          if (isOwner) row['is_owner'] = 0;
+          if (isOwner) {
+            row['is_owner'] = 0;
+            final rawInsUid = row['user_id'];
+            final insUid = rawInsUid is int
+                ? rawInsUid
+                : int.tryParse('${rawInsUid ?? ''}');
+            if (insUid != null &&
+                !(await isAssignablePeerUserId(insUid, id))) {
+              row.remove('user_id');
+            }
+          }
           row['is_paired'] = remoteExpelled ? 0 : 1;
           row['revoked_at'] = '${r['revoked_at'] ?? ''}';
           row['expelled_at'] = '${r['expelled_at'] ?? ''}';
@@ -3211,7 +4121,9 @@ class CloudJoin {
                 conflictAlgorithm: ConflictAlgorithm.ignore);
             changed = true;
             sawNewPeer = true;
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L3711', e, stackTrace: st);
+          }
         } else {
           final localUpd = '${local['updated_at'] ?? ''}';
           final localSyncMs = parseSyncMs(local['last_sync_at']);
@@ -3226,10 +4138,21 @@ class CloudJoin {
           if (isOwner && localActive && remoteExpelled && !isolatedBySelf) {
             continue;
           }
+          final remoteAppVer = extractDeviceAppVersion(r);
+          final localAppVer = '${local['app_version'] ?? ''}'.trim();
+          final remotePlat = extractDevicePlatform(r);
+          final localPlat = '${local['platform'] ?? ''}'.trim();
+          final appVerChanged =
+              remoteAppVer.isNotEmpty && remoteAppVer != localAppVer;
+          final platformChanged =
+              remotePlat.isNotEmpty && remotePlat != localPlat;
           if (remoteUpd.compareTo(localUpd) <= 0) {
             // حتى لو لم يتغير updated_at، نلتقط تقدم مؤشر المزامنة (last_synced_time)
-            // وآخر ظهور للعضو من عقدة /roster محلياً دون أي طلبات إضافية.
-            if (remoteSyncMs > localSyncMs || remoteSeenMs > localSeenMs) {
+            // وآخر ظهور للعضو وإصدار التطبيق والمنصة محلياً دون أي طلبات إضافية.
+            if (remoteSyncMs > localSyncMs ||
+                remoteSeenMs > localSeenMs ||
+                appVerChanged ||
+                platformChanged) {
               final cursorPatch = <String, Object?>{};
               if (remoteSyncMs > localSyncMs) {
                 cursorPatch['last_sync_at'] =
@@ -3241,12 +4164,20 @@ class CloudJoin {
                     DateTime.fromMillisecondsSinceEpoch(remoteSeenMs)
                         .toIso8601String();
               }
+              if (appVerChanged) {
+                cursorPatch['app_version'] = remoteAppVer;
+              }
+              if (platformChanged) {
+                cursorPatch['platform'] = remotePlat;
+              }
               if (cursorPatch.isNotEmpty) {
                 try {
                   await db.update('devices', cursorPatch,
                       where: 'id = ?', whereArgs: [id]);
                   changed = true;
-                } catch (_) {}
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('cloud_join.L3763', e, stackTrace: st);
+                }
               }
             }
             continue;
@@ -3274,8 +4205,30 @@ class CloudJoin {
           row.remove('created_at');
           // لا نلمس سرّ المصادقة المحلي (قد يكون تعلّمه عبر اقتران سابق).
           row.remove('auth_secret');
+          if (remoteAppVer.isNotEmpty) {
+            row['app_version'] = remoteAppVer;
+          } else if (localAppVer.isNotEmpty) {
+            row.remove('app_version');
+          }
+          if (remotePlat.isNotEmpty) {
+            row['platform'] = remotePlat;
+          } else if (localPlat.isNotEmpty) {
+            row.remove('platform');
+          }
           row['workspace_id'] = localWs;
-          if (isOwner) row['is_owner'] = 0;
+          if (isOwner) {
+            row['is_owner'] = 0;
+            if (row.containsKey('user_id') && row['user_id'] != null) {
+              final rawPeerUid = row['user_id'];
+              final peerUid = rawPeerUid is int
+                  ? rawPeerUid
+                  : int.tryParse('${rawPeerUid ?? ''}');
+              if (peerUid == null ||
+                  !(await isAssignablePeerUserId(peerUid, id))) {
+                row.remove('user_id');
+              }
+            }
+          }
           row['revoked_at'] = '${r['revoked_at'] ?? ''}';
           row['expelled_at'] = '${r['expelled_at'] ?? ''}';
           try {
@@ -3291,9 +4244,13 @@ class CloudJoin {
             if (nowExpelled && !wasExpelled) {
               try {
                 await repo.purgePeerChat(id);
-              } catch (_) {}
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('cloud_join.L3818', e, stackTrace: st);
+              }
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L3820', e, stackTrace: st);
+          }
         }
       }
       // حفظ قائمة أجهزة المالك الشريكة المعتمدة ليقبلها SovereignAuthorityGuard
@@ -3304,7 +4261,9 @@ class CloudJoin {
           {'key': 'coOwnerDeviceIds', 'value': sortedCo.join(',')},
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L3831', e, stackTrace: st);
+      }
       // مدير مستقل انضم إليه أول عضو عن بُعد → المساحة أصبحت مُدارة.
       if (isOwner && sawNewPeer) {
         final mode = await repo.workspaceMode();
@@ -3312,6 +4271,16 @@ class CloudJoin {
           await db.insert(
               'sync_meta', {'key': 'workspaceMode', 'value': 'host'},
               conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+      }
+      if (isOwner) {
+        final parked = await parkOrphanedWorkShiftsForWorkspace(
+          db,
+          workspaceId: localWs,
+          ownerDeviceId: ourId,
+        );
+        if (parked > 0) {
+          changed = true;
         }
       }
     }
@@ -3380,7 +4349,9 @@ class CloudJoin {
                 ]);
                 directRoster = checks[0];
                 directDevice = checks[1];
-              } catch (_) {}
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('cloud_join.L3907', e, stackTrace: st);
+              }
               if (directRoster == null && directDevice == null) {
                 final nowMs = DateTime.now().millisecondsSinceEpoch;
                 final withinJoinGrace = effJoinedAtMs > 0 &&
@@ -3390,35 +4361,70 @@ class CloudJoin {
                   try {
                     evDirect = await _getJson(
                         '$root/evictions/${Uri.encodeComponent(devIdStr)}.json');
-                  } catch (_) {}
+                  } catch (e, st) {
+                    DiagnosticLogger.instance.recordError('cloud_join.L3917', e, stackTrace: st);
+                  }
+                  Map<String, dynamic>? jrDirect;
+                  try {
+                    jrDirect = await _getJson(
+                        requestPath(backendUrl, workspaceId, devIdStr));
+                  } catch (e, st) {
+                    DiagnosticLogger.instance.recordError('cloud_join.L3922', e, stackTrace: st);
+                  }
+                  final leaveApproved = jrDirect != null &&
+                      '${jrDirect['status'] ?? ''}' == 'approved' &&
+                      '${jrDirect['kind'] ?? ''}' == 'leave';
                   final evDirectMs =
                       evDirect == null ? 0 : extractEvictionTimeMs(evDirect);
-                  final hasFreshEviction = evDirect != null &&
-                      (effJoinedAtMs == 0 ||
-                          evDirectMs == 0 ||
-                          evDirectMs > effJoinedAtMs + 5000);
-                  final nowIso = DateTime.now().toIso8601String();
-                  try {
-                    await db.update(
-                      'devices',
-                      {
-                        'is_paired': 0,
-                        'revoked_at': nowIso,
-                        if (hasFreshEviction) 'expelled_at': nowIso,
-                        'updated_at': nowIso,
-                      },
-                      where: 'id = ?',
-                      whereArgs: [devIdStr],
-                    );
-                    if (hasFreshEviction) {
+                  final hasFreshEviction = leaveApproved ||
+                      (evDirect != null &&
+                          (effJoinedAtMs == 0 ||
+                              evDirectMs == 0 ||
+                              evDirectMs > effJoinedAtMs + 5000));
+                  if (hasFreshEviction) {
+                    final nowIso = DateTime.now().toIso8601String();
+                    try {
+                      await db.update(
+                        'devices',
+                        {
+                          'is_paired': 0,
+                          'revoked_at': nowIso,
+                          'expelled_at': nowIso,
+                          'updated_at': nowIso,
+                        },
+                        where: 'id = ?',
+                        whereArgs: [devIdStr],
+                      );
                       await db.insert(
                         'sync_meta',
                         {'key': 'selfRevoked', 'value': '1'},
                         conflictAlgorithm: ConflictAlgorithm.replace,
                       );
+                      changed = true;
+                    } catch (e, st) {
+                      DiagnosticLogger.instance.recordError('cloud_join.L3953', e, stackTrace: st);
                     }
+                    continue;
+                  }
+                  // غياب السجل مؤقتاً دون شاهدة طرد أو موافقة مغادرة:
+                  // نوقف المزامنة احترازياً (revoked_at فقط) دون وسم طرد نهائي أو selfRevoked،
+                  // فتبقى البيانات المحلية كاملة وتُستأنف المزامنة فور عودة السجل (MLOG-01 + EVICT-C1).
+                  final pauseIso = DateTime.now().toIso8601String();
+                  try {
+                    await db.update(
+                      'devices',
+                      {
+                        'is_paired': 0,
+                        'revoked_at': pauseIso,
+                        'updated_at': pauseIso,
+                      },
+                      where: 'id = ?',
+                      whereArgs: [devIdStr],
+                    );
                     changed = true;
-                  } catch (_) {}
+                  } catch (e, st) {
+                    DiagnosticLogger.instance.recordError('cloud_join.L3972', e, stackTrace: st);
+                  }
                   continue;
                 }
               }
@@ -3455,7 +4461,9 @@ class CloudJoin {
                 await _delete('$root/evictions/$encDev.json');
                 await _delete('$root/revoked_devices/$encDev.json');
                 await _delete('$root/ejected_devices/$encDev.json');
-              } catch (_) {}
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('cloud_join.L4009', e, stackTrace: st);
+              }
             } else {
               final nowIso = DateTime.now().toIso8601String();
               try {
@@ -3476,7 +4484,9 @@ class CloudJoin {
                   conflictAlgorithm: ConflictAlgorithm.replace,
                 );
                 changed = true;
-              } catch (_) {}
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('cloud_join.L4030', e, stackTrace: st);
+              }
               continue;
             }
           }
@@ -3501,25 +4511,35 @@ class CloudJoin {
         final updMs = parseSyncMs(upd);
         final lastPushMs = parseSyncMs(lastPush);
         final localUserUpdMs = parseSyncMs(d['user_updated_at'] ?? d['updated_at']);
-        final remoteUserUpdMs =
-            remoteEntry is Map ? parseSyncMs(remoteEntry['updated_at']) : 0;
+        // فصل طابع تعديل الدور (role_updated_at_ms) عن طابع نبضة الجهاز (updated_at):
+        // المدير هو مصدر الحقيقة الوحيد لأدوار الأعضاء؛ لا يجوز لنبضة عضو أن تُعيد دوره القديم.
+        final remoteRoleUpdMs = remoteEntry is Map
+            ? parseSyncMs(remoteEntry['role_updated_at_ms'])
+            : 0;
         final remoteHasFresherUserRole = remoteEntry is Map &&
-            normalizeRosterUserRoleCode(remoteEntry['user_role']).isNotEmpty &&
-            remoteUserUpdMs > 0 &&
-            localUserUpdMs > 0 &&
-            remoteUserUpdMs > localUserUpdMs;
+            shouldAdoptRemoteRosterRole(
+              hasValidRemoteRole:
+                  normalizeRosterUserRoleCode(remoteEntry['user_role'])
+                      .isNotEmpty,
+              remoteRoleUpdMs: remoteRoleUpdMs,
+              localUserUpdMs: localUserUpdMs,
+            );
         final roleOrPermsMismatch = remoteEntry is Map &&
             !remoteHasFresherUserRole &&
-            ('${remoteEntry['user_role'] ?? ''}' != '${d['user_role'] ?? ''}' ||
-                '${remoteEntry['user_permissions'] ?? ''}' !=
-                    '${d['user_permissions'] ?? ''}');
+            (normalizeRosterUserRoleCode(remoteEntry['user_role']) !=
+                    normalizeRosterUserRoleCode(d['user_role']) ||
+                normalizePermCsv(remoteEntry['user_permissions']) !=
+                    normalizePermCsv(d['user_permissions']));
+        final userIdMismatch = remoteEntry is Map &&
+            !remoteHasFresherUserRole &&
+            '${remoteEntry['user_id'] ?? ''}' != '${d['user_id'] ?? ''}';
         final missingOrRevokedInCloud = remote == null ||
             remoteEntry is! Map ||
             '${remoteEntry['revoked_at'] ?? ''}'.isNotEmpty ||
             '${remoteEntry['expelled_at'] ?? ''}'.isNotEmpty ||
             _isUnpairedValue(remoteEntry['is_paired']) ||
             roleOrPermsMismatch ||
-            '${remoteEntry['user_id'] ?? ''}' != '${d['user_id'] ?? ''}' ||
+            userIdMismatch ||
             staleCloudOwnerFlag ||
             staleCloudName ||
             syncCursorAdvanced;
@@ -3549,22 +4569,127 @@ class CloudJoin {
             );
             if (uRows.isNotEmpty) {
               final u = uRows.first;
-              map['user_id'] = assignedUid;
+              final roleFields = resolveRosterPushRoleFields(
+                remoteHasFresherUserRole: remoteHasFresherUserRole,
+                remoteEntry: remoteEntry is Map ? remoteEntry : null,
+                localRole: u['role'],
+                localPermissions: u['permissions'],
+                localUserUpdMs: localUserUpdMs,
+                canManage: canManage,
+                localUserId: assignedUid,
+              );
+              map.addAll(roleFields);
               if (remoteHasFresherUserRole) {
-                map['user_role'] = remoteEntry['user_role'];
-                if (remoteEntry['user_permissions'] != null) {
-                  map['user_permissions'] = remoteEntry['user_permissions'];
+                final adoptedMap = Map<String, Object?>.from(remoteEntry);
+                await syncUserFromRoster(
+                  adoptedMap,
+                  isSelf: devIdStr == ourId,
+                  localWs: workspaceId,
+                  fallbackUpd: '${adoptedMap['updated_at'] ?? upd}',
+                  rosterDeviceId: devIdStr,
+                );
+                if (canManage && devIdStr != ourId) {
+                  final rawRemUid = adoptedMap['user_id'];
+                  final remUid = rawRemUid is int
+                      ? rawRemUid
+                      : int.tryParse('${rawRemUid ?? ''}');
+                  if (remUid != null &&
+                      '$remUid' != '$assignedUid' &&
+                      await isAssignablePeerUserId(remUid, devIdStr)) {
+                    await db.update(
+                      'devices',
+                      {
+                        'user_id': remUid,
+                        'updated_at': DateTime.now().toIso8601String(),
+                      },
+                      where: 'id = ?',
+                      whereArgs: [devIdStr],
+                    );
+                    changed = true;
+                  }
                 }
-              } else {
-                map['user_role'] = u['role'];
-                map['user_permissions'] = u['permissions'];
               }
               final uName = '${u['name'] ?? ''}'.trim();
               if (uName.isNotEmpty) {
                 map['name'] = uName;
               }
+            } else if (remoteHasFresherUserRole) {
+              final adoptedMap = Map<String, Object?>.from(remoteEntry);
+              for (final k in const [
+                'user_id',
+                'user_role',
+                'user_permissions',
+                'role_updated_at_ms',
+              ]) {
+                if (adoptedMap[k] != null) map[k] = adoptedMap[k];
+              }
+              if (canManage && devIdStr != ourId) {
+                await syncUserFromRoster(
+                  adoptedMap,
+                  isSelf: false,
+                  localWs: workspaceId,
+                  fallbackUpd: '${adoptedMap['updated_at'] ?? upd}',
+                  rosterDeviceId: devIdStr,
+                );
+                final rawRemUid = adoptedMap['user_id'];
+                final remUid = rawRemUid is int
+                    ? rawRemUid
+                    : int.tryParse('${rawRemUid ?? ''}');
+                if (remUid != null &&
+                    '$remUid' != '$assignedUid' &&
+                    await isAssignablePeerUserId(remUid, devIdStr)) {
+                  await db.update(
+                    'devices',
+                    {
+                      'user_id': remUid,
+                      'updated_at': DateTime.now().toIso8601String(),
+                    },
+                    where: 'id = ?',
+                    whereArgs: [devIdStr],
+                  );
+                  changed = true;
+                }
+              }
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L4126', e, stackTrace: st);
+          }
+        } else if (remoteHasFresherUserRole) {
+          final adoptedMap = Map<String, Object?>.from(remoteEntry);
+          for (final k in const [
+            'user_id',
+            'user_role',
+            'user_permissions',
+            'role_updated_at_ms',
+          ]) {
+            if (adoptedMap[k] != null) map[k] = adoptedMap[k];
+          }
+          if (canManage && devIdStr != ourId) {
+            await syncUserFromRoster(
+              adoptedMap,
+              isSelf: false,
+              localWs: workspaceId,
+              fallbackUpd: '${adoptedMap['updated_at'] ?? upd}',
+              rosterDeviceId: devIdStr,
+            );
+            final rawRemUid = adoptedMap['user_id'];
+            final remUid = rawRemUid is int
+                ? rawRemUid
+                : int.tryParse('${rawRemUid ?? ''}');
+            if (remUid != null &&
+                await isAssignablePeerUserId(remUid, devIdStr)) {
+              await db.update(
+                'devices',
+                {
+                  'user_id': remUid,
+                  'updated_at': DateTime.now().toIso8601String(),
+                },
+                where: 'id = ?',
+                whereArgs: [devIdStr],
+              );
+              changed = true;
+            }
+          }
         }
         if (remoteEntry is Map) {
           // الحفاظ على بصمة وهوية ومعلومات الاعتماد السحابية للعضو حتى لا تمحوها دورة syncRoster التالية
@@ -3574,6 +4699,8 @@ class CloudJoin {
             'revoked',
             'joined_at_ms',
             'approved_at_ms',
+            'reinstated_at',
+            'role_updated_at_ms',
             'fingerprint',
             'hw_fingerprint',
           ]) {
@@ -3593,6 +4720,9 @@ class CloudJoin {
           }
           if ('${remoteEntry['user_permissions'] ?? ''}'.trim().isNotEmpty) {
             map['user_permissions'] = remoteEntry['user_permissions'];
+          }
+          if (remoteEntry['role_updated_at_ms'] != null) {
+            map['role_updated_at_ms'] = remoteEntry['role_updated_at_ms'];
           }
           if (remoteEntry['is_paired'] != null) map['is_paired'] = remoteEntry['is_paired'];
         }
@@ -3637,11 +4767,12 @@ class CloudJoin {
                   '${remVal['role'] ?? ''}' == 'owner';
               if (remClaimsOwner) continue;
               final remUid = '${remVal['uid'] ?? ''}'.trim();
-              if (myUserUid.isNotEmpty &&
+              final strictSameUid = myUserUid.isNotEmpty &&
                   !myUserUid.startsWith('email:') &&
                   remUid.isNotEmpty &&
                   !remUid.startsWith('email:') &&
-                  remUid != myUserUid) {
+                  remUid == myUserUid;
+              if (!strictSameUid) {
                 continue;
               }
               final remEmail =
@@ -3667,7 +4798,9 @@ class CloudJoin {
                       '$root/roster/${Uri.encodeComponent(remId)}.json');
                   await _delete(
                       '$root/devices/${Uri.encodeComponent(remId)}.json');
-                } catch (_) {}
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('cloud_join.L4235', e, stackTrace: st);
+                }
               }
             }
           }
@@ -3687,7 +4820,13 @@ class CloudJoin {
         await db.insert('sync_meta', {'key': metaKey, 'value': maxUpd},
             conflictAlgorithm: ConflictAlgorithm.replace);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4255', e, stackTrace: st);
+      SyncDiagnostics.instance.recordPushError(
+        e,
+        context: 'cloud_join.syncRoster',
+      );
+    }
 
     return changed;
   }
@@ -3729,7 +4868,9 @@ class CloudJoin {
           return ws;
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4297', e, stackTrace: st);
+    }
     // لم توجد في الفهرس (مدير على إصدار ≤ 3.62 أنشأ دعوة بلا فهرس) —
     // المسح القديم يبقى شبكة أمان مؤقتة إلى حين انتشار 3.63.
     if (!legacyInviteScanFallback) return null;
@@ -3760,7 +4901,8 @@ class CloudJoin {
             return ws;
           }
         }
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4328', e, stackTrace: st);
         // مساحة معطوبة/محظورة قراءةً — تُتجاوز.
       }
     }
@@ -3835,7 +4977,9 @@ class CloudJoin {
             return (workspaceId: ws, token: input, invite: inv);
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4403', e, stackTrace: st);
+      }
     }
     return null;
   }
@@ -3977,7 +5121,9 @@ class CloudJoin {
           matchedToken = scanned.token;
           invite = scanned.invite;
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4545', e, stackTrace: st);
+      }
     }
 
     if (invite == null || matchedToken == null) {
@@ -4011,7 +5157,9 @@ class CloudJoin {
           pin: '${invite['pin'] ?? ''}',
           token: matchedToken,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4579', e, stackTrace: st);
+      }
       throw const CloudJoinException(
         'انتهت صلاحية رمز الاقتران — اطلب من المدير رمزاً جديداً.',
       );
@@ -4074,7 +5222,9 @@ class CloudJoin {
             {'key': 'workspaceMode', 'value': 'standalone'},
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L4642', e, stackTrace: st);
+        }
       }
     }
 
@@ -4120,7 +5270,9 @@ class CloudJoin {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4688', e, stackTrace: st);
+      }
     }
 
     // ══ (F9-2: منع العضو المطرود من مسح شاهدة الطرد السحابية بنفسه) ══
@@ -4134,7 +5286,9 @@ class CloudJoin {
         where: 'id = ?',
         whereArgs: [ourId],
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4702', e, stackTrace: st);
+    }
 
     // ══ (عزل الجهاز تلقائياً من المؤسسة السابقة عند إعادة التثبيت والانضمام لمؤسسة أخرى) ══
     try {
@@ -4170,12 +5324,41 @@ class CloudJoin {
         }
         await _delete(requestPath(url, oldWs, oldDevId));
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4738', e, stackTrace: st);
+    }
     // (المرحلة 2) هوية الجهاز المنضم (auth.uid) تُسجَّل داخل الطلب ليضيفها
     // المدير إلى /members بالدور الذي يختاره لحظة الموافقة.
-    await FirebaseAuthRest.cloudIdToken();
-    final joinerUid = FirebaseAuthRest.currentUid;
-    await _putJson(requestPath(url, targetWs, ourId), {
+    var joinToken = '';
+    try {
+      joinToken = (await FirebaseAuthRest.cloudIdToken())?.trim() ?? '';
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4744', e, stackTrace: st);
+    }
+    var joinerUid = FirebaseAuthRest.currentUid.trim();
+    if (joinToken.isEmpty || joinerUid.isEmpty) {
+      try {
+        final refreshed =
+            (await FirebaseAuthRest.forceRefreshToken())?.trim() ?? '';
+        if (refreshed.isNotEmpty) {
+          joinToken = refreshed;
+        } else if (joinToken.isEmpty) {
+          joinToken = (await FirebaseAuthRest.cloudIdToken())?.trim() ?? '';
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4755', e, stackTrace: st);
+      }
+      joinerUid = FirebaseAuthRest.currentUid.trim();
+    }
+    if (joinToken.isEmpty || joinerUid.isEmpty) {
+      throw const CloudJoinException(
+        'تعذّر التحقق من هوية الجهاز السحابية (فشل إصدار التوكن أو معرّف الهوية). '
+        'تحقق من اتصال الإنترنت ثم أعد المحاولة.',
+      );
+    }
+
+    var reqKey = ourId;
+    final reqPayload = <String, Object?>{
       'deviceId': ourId,
       'deviceName': deviceName.trim(),
       'kind': 'join',
@@ -4184,13 +5367,48 @@ class CloudJoin {
       'platform': Platform.operatingSystem,
       'token': matchedToken,
       'uid': joinerUid,
+      'snap_encoding': SnapshotApply.kGzipEncoding,
       'status': 'pending',
       'requestedAt': DateTime.now().toIso8601String(),
-    }, timeout: const Duration(seconds: 20));
-    // حفظ سياق الانتظار محلياً لاستئناف الاستطلاع بعد إعادة التشغيل.
+    };
+    try {
+      await _putJson(
+        requestPath(url, targetWs, reqKey),
+        reqPayload,
+        timeout: const Duration(seconds: 20),
+        overrideToken: joinToken,
+      );
+    } on CloudJoinException catch (e) {
+      final msgLower = e.message.toLowerCase();
+      final isAuthOrRuleDenial = e.message.contains('HTTP 401') ||
+          e.message.contains('HTTP 403') ||
+          msgLower.contains('permission denied');
+      if (!isAuthOrRuleDenial) rethrow;
+      // عند إعادة التثبيت قد يوجد طلب سابق في joinRequests/\$ourId بهوية uid
+      // مختلفة فتمنع قواعد RTDB الكتابة فوقه (401 Permission denied). نُعيد
+      // الإرسال بمفتاح فريد جديد مع الحفاظ على 'deviceId': ourId الأصلي كي
+      // لا يزداد عداد الأجهزة في المنشأة.
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      reqKey = '${ourId}_r$ts';
+      final retryUid = FirebaseAuthRest.currentUid.trim();
+      final effectiveUid = retryUid.isNotEmpty ? retryUid : joinerUid;
+      final retryToken = (FirebaseAuthRest.cachedIdToken ?? joinToken).trim();
+      await _putJson(
+        requestPath(url, targetWs, reqKey),
+        <String, Object?>{
+          ...reqPayload,
+          'reqKey': reqKey,
+          'uid': effectiveUid,
+        },
+        timeout: const Duration(seconds: 20),
+        overrideToken: retryToken.isNotEmpty ? retryToken : joinToken,
+      );
+    }
+    // حفظ سياق الانتظار محلياً (شاملاً مفتاح الطلب الفعلي) لاستئناف الاستطلاع.
     await repo.setSetting('pendingJoin.url', url);
     await repo.setSetting('pendingJoin.ws', targetWs);
     await repo.setSetting('pendingJoin.token', matchedToken);
+    await repo.setSetting('pendingJoin.reqKey', reqKey);
   }
 
   /// فحص هل تم اعتماد الجهاز وتثبيته في سجل الأجهزة السحابي (roster)
@@ -4211,9 +5429,28 @@ class CloudJoin {
       final revoked = '${rec['revoked_at'] ?? ''}'.isNotEmpty;
       final expelled = '${rec['expelled_at'] ?? ''}'.isNotEmpty;
       return isPaired && !revoked && !expelled;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4837', e, stackTrace: st);
       return false;
     }
+  }
+
+  /// يرجع مفتاح الطلب الفعلي المحفوظ في `pendingJoin.reqKey` (أو `deviceId`
+  /// كبديل افتراضي) لمتابعة طلبات إعادة الانضمام ذات المفتاح الفريد.
+  static Future<String> resolvePendingRequestKey(
+    Repo repo, {
+    required String deviceId,
+  }) async {
+    try {
+      final saved = ((await repo.settings())['pendingJoin.reqKey'] ?? '').trim();
+      if (saved.isNotEmpty &&
+          (saved == deviceId || saved.startsWith('${deviceId}_r'))) {
+        return saved;
+      }
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4854', e, stackTrace: st);
+    }
+    return deviceId;
   }
 
   /// (الجهاز الجديد — استطلاع الحالة) يعيد: pending | approved | rejected |
@@ -4223,9 +5460,18 @@ class CloudJoin {
     required String backendUrl,
     required String deviceId,
     String workspaceId = 'default',
+    String? reqKey,
   }) async {
+    var targetKey = (reqKey ?? '').trim();
+    if (targetKey.isEmpty) {
+      final ownId = (repo.deviceId ?? '').trim();
+      if (ownId.isEmpty || ownId == deviceId.trim()) {
+        targetKey = await resolvePendingRequestKey(repo, deviceId: deviceId);
+      }
+    }
+    if (targetKey.isEmpty) targetKey = deviceId;
     final rec =
-        await _getJson(requestPath(backendUrl, workspaceId, deviceId));
+        await _getJson(requestPath(backendUrl, workspaceId, targetKey));
     if (rec == null) {
       // ══ (حراسة صلبة 2026-09-29) ══
       // إذا اختفت عقدة الطلب من /joinRequests (بسبب تقليم أو فجوة سباق)،
@@ -4251,7 +5497,9 @@ class CloudJoin {
             };
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4902', e, stackTrace: st);
+      }
       return {'status': 'missing'};
     }
     return {
@@ -4271,6 +5519,7 @@ class CloudJoin {
     String cloudCode = '',
   }) async {
     try {
+      final savedReqKey = ((await repo.settings())['pendingJoin.reqKey'] ?? '').trim();
       await join(repo,
           backendUrl: backendUrl,
           token: token,
@@ -4278,15 +5527,37 @@ class CloudJoin {
           cloudCode: cloudCode,
           preApproved: true);
       final ourId = await ensureDeviceId(repo);
+      await FirebaseAuthRest.persistActiveSession(
+        repo,
+        workspaceId: workspaceId,
+      );
       try {
-        await _delete(requestPath(backendUrl, workspaceId, ourId));
-      } catch (_) {}
+        final wsTrim = workspaceId.trim();
+        if (wsTrim.isNotEmpty && ourId.trim().isNotEmpty) {
+          final dbScope = await repo.database;
+          await dbScope.insert(
+            'sync_meta',
+            {'key': 'cloud.anon.scope', 'value': '$wsTrim|$ourId'},
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4944', e, stackTrace: st);
+      }
+      final delReqKey = savedReqKey.isNotEmpty ? savedReqKey : ourId;
+      try {
+        await _delete(requestPath(backendUrl, workspaceId, delReqKey));
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4948', e, stackTrace: st);
+      }
       // (استرداد بصمة العتاد) تسجيل بصمة العضو مربوطة بمساحة المجموعة —
       // حذف التطبيق ثم إعادة تثبيته تعيده عضواً لنفس المجموعة تلقائياً.
       try {
         await DeviceRegistry.bindAsMember(repo,
             backendUrl: backendUrl, workspaceId: workspaceId);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4954', e, stackTrace: st);
+      }
       // تنظيف سياق الانتظار.
       final db = await repo.database;
       await db.delete('settings', where: "key LIKE 'pendingJoin.%'");
@@ -4296,7 +5567,9 @@ class CloudJoin {
         if (!db.isOpen && !repo.hasCustomDatabaseProvider) {
           await AppDatabase.instance.openForWorkspace(workspaceId);
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L4964', e, stackTrace: st);
+      }
     }
   }
 
@@ -4314,11 +5587,15 @@ class CloudJoin {
         data,
         fileName: FactoryReset.kBackupBeforeJoining,
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4982', e, stackTrace: st);
+    }
     try {
       final db = await repo.database;
       await GoogleAuthService(db).signOut(keepDatabaseOpen: true);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4986', e, stackTrace: st);
+    }
     try {
       await FirebaseAuthRest.clearSession(repo, keepDatabaseOpen: true);
       if (targetWorkspaceId.trim().isNotEmpty) {
@@ -4329,7 +5606,9 @@ class CloudJoin {
       }
       await FirebaseAuthRest.initSilentAuth(repo, forceReload: true);
       await FirebaseAuthRest.cloudIdToken();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L4997', e, stackTrace: st);
+    }
   }
 
   /// تطهير شامل للبيانات المحلية والسحابية السابقة للعضو وعزله عن أي مؤسسة سابقة.
@@ -4345,7 +5624,9 @@ class CloudJoin {
       // 1) تسجيل خروج ومسح أي حساب Google شخصي مرتبط بالجهاز مع الإبقاء على اتصال القاعدة مفتوحاً
       try {
         await GoogleAuthService(db).signOut(keepDatabaseOpen: true);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L5013', e, stackTrace: st);
+      }
       final oldUid = await FirebaseAuthRest.savedUid(repo);
       var root = url;
       while (root.endsWith('/')) {
@@ -4355,7 +5636,9 @@ class CloudJoin {
         try {
           await _delete(
               '$root/workspaces/_registry/accounts_index/${Uri.encodeComponent(oldUid)}.json');
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L5023', e, stackTrace: st);
+        }
       }
       final st = await repo.settings();
       final oldEmail = (st['account.email'] ?? st['email'] ?? '').trim();
@@ -4363,7 +5646,9 @@ class CloudJoin {
         try {
           final emailKey = AccountWorkspace.emailToKey(oldEmail);
           await _delete('$root/workspaces/_registry/emails_index/$emailKey.json');
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L5031', e, stackTrace: st);
+        }
       }
       await FirebaseAuthRest.clearSession(
         repo,
@@ -4382,7 +5667,9 @@ class CloudJoin {
       );
       try {
         await FirebaseAuthRest.cloudIdToken();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L5050', e, stackTrace: st);
+      }
       db = await repo.database;
       await db.delete('settings',
           where: "key IN ('account.email','email','user.email')");
@@ -4400,7 +5687,9 @@ class CloudJoin {
           try {
             await _delete(
                 '$root/workspaces/${Uri.encodeComponent(oldLocalWs)}.json');
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L5068', e, stackTrace: st);
+          }
         } else {
           // إذا كان عضواً في مؤسسة سابقة، نعزله منها رسمياً
           try {
@@ -4422,14 +5711,18 @@ class CloudJoin {
                 'isolation_reason': 'joined_another_workspace',
               });
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L5090', e, stackTrace: st);
+          }
         }
       }
 
       // 3) تفريغ جميع الجداول المحاسبية المحلية مع حفظ العمليات في الأرشيف
       db = await repo.database;
       await FactoryReset.wipeAccountingTables(db, preserveOperations: true);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L5097', e, stackTrace: st);
+    }
   }
 
   /// (دفعة 58 — متطلب 11) «طلب مغادرة»: العضو يكتب طلباً في نفس عقدة
@@ -4492,22 +5785,59 @@ class CloudJoin {
     required String backendUrl,
     String workspaceId = 'default',
     required String deviceId,
-  }) =>
-      _delete(requestPath(backendUrl, workspaceId, deviceId));
+    String? reqKey,
+  }) {
+    final targetKey =
+        (reqKey != null && reqKey.trim().isNotEmpty) ? reqKey.trim() : deviceId;
+    return _delete(requestPath(backendUrl, workspaceId, targetKey));
+  }
 
-  /// (المدير) اعتماد طلب مغادرة عضو: يوسم الطلب بـ approved ليلتقطه العضو فوراً
+  /// (المدير) اعتماد طلب مغادرة عضو: يوسم الطلب بـ approved مع حفظ `uid`
+  /// و`kind: 'leave'` وختم الخادم الذري ليلتقطه العضو فوراً حتى بعد حذفه من `/members`.
   static Future<void> approveLeaveRequest({
     required String backendUrl,
     required String workspaceId,
     required String deviceId,
+    String? targetUid,
   }) async {
     final path = requestPath(backendUrl, workspaceId, deviceId);
+    final root = _root(backendUrl, workspaceId);
+    final enc = Uri.encodeComponent(deviceId);
     final req = await _getJson(path);
-    await _putJson(path, {
-      ...?req,
-      'status': 'approved',
-      'approvedAt': DateTime.now().toIso8601String(),
-    }, timeout: const Duration(seconds: 15));
+    var resolvedUid = (targetUid ?? '').trim();
+    if (resolvedUid.isEmpty) {
+      resolvedUid = '${req?['uid'] ?? ''}'.trim();
+    }
+    if (resolvedUid.isEmpty || resolvedUid.startsWith('email:')) {
+      resolvedUid = '';
+      for (final nodeUrl in <String>[
+        '$root/roster/$enc.json',
+        '$root/devices/$enc.json',
+        '$root/evictions/$enc.json',
+      ]) {
+        try {
+          final rec = await _getJson(nodeUrl);
+          final ru = '${rec?['uid'] ?? ''}'.trim();
+          if (ru.isNotEmpty && !ru.startsWith('email:')) {
+            resolvedUid = ru;
+            break;
+          }
+        } catch (e) {
+          DiagnosticLogger.instance.recordError(
+            'cloud_join.approveLeaveRequest.uid_probe',
+            e,
+            statusCode: e is CloudJoinException ? e.statusCode : null,
+          );
+        }
+      }
+    }
+    final payload = buildApprovedLeavePayload(
+      req,
+      deviceId: deviceId,
+      fallbackUid: resolvedUid,
+      approvedAtIso: DateTime.now().toIso8601String(),
+    );
+    await _putJson(path, payload, timeout: const Duration(seconds: 15));
   }
 
   /// (العضو) فحص هل تمت الموافقة على المغادرة أو طرد الجهاز من السجل السحابي
@@ -4537,26 +5867,53 @@ class CloudJoin {
     required String workspaceId,
     required String deviceId,
     int? joinedAtMs,
+  }) async =>
+      (await probeEviction(
+        backendUrl: backendUrl,
+        workspaceId: workspaceId,
+        deviceId: deviceId,
+        joinedAtMs: joinedAtMs,
+      ))
+          .kind;
+
+  /// فحص تفصيلي لشواهد الطرد/المغادرة مع تصنيف أخطاء 401/403 مقابل أعطال الشبكة
+  /// العابرة (لا يُنفَّذ أي طرد كاذب عند انقطاع الإنترنت).
+  static Future<EvictionProbeResult> probeEviction({
+    required String backendUrl,
+    required String workspaceId,
+    required String deviceId,
+    int? joinedAtMs,
   }) async {
+    final root = _root(backendUrl, workspaceId);
+    final enc = Uri.encodeComponent(deviceId);
+    final joinedMs = joinedAtMs ?? 0;
+    var authDenied = false;
+    var networkError = false;
+
+    void classifyProbeError(String scope, Object e) {
+      final sc = e is CloudJoinException ? e.statusCode : null;
+      DiagnosticLogger.instance.recordError(scope, e, statusCode: sc);
+      if (DiagnosticLogger.isAuth401Or403(e, statusCode: sc)) {
+        authDenied = true;
+      } else if (DiagnosticLogger.isTransientNetworkError(e)) {
+        networkError = true;
+      }
+    }
+
+    // 1) فحص طلب المغادرة أولاً (يبقى مقروءاً للعضو بفضل uid حتى بعد حذف /members/$uid)
     try {
-      final root = _root(backendUrl, workspaceId);
-      final enc = Uri.encodeComponent(deviceId);
-      // 1) فحص حالة طلب المغادرة في السحابة — حصراً لطلبات المغادرة kind == 'leave'
-      // منع الخلط القاتل: طلب الانضمام المعتمد (kind == 'join') هو موافقة دخول وليس طرداً!
       final req = await _getJson(requestPath(backendUrl, workspaceId, deviceId));
       if (req != null &&
           '${req['status'] ?? ''}' == 'approved' &&
           '${req['kind'] ?? ''}' == 'leave') {
-        try {
-          await _delete(requestPath(backendUrl, workspaceId, deviceId));
-        } catch (_) {}
-        return 'expelled';
+        return const EvictionProbeResult(kind: 'expelled');
       }
-      // 2) فحص عقدة الطرد الصريحة (evictions):
-      // تبقى الشاهدة في السحابة ولا تُحذف إلا عند موافقة المدير على طلب انضمام جديد أو رفع الحظر.
-      // (PR-5) المقارنة الزمنية: لا يُنفَّذ الطرد إلا إذا كان طابع الشاهد أحدث
-      // من طابع آخر انضمام ناجح — الشاهد الأقدم أثرٌ منتهٍ يُمسح ذاتياً.
-      final joinedMs = joinedAtMs ?? 0;
+    } catch (e) {
+      classifyProbeError('cloud_join.eviction.joinRequests', e);
+    }
+
+    // 2) فحص شاهدة الطرد الصريحة (evictions) بمعزل عن بقية الفحوصات
+    try {
       final eviction = await _getJson('$root/evictions/$enc.json');
       if (eviction != null) {
         final evictMs = extractEvictionTimeMs(eviction);
@@ -4566,12 +5923,23 @@ class CloudJoin {
             await _delete('$root/evictions/$enc.json');
             await _delete('$root/revoked_devices/$enc.json');
             await _delete('$root/ejected_devices/$enc.json');
-          } catch (_) {}
+          } catch (e) {
+            DiagnosticLogger.instance.recordError(
+              'cloud_join.eviction.stale_cleanup',
+              e,
+              statusCode: e is CloudJoinException ? e.statusCode : null,
+            );
+          }
         } else {
-          return 'expelled';
+          return const EvictionProbeResult(kind: 'expelled');
         }
       }
-      // 3) فحص عقدة السجل (roster): إذا تم وسمه صراحة كمطرود أو محظور أو فُك اقترانه
+    } catch (e) {
+      classifyProbeError('cloud_join.eviction.evictions', e);
+    }
+
+    // 3) فحص عقدة السجل (roster) بمعزل عن بقية الفحوصات
+    try {
       final roster = await _getJson('$root/roster/$enc.json');
       if (roster != null) {
         final expelledStr = '${roster['expelled_at'] ?? ''}'.trim();
@@ -4581,8 +5949,6 @@ class CloudJoin {
         final revoked = revokedStr.isNotEmpty;
         final unpaired = _isUnpairedValue(roster['is_paired']);
         if (expelled || revoked || unpaired) {
-          // (PR-5) نفس المقارنة الزمنية على وسوم السجل: وسم أقدم من الانضمام
-          // المعتمد يُصحَّح سحابياً بدل طرده.
           final rosterEvictMs = extractEvictionTimeMs(roster);
           if (joinedMs > 0 &&
               (rosterEvictMs == 0 || rosterEvictMs <= joinedMs + 5000)) {
@@ -4596,20 +5962,30 @@ class CloudJoin {
                 'is_paired': 1,
                 'last_seen': DateTime.now().millisecondsSinceEpoch,
               });
-            } catch (_) {}
+            } catch (e) {
+              DiagnosticLogger.instance.recordError(
+                'cloud_join.eviction.roster_heal',
+                e,
+                statusCode: e is CloudJoinException ? e.statusCode : null,
+              );
+            }
           } else if (expelled) {
-            return 'expelled';
+            return const EvictionProbeResult(kind: 'expelled');
           } else {
-            // revoked_at فقط أو فك اقتران — حظر مؤقت لا يُدمِّر البيانات.
-            return 'revoked';
+            return const EvictionProbeResult(kind: 'revoked');
           }
         }
       }
-      // غياب السجل أو تأخره لا يعني أبداً الطرد — لا طرد بالظن أو بالغياب المؤقت
-      return 'none';
-    } catch (_) {
-      return 'none';
+    } catch (e) {
+      classifyProbeError('cloud_join.eviction.roster', e);
     }
+
+    // غياب السجل أو تأخره لا يعني أبداً الطرد — لا طرد بالظن أو بالغياب المؤقت
+    return EvictionProbeResult(
+      kind: 'none',
+      authDenied: authDenied,
+      networkError: networkError,
+    );
   }
 
   /// (العضو) تأكيد وجود الجهاز في سجل الأجهزة السحابي (roster)
@@ -4654,7 +6030,9 @@ class CloudJoin {
         },
         timeout: const Duration(seconds: 15),
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L5405', e, stackTrace: st);
+    }
   }
 
   /// (المدير) جلب طلبات الانضمام والمغادرة المعلّقة.
@@ -4667,18 +6045,30 @@ class CloudJoin {
         await _getJson('${_root(backendUrl, workspaceId)}/joinRequests.json');
     if (all == null) return const [];
 
-    final out = <Map<String, Object?>>[];
+    final byDevice = <String, Map<String, Object?>>{};
     for (final e in all.entries) {
       final v = e.value;
       if (v is! Map) continue;
       final m = Map<String, Object?>.from(v);
       final status = '${m['status'] ?? 'pending'}';
       if (status != 'pending') continue;
-      final devId = '${m['deviceId'] ?? e.key}';
+      final devId = '${m['deviceId'] ?? e.key}'.trim();
       if (devId.isEmpty) continue;
       m['deviceId'] = devId;
-      out.add(m);
+      m['reqKey'] = e.key;
+      final prev = byDevice[devId];
+      if (prev == null) {
+        byDevice[devId] = m;
+      } else {
+        final prevAt = '${prev['requestedAt'] ?? ''}';
+        final curAt = '${m['requestedAt'] ?? ''}';
+        final cmp = curAt.compareTo(prevAt);
+        if (cmp > 0 || (cmp == 0 && e.key != devId)) {
+          byDevice[devId] = m;
+        }
+      }
     }
+    final out = byDevice.values.toList();
     out.sort((a, b) =>
         '${a['requestedAt']}'.compareTo('${b['requestedAt']}'));
     return out;
@@ -4693,6 +6083,61 @@ class CloudJoin {
   /// الإصلاح الجذري: كتابة approved **أولاً** فوراً (يُخفي الطلب من قائمة
   /// pending ويُنبه العضو لحظياً)، ثم إكمال بقية العمل في الخلفية. حتى لو
   /// فشل roster لاحقاً، الطلب يبقى approved ولن يظهر مرة أخرى كـ pending.
+  static Future<({String reqKey, Map<String, Object?>? req})>
+      _resolveJoinRequestTarget({
+    required String backendUrl,
+    required String workspaceId,
+    required String deviceId,
+    String? reqKey,
+  }) async {
+    final explicitKey = (reqKey ?? '').trim();
+    if (explicitKey.isNotEmpty) {
+      final rec = await _getJson(
+        requestPath(backendUrl, workspaceId, explicitKey),
+      );
+      return (reqKey: explicitKey, req: rec);
+    }
+
+    final directRec = await _getJson(
+      requestPath(backendUrl, workspaceId, deviceId),
+    );
+    try {
+      final all = await _getJson(
+        '${_root(backendUrl, workspaceId)}/joinRequests.json',
+      );
+      if (all != null) {
+        String? bestKey;
+        Map<String, Object?>? bestRec;
+        for (final e in all.entries) {
+          final v = e.value;
+          if (v is! Map) continue;
+          final m = Map<String, Object?>.from(v);
+          if ('${m['status'] ?? 'pending'}' != 'pending') continue;
+          final d = '${m['deviceId'] ?? e.key}'.trim();
+          if (d != deviceId) continue;
+          if (bestRec == null) {
+            bestKey = e.key;
+            bestRec = m;
+          } else {
+            final prevAt = '${bestRec['requestedAt'] ?? ''}';
+            final curAt = '${m['requestedAt'] ?? ''}';
+            final cmp = curAt.compareTo(prevAt);
+            if (cmp > 0 || (cmp == 0 && e.key != deviceId)) {
+              bestKey = e.key;
+              bestRec = m;
+            }
+          }
+        }
+        if (bestKey != null && bestRec != null) {
+          return (reqKey: bestKey, req: bestRec);
+        }
+      }
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L5505', e, stackTrace: st);
+    }
+    return (reqKey: deviceId, req: directRec);
+  }
+
   static Future<void> approveJoinRequest(
     Repo repo, {
     required String backendUrl,
@@ -4700,6 +6145,7 @@ class CloudJoin {
     required String deviceName,
     required String roleCode,
     String workspaceId = 'default',
+    String? reqKey,
   }) async {
     if (!await repo.isWorkspaceOwner()) {
       throw const CloudJoinException(
@@ -4710,15 +6156,22 @@ class CloudJoin {
       throw const CloudJoinException('لا يمكن لجهاز المدير قبول نفسه كعضو في مجموعته.');
     }
     await _ensureSubscriptionAllows(repo);
-    // 1) التحقق من المقاعد وقراءة الطلب الأصلي بالتوازي
+    // 1) التحقق من المقاعد وقراءة الطلب الأصلي بمفتاحه الفعلي بالتوازي
     final preChecks = await Future.wait<Object?>([
       _ensureSeatAvailable(repo,
           backendUrl: backendUrl,
           workspaceId: workspaceId,
           joiningDeviceId: deviceId),
-      _getJson(requestPath(backendUrl, workspaceId, deviceId)),
+      _resolveJoinRequestTarget(
+        backendUrl: backendUrl,
+        workspaceId: workspaceId,
+        deviceId: deviceId,
+        reqKey: reqKey,
+      ),
     ]);
-    final existingReq = preChecks[1] as Map<String, Object?>?;
+    final target = preChecks[1] as ({String reqKey, Map<String, Object?>? req});
+    final effectiveReqKey = target.reqKey;
+    final existingReq = target.req;
 
     // 2) إعداد المستخدم والجهاز محلياً
     final db = await repo.database;
@@ -4804,17 +6257,26 @@ class CloudJoin {
     }
 
     try {
-      final userRow = await db.query('users',
-          where: 'id = ?', whereArgs: [uid], limit: 1);
-      if (userRow.isNotEmpty) {
-        await repo.queueOperation(
-          entityType: EntityKind.user,
-          entityId: '$uid',
-          opType: reuse ? OpKind.update : OpKind.create,
-          payload: Map<String, Object?>.from(userRow.first),
-        );
+      if (await repo.isWorkspaceOwner()) {
+        final userRow = await db.query('users',
+            where: 'id = ?', whereArgs: [uid], limit: 1);
+        if (userRow.isNotEmpty) {
+          final payload = Map<String, Object?>.from(userRow.first);
+          final wsVal = repo.requireWorkspaceId.trim();
+          if (wsVal.isNotEmpty && wsVal != 'default') {
+            payload['workspace_id'] = wsVal;
+          }
+          await repo.queueOperation(
+            entityType: EntityKind.user,
+            entityId: '$uid',
+            opType: reuse ? OpKind.update : OpKind.create,
+            payload: payload,
+          );
+        }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L5638', e, stackTrace: st);
+    }
 
     // ضمان وجود سجل المنشأة الأب أولاً قبل إدراج سجل الجهاز العضو في جدول devices
     final targetWsId = repo.requireWorkspaceId.trim().isNotEmpty
@@ -4865,7 +6327,9 @@ class CloudJoin {
           '%$deviceId%',
         ],
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L5689', e, stackTrace: st);
+    }
 
     // 3) إرسال إشارة approved + تحديث الروستر والمقاعد + حذف شواهد الطرد
     // في دفعة متوازية ذرية واحدة عبر Future.wait (< 1 ثانية) لمنع الطرد الذاتي الخاطئ
@@ -4877,19 +6341,40 @@ class CloudJoin {
             .trim();
     final approvalNowMs = DateTime.now().millisecondsSinceEpoch;
 
+    final reqSupportsGzip =
+        '${existingReq?['snap_encoding'] ?? ''}'.trim() ==
+            SnapshotApply.kGzipEncoding;
+    var snapshotSource = reqSupportsGzip ? 'joinSnapshot_gz' : 'joinSnapshot';
+    var snapshotWatermarkMs = 0;
+
     Future<void> writeApprovedSignal() async {
       try {
-        await _putJson(requestPath(backendUrl, workspaceId, deviceId), {
+        await _putJson(requestPath(backendUrl, workspaceId, effectiveReqKey), {
           ...?existingReq,
+          'deviceId': deviceId,
           'kind': 'join',
           'status': 'approved',
           'role': roleCode,
+          'snapshotSource': snapshotSource,
+          if (snapshotWatermarkMs > 0)
+            'snapshotWatermarkMs': snapshotWatermarkMs,
           'approvedAtMs': approvalNowMs,
           'approvedAt': {'.sv': 'timestamp'},
           'deleteAfterMs': approvalNowMs + _approvedRequestTtl.inMilliseconds,
           'expiresAt':
               DateTime.now().add(_approvedRequestTtl).toIso8601String(),
         }, timeout: const Duration(seconds: 15));
+        if (effectiveReqKey != deviceId) {
+          // تنظيف الطلب القديم العالق على المفتاح المباشر إن وُجد بعد اعتماد الطلب الفريد.
+          try {
+            await _delete(
+              requestPath(backendUrl, workspaceId, deviceId),
+              refreshOnReject: false,
+            );
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L5731', e, stackTrace: st);
+          }
+        }
       } catch (e) {
         throw CloudJoinException(
             '❌ فشل الموافقة: تعذر تحديث حالة الطلب في السحابة.\n'
@@ -4900,8 +6385,58 @@ class CloudJoin {
 
     Future<void> uploadJoinSnapshotOnly() async {
       try {
+        // إعادة استخدام لقطة حديثة (< ساعتين) فقط عند تطابق مخطط القاعدة وعدم وجود
+        // عمليات معلقة محلياً غير مدفوعة (لضمان عدم ضياع صف المستخدم أو أي فاتورة).
+        final dbSnap = await repo.database;
+        var hasPendingOps = true;
+        try {
+          final pendingRows = await dbSnap.rawQuery(
+            "SELECT COUNT(*) c FROM sync_queue WHERE status IN ('pending','syncing')",
+          );
+          hasPendingOps = ((pendingRows.first['c'] as int?) ?? 0) > 0;
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L5752', e, stackTrace: st);
+        }
+
+        if (!hasPendingOps) {
+          final reuseNode = reqSupportsGzip ? 'snapshot_gz' : 'snapshot';
+          try {
+            final existingSnap = await _getJson('$root/$reuseNode.json');
+            if (existingSnap != null) {
+              final sVer = (existingSnap['schemaVersion'] as num?)?.toInt() ??
+                  int.tryParse('${existingSnap['schemaVersion'] ?? ''}') ??
+                  0;
+              final wm = extractSnapshotWatermarkMs(existingSnap);
+              final ageMs = approvalNowMs - wm;
+              final hasValidData = reqSupportsGzip
+                  ? ('${existingSnap['encoding'] ?? ''}' ==
+                          SnapshotApply.kGzipEncoding &&
+                      existingSnap['data_gz'] is String &&
+                      (existingSnap['data_gz'] as String).isNotEmpty)
+                  : (existingSnap['data'] is Map);
+              if (hasValidData &&
+                  sVer == AppDatabase.schemaVersion &&
+                  wm > 0 &&
+                  ageMs >= 0 &&
+                  ageMs <= const Duration(hours: 2).inMilliseconds) {
+                if (!reqSupportsGzip) {
+                  // حذف أي joinSnapshot.json قديمة حتى لا يسحبها العضو القديم قبل snapshot.json.
+                  await _delete(
+                    '$root/joinSnapshot.json',
+                    refreshOnReject: false,
+                  );
+                }
+                snapshotSource = reuseNode;
+                snapshotWatermarkMs = wm;
+                return;
+              }
+            }
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L5787', e, stackTrace: st);
+          }
+        }
+
         // بناء لقطة انضمام سريعة وخفيفة بدون تضمين صور الأصناف (تتزامن لاحقاً عبر العمليات)
-        // لتجنب تجاوز مهلة الرفع على شبكات الجوال البطيئة.
         final snap = await buildWorkspaceSnapshot(
           repo,
           hostDeviceId: ourOwnDeviceId,
@@ -4909,24 +6444,42 @@ class CloudJoin {
           skipCatalogHeal: true,
         );
         final snapTs = DateTime.now().millisecondsSinceEpoch;
-        final checksum = SnapshotApply.computeSnapshotChecksum(snap);
-        final counts = SnapshotApply.computeTableCounts(snap);
-        final snapPayload = {
-          'schemaVersion': AppDatabase.schemaVersion,
-          'createdAt': now,
-          'hostDeviceId': ourOwnDeviceId,
-          'compacted_through_ts': snapTs,
-          'serverWatermarkMs': {'.sv': 'timestamp'},
-          'checksum': checksum,
-          'counts': counts,
-          'data': snap,
-        };
-        await _putJson(
-          '$root/joinSnapshot.json',
-          snapPayload,
-          timeout: const Duration(seconds: 30),
-        );
-        final dbSnap = await repo.database;
+        if (reqSupportsGzip) {
+          final gzPayload = await SnapshotApply.buildGzipEnvelopeAsync(
+            snap,
+            schemaVersion: AppDatabase.schemaVersion,
+            hostDeviceId: ourOwnDeviceId,
+            compactedThroughTs: snapTs,
+            kind: 'join_snapshot',
+            createdAt: now,
+          );
+          await _putJson(
+            '$root/joinSnapshot_gz.json',
+            gzPayload,
+            timeout: const Duration(seconds: 30),
+          );
+          snapshotSource = 'joinSnapshot_gz';
+        } else {
+          final checksum = SnapshotApply.computeSnapshotChecksum(snap);
+          final counts = SnapshotApply.computeTableCounts(snap);
+          final snapPayload = {
+            'schemaVersion': AppDatabase.schemaVersion,
+            'createdAt': now,
+            'hostDeviceId': ourOwnDeviceId,
+            'compacted_through_ts': snapTs,
+            'serverWatermarkMs': {'.sv': 'timestamp'},
+            'checksum': checksum,
+            'counts': counts,
+            'data': snap,
+          };
+          await _putJson(
+            '$root/joinSnapshot.json',
+            snapPayload,
+            timeout: const Duration(seconds: 30),
+          );
+          snapshotSource = 'joinSnapshot';
+        }
+        snapshotWatermarkMs = snapTs;
         if (dbSnap.isOpen) {
           await dbSnap.insert(
             'sync_meta',
@@ -4990,7 +6543,9 @@ class CloudJoin {
             '$root/$node/$encApproved.json',
             refreshOnReject: false,
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L5897', e, stackTrace: st);
+        }
       }
     }
 
@@ -5018,7 +6573,8 @@ class CloudJoin {
               timeout: const Duration(seconds: 15),
               refreshOnReject: false,
             );
-          } catch (_) {
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L5925', e, stackTrace: st);
             try {
               await _putJson(
                 mUrl,
@@ -5026,7 +6582,9 @@ class CloudJoin {
                 timeout: const Duration(seconds: 15),
                 refreshOnReject: true,
               );
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('cloud_join.L5933', e, stackTrace: st);
+            }
           }
         }(),
     ]);
@@ -5039,7 +6597,9 @@ class CloudJoin {
       try {
         await Future<void>.delayed(const Duration(seconds: 2));
         await repo.backfillCloudMediaIfNeeded(forceItems: true);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L5946', e, stackTrace: st);
+      }
     }));
   }
 
@@ -5077,7 +6637,9 @@ class CloudJoin {
       wsMap = await _getJson('$base/workspaces.json?shallow=true');
       // وصلنا السحابة فعلاً (حتى لو أجابت بلا مساحات) ⇒ المسح ناجح.
       scanned = true;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L5984', e, stackTrace: st);
+    }
     final ids = <String>[];
     wsMap?.forEach((k, _) {
       if (k.isEmpty || k == '_registry' || k.startsWith('_')) return;
@@ -5093,7 +6655,9 @@ class CloudJoin {
             '${_root(backendUrl, ws)}/roster/'
             '${Uri.encodeComponent(deviceId)}.json');
         if (r is Map) row = r;
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6000', e, stackTrace: st);
+      }
       if (row == null) continue;
       if ('${row['revoked_at'] ?? ''}'.trim().isNotEmpty ||
           '${row['expelled_at'] ?? ''}'.trim().isNotEmpty ||
@@ -5143,7 +6707,8 @@ class CloudJoin {
         if ('$k' != deviceId) return false;
       }
       return true;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6050', e, stackTrace: st);
       return false; // إن تعذّر التحقق لا نُقدم على محو شيء
     }
   }
@@ -5174,7 +6739,8 @@ class CloudJoin {
           await _getJson('${_root(backendUrl, ws)}.json?shallow=true');
       if (alive == null) return '';
       return ws;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6081', e, stackTrace: st);
       return '';
     }
   }
@@ -5201,7 +6767,9 @@ class CloudJoin {
     ]) {
       try {
         await _delete('$root/$node.json');
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6108', e, stackTrace: st);
+      }
     }
     // السجل: نبقي صف جهازنا ونحذف بقية الأجهزة (أعضاء قدامى).
     try {
@@ -5216,10 +6784,14 @@ class CloudJoin {
           try {
             await _delete(
                 '$root/roster/${Uri.encodeComponent(id)}.json');
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L6123', e, stackTrace: st);
+          }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6126', e, stackTrace: st);
+    }
   }
 
   /// هل هذا الجهاز بلا بيانات أعمال؟ (تثبيت جديد أو بعد تهيئة) — تُتخذ
@@ -5233,7 +6805,8 @@ class CloudJoin {
         if (n > 0) return false;
       }
       return true;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6140', e, stackTrace: st);
       return false;
     }
   }
@@ -5291,7 +6864,9 @@ class CloudJoin {
               return curWs;
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L6198', e, stackTrace: st);
+        }
       }
 
       // إذا لم يكن في مساحته الحالية، ابحث في فهرس الأجهزة device_index أولاً O(1)
@@ -5323,7 +6898,8 @@ class CloudJoin {
       if (current.trim() == cloud) return cloud;
       await repo.bindWorkspaceId(cloud);
       return cloud;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6230', e, stackTrace: st);
       return '';
     }
   }
@@ -5343,6 +6919,8 @@ class CloudJoin {
     required String deviceId,
     String workspaceId = 'default',
     String reason = 'expelled_by_manager',
+    bool keepLeaveApprovalSignal = false,
+    String? targetUid,
   }) async {
     final ourId = (repo.deviceId ?? '').trim();
     final isSelfLeave = ourId.isNotEmpty && deviceId.trim() == ourId;
@@ -5355,28 +6933,30 @@ class CloudJoin {
     final enc = Uri.encodeComponent(deviceId);
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final nowIso = DateTime.fromMillisecondsSinceEpoch(nowMs).toIso8601String();
-    // 0) بث شاهدة الطرد الصريحة في /evictions ليراها العضو فوراً في دورة فحصه
-    try {
-      await _putJson('$root/evictions/$enc.json', {
-        'deviceId': deviceId,
-        'evictedAt': nowIso,
-        'evictedAtMs': nowMs,
-        'expelled_at': nowIso,
-        'revoked_at': nowIso,
-        'server_ts': {'.sv': 'timestamp'},
-        'reason': reason.trim().isEmpty ? 'expelled_by_manager' : reason.trim(),
-      }, timeout: const Duration(seconds: 15));
-    } catch (_) {}
+    final preserveLeaveSignal =
+        keepLeaveApprovalSignal || reason.trim() == 'leave_approved';
     final directIndexKeys = <String>{
       deviceId.replaceAll(RegExp(r'[.#$\[\]/]'), '_'),
     };
+    String resolvedUid = (targetUid ?? '').trim();
+    if (resolvedUid.startsWith('email:')) resolvedUid = '';
+    Map<String, dynamic>? existingEviction;
     for (final nodeUrl in <String>[
+      '$root/evictions/$enc.json',
       '$root/roster/$enc.json',
       '$root/devices/$enc.json',
+      requestPath(backendUrl, workspaceId, deviceId),
     ]) {
       try {
         final rec = await _getJson(nodeUrl);
         if (rec != null) {
+          if (nodeUrl.endsWith('/evictions/$enc.json')) {
+            existingEviction = rec;
+          }
+          final ru = '${rec['uid'] ?? ''}'.trim();
+          if (resolvedUid.isEmpty && ru.isNotEmpty && !ru.startsWith('email:')) {
+            resolvedUid = ru;
+          }
           for (final k in const [
             'fingerprint',
             'hw_fingerprint',
@@ -5387,17 +6967,59 @@ class CloudJoin {
             if (v.isNotEmpty) directIndexKeys.add(v);
           }
         }
-      } catch (_) {}
+      } catch (e) {
+        DiagnosticLogger.instance.recordError(
+          'cloud_join.expel.probe',
+          e,
+          statusCode: e is CloudJoinException ? e.statusCode : null,
+        );
+      }
+    }
+    // 0) بث شاهدة الطرد الصريحة في /evictions مع الحفاظ الدائم على uid ليتمكن العضو من قراءتها حتى بعد إزالته من /members
+    final evictionPayload = mergeEvictionPayload(
+      deviceId: deviceId,
+      targetUid: resolvedUid,
+      existingEviction: existingEviction,
+      reason: reason,
+      nowMs: nowMs,
+      nowIso: nowIso,
+    );
+    try {
+      await _putJson(
+        '$root/evictions/$enc.json',
+        evictionPayload,
+        timeout: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      DiagnosticLogger.instance.recordError(
+        'cloud_join.expel.write_eviction',
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      );
     }
     // 1) حذف عقدة السجل (roster) نهائياً (مع بقاء الشاهدة في /evictions لمنع إعادة الرفع)
     try {
       await _delete('$root/roster/$enc.json');
-    } catch (_) {}
-    // 2) طلبات الانضمام: بمفتاح الجهاز + مطابقة الحقل (دفاع مزدوج).
-    try {
-      await _delete(requestPath(backendUrl, workspaceId, deviceId));
-    } catch (_) {}
-    await _deleteMatching(root, 'joinRequests', deviceId);
+    } catch (e) {
+      DiagnosticLogger.instance.recordError(
+        'cloud_join.expel.delete_roster',
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      );
+    }
+    // 2) طلبات الانضمام: نحفظ طلب المغادرة المعتمد حتى يقرأه العضو ويؤكد استهلاكه (ACK).
+    if (!preserveLeaveSignal) {
+      try {
+        await _delete(requestPath(backendUrl, workspaceId, deviceId));
+      } catch (e) {
+        DiagnosticLogger.instance.recordError(
+          'cloud_join.expel.delete_request',
+          e,
+          statusCode: e is CloudJoinException ? e.statusCode : null,
+        );
+      }
+      await _deleteMatching(root, 'joinRequests', deviceId);
+    }
     // 3) عضوية المستخدم المرتبطة بهذا الجهاز.
     await _deleteMatching(root, 'members', deviceId);
     // 4) فهرس الأجهزة (بصمة العتاد) — حذف مباشر بالبصمة/المعرّف + مسح احتياطي للمشرفين.
@@ -5406,11 +7028,29 @@ class CloudJoin {
       try {
         await _delete('$base/workspaces/_registry/device_index/'
             '${Uri.encodeComponent(idxKey)}.json');
-      } catch (_) {}
+      } catch (e) {
+        DiagnosticLogger.instance.recordError(
+          'cloud_join.expel.delete_device_index',
+          e,
+          statusCode: e is CloudJoinException ? e.statusCode : null,
+        );
+      }
     }
     try {
-      final idx = await _getJson(
-          '$base/workspaces/_registry/device_index.json');
+      final devIdxUrl = '$base/workspaces/_registry/device_index.json';
+      Map<String, dynamic>? idx;
+      try {
+        final q = Uri.encodeQueryComponent('"$deviceId"');
+        idx = await _getJson(
+            '$devIdxUrl?orderBy=%22device_id%22&equalTo=$q');
+      } catch (e) {
+        DiagnosticLogger.instance.recordError(
+          'cloud_join.expel.query_device_index',
+          e,
+          statusCode: e is CloudJoinException ? e.statusCode : null,
+        );
+        idx = await _getJson(devIdxUrl);
+      }
       if (idx != null) {
         for (final e in idx.entries) {
           final v = e.value;
@@ -5419,19 +7059,43 @@ class CloudJoin {
             try {
               await _delete('$base/workspaces/_registry/device_index/'
                   '${Uri.encodeComponent(e.key)}.json');
-            } catch (_) {}
+            } catch (delErr) {
+              DiagnosticLogger.instance.recordError(
+                'cloud_join.expel.delete_device_index_entry',
+                delErr,
+                statusCode: delErr is CloudJoinException ? delErr.statusCode : null,
+              );
+            }
           }
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      DiagnosticLogger.instance.recordError(
+        'cloud_join.expel.scan_device_index',
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      );
+    }
     // 5) محادثته الخاصة.
     try {
       await _delete('$root/chat/$enc.json');
-    } catch (_) {}
+    } catch (e) {
+      DiagnosticLogger.instance.recordError(
+        'cloud_join.expel.delete_chat',
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      );
+    }
     // 6) نبض وسجل الجهاز تحت devices.
     try {
       await _delete('$root/devices/$enc.json');
-    } catch (_) {}
+    } catch (e) {
+      DiagnosticLogger.instance.recordError(
+        'cloud_join.expel.delete_device',
+        e,
+        statusCode: e is CloudJoinException ? e.statusCode : null,
+      );
+    }
   }
 
   /// يحذف كل العقد المطابقة تحت `node` التي يشير حقل `deviceId` فيها
@@ -5455,10 +7119,14 @@ class CloudJoin {
           try {
             await _delete(
                 '$root/$node/${Uri.encodeComponent(e.key)}.json');
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L6450', e, stackTrace: st);
+          }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6453', e, stackTrace: st);
+    }
   }
 
   /// ══ (2026-09-22 — مواءمة السجل مع الجدول المحلي) ══
@@ -5503,10 +7171,14 @@ class CloudJoin {
               '${dCopy['status'] ?? ''}' == 'expelled') {
             continue;
           }
+          final dCopyVer = extractDeviceAppVersion(dCopy);
+          final dCopyPlat = extractDevicePlatform(dCopy);
           roster[devId] = <String, Object?>{
             'id': devId,
             'device_id': devId,
             'name': '${dCopy['name'] ?? dCopy['deviceName'] ?? dCopy['device_name'] ?? 'جهاز عضو'}',
+            if (dCopyVer.isNotEmpty) 'app_version': dCopyVer,
+            if (dCopyPlat.isNotEmpty) 'platform': dCopyPlat,
             'is_paired': 1,
             'is_owner': dCopy['is_owner'] ?? 0,
             'revoked_at': '',
@@ -5522,7 +7194,8 @@ class CloudJoin {
           };
         }
       }
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6521', e, stackTrace: st);
       return 0;
     }
     if (roster.isEmpty) return 0;
@@ -5603,7 +7276,9 @@ class CloudJoin {
         {'key': 'coOwnerDeviceIds', 'value': coIds.join(',')},
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6602', e, stackTrace: st);
+    }
 
     // ══ (تمكين تعدد أجهزة المالك + منع التخفيض التلقائي إلى وكيل) ══
     // يُحظر تخفيض أي جهاز أو تحويله تلقائياً إلى دور «وكيل» (agent)؛
@@ -5642,7 +7317,9 @@ class CloudJoin {
           }
           fixed++;
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6641', e, stackTrace: st);
+      }
     }
 
     // ══ (2026-09-29 — قانون شاشة إدارة المجموعة: لا أشباح في السحابة) ══
@@ -5675,10 +7352,18 @@ class CloudJoin {
               conflictAlgorithm: ConflictAlgorithm.replace);
           localIds.add(rId);
           fixed++;
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L6674', e, stackTrace: st);
+        }
       }
     }
 
+    Map<String, dynamic>? evictionsMap;
+    try {
+      evictionsMap = await _getJson('$root/evictions.json');
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6681', e, stackTrace: st);
+    }
     for (final r in rows) {
       final id = '${r['id']}';
       if (id.isEmpty) continue;
@@ -5717,12 +7402,20 @@ class CloudJoin {
         continue;
       }
       final explicitRemoteRevoke = entry is Map && !active(entry);
+      final hasEvictionWitness = evictionsMap != null &&
+          evictionsMap[id] is Map &&
+          evictionsMap[id] != null;
+      // لا نخفي أو نطرد أي عضو محلياً لمجرد غيابه المؤقت عن استجابة شبكة واحدة؛
+      // لا يُفصل الجهاز إلا بوسم صريح في /roster أو شاهدة فعلية في /evictions.
+      if (!explicitRemoteRevoke && !hasEvictionWitness) {
+        continue;
+      }
       if ('${r['expelled_at'] ?? ''}'.isEmpty ||
           (r['is_paired'] as int? ?? 0) == 1) {
         final isExp = explicitRemoteRevoke
             ? ('${entry['expelled_at'] ?? ''}'.isNotEmpty ||
                 '${entry['status'] ?? ''}' == 'expelled')
-            : true;
+            : hasEvictionWitness;
         await db.update(
           'devices',
           {
@@ -5755,7 +7448,9 @@ class CloudJoin {
     var ourId = '';
     try {
       ourId = (await repo.settings())['sync.deviceId'] ?? '';
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6766', e, stackTrace: st);
+    }
     final victims = <String>{};
     try {
       final roster = await _getJson('$root/roster.json');
@@ -5765,7 +7460,9 @@ class CloudJoin {
           if (id.isNotEmpty && id != ourId) victims.add(id);
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6776', e, stackTrace: st);
+    }
     for (final id in victims) {
       await expelMemberCompletely(repo,
           backendUrl: backendUrl, deviceId: id, workspaceId: workspaceId);
@@ -5774,12 +7471,22 @@ class CloudJoin {
     for (final node in const ['invites', 'joinRequests', 'evictions']) {
       try {
         await _delete('$root/$node.json');
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6785', e, stackTrace: st);
+      }
     }
     // أي فهرس جهاز ما زال يشير لهذه المساحة (عدا بصمة المدير نفسه).
     try {
-      final idx = await _getJson(
-          '$base/workspaces/_registry/device_index.json');
+      final devIdxUrl = '$base/workspaces/_registry/device_index.json';
+      Map<String, dynamic>? idx;
+      try {
+        final q = Uri.encodeQueryComponent('"$workspaceId"');
+        idx = await _getJson(
+            '$devIdxUrl?orderBy=%22workspaceId%22&equalTo=$q');
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6795', e, stackTrace: st);
+        idx = await _getJson(devIdxUrl);
+      }
       if (idx != null) {
         for (final e in idx.entries) {
           final v = e.value;
@@ -5789,11 +7496,15 @@ class CloudJoin {
             try {
               await _delete('$base/workspaces/_registry/device_index/'
                   '${Uri.encodeComponent(e.key)}.json');
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('cloud_join.L6807', e, stackTrace: st);
+            }
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6811', e, stackTrace: st);
+    }
     return victims.length;
   }
 
@@ -5814,11 +7525,15 @@ class CloudJoin {
     // 1) إزالة عقدة الجهاز من السجل.
     try {
       await _delete('$root/roster/${Uri.encodeComponent(deviceId)}.json');
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6832', e, stackTrace: st);
+    }
     // 2) حذف أي طلب انضمام قديم له (نظافة).
     try {
       await _delete(requestPath(backendUrl, workspaceId, deviceId));
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6836', e, stackTrace: st);
+    }
   }
 
   /// (المدير — دفعة 55) حل المجموعة نهائياً وإلغاء كل الارتباطات:
@@ -5850,7 +7565,9 @@ class CloudJoin {
     try {
       final remote = await _getJson('$root/roster.json');
       if (remote != null) ids.addAll(remote.keys);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6868', e, stackTrace: st);
+    }
     ids.remove(ourId);
     ids.removeWhere((e) => e.isEmpty);
 
@@ -5862,7 +7579,9 @@ class CloudJoin {
       try {
         await _delete('$root/roster/${Uri.encodeComponent(id)}.json');
         removed++;
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6880', e, stackTrace: st);
+      }
     }
 
     // 3) تفكيك عقدة المجموعة السحابية بالكامل — كل الأقسام عدا
@@ -5879,7 +7598,9 @@ class CloudJoin {
     ]) {
       try {
         await _delete('$root/$node.json');
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6897', e, stackTrace: st);
+      }
     }
     return removed;
   }
@@ -5905,7 +7626,9 @@ class CloudJoin {
     ]) {
       try {
         await _delete('$root/$node.json');
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6923', e, stackTrace: st);
+      }
     }
   }
 
@@ -5932,7 +7655,9 @@ class CloudJoin {
     ]) {
       try {
         await _delete('$root/$node.json');
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L6950', e, stackTrace: st);
+      }
     }
   }
 
@@ -5950,9 +7675,13 @@ class CloudJoin {
       ]) {
         try {
           await _delete(p);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L6968', e, stackTrace: st);
+        }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6970', e, stackTrace: st);
+    }
   }
 
   /// مسح الجهاز من السحابة تماماً (للتنظيف وإعادة الضبط).
@@ -5964,7 +7693,9 @@ class CloudJoin {
     String mode = 'standalone';
     try {
       mode = await repo.workspaceMode();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L6982', e, stackTrace: st);
+    }
     if (mode == 'member') {
       final st = await repo.settings();
       final ourId = (st['sync.deviceId'] ?? '').toString();
@@ -5975,7 +7706,9 @@ class CloudJoin {
         ]) {
           try {
             await _delete(p);
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L6993', e, stackTrace: st);
+          }
         }
       }
       try {
@@ -5983,7 +7716,9 @@ class CloudJoin {
         if (uid.isNotEmpty) {
           await _delete('$root/members/${Uri.encodeComponent(uid)}.json');
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L7001', e, stackTrace: st);
+      }
       if (ourId.isNotEmpty) {
         try {
           final ops = await _getJson('$root/operations.json');
@@ -5995,11 +7730,15 @@ class CloudJoin {
                 try {
                   await _delete(
                       '$root/operations/${Uri.encodeComponent(e.key)}.json');
-                } catch (_) {}
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('cloud_join.L7013', e, stackTrace: st);
+                }
               }
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L7017', e, stackTrace: st);
+        }
       }
     } else {
       for (final node in const [
@@ -6018,7 +7757,9 @@ class CloudJoin {
       ]) {
         try {
           await _delete('$root/$node.json');
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L7036', e, stackTrace: st);
+        }
       }
     }
     try {
@@ -6030,7 +7771,9 @@ class CloudJoin {
           await destroyWorkspaceKeepSubscription(base, rws);
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L7048', e, stackTrace: st);
+    }
     try {
       final fp = await DeviceRegistry.fingerprintKey(repo);
       if (fp.isNotEmpty) {
@@ -6042,7 +7785,9 @@ class CloudJoin {
         }
         await _delete('$base/device_index/${Uri.encodeComponent(fp)}.json');
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L7060', e, stackTrace: st);
+    }
     await forgetIndex(repo, backendUrl: backendUrl);
   }
 
@@ -6062,7 +7807,8 @@ class CloudJoin {
     Map<String, dynamic>? invites;
     try {
       invites = await _getJson('$root/invites.json');
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L7080', e, stackTrace: st);
       return false; // شبكة — لا نحذف اللقطة على عمى.
     }
     final now = DateTime.now();
@@ -6081,7 +7827,9 @@ class CloudJoin {
           await _delete('$root/invites/${Uri.encodeComponent(e.key)}.json');
           await _purgeInviteIndex(backendUrl,
               pin: '${v['pin'] ?? ''}', token: e.key);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L7099', e, stackTrace: st);
+        }
       }
     }
     if (liveInvite) return false;
@@ -6105,19 +7853,25 @@ class CloudJoin {
           }
         }
       }
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L7123', e, stackTrace: st);
       // تعذر قراءة الطلبات — لا نحذف احتياطاً
       return false;
     }
-    // لا دعوات حية ولا طلبات معلقة: هل توجد لقطة أصلاً؟ احذفها.
-    try {
-      final snap = await _getJson('$root/joinSnapshot.json');
-      if (snap == null) return false;
-      await _delete('$root/joinSnapshot.json');
-      return true;
-    } catch (_) {
-      return false;
+    // لا دعوات حية ولا طلبات معلقة: حذف joinSnapshot و joinSnapshot_gz إن وجدا.
+    var removedAny = false;
+    for (final node in const ['joinSnapshot.json', 'joinSnapshot_gz.json']) {
+      try {
+        final exists = await _existsShallow('$root/$node');
+        if (exists) {
+          await _delete('$root/$node');
+          removedAny = true;
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.purge_$node', e, stackTrace: st);
+      }
     }
+    return removedAny;
   }
 
   /// (المدير — دفعة 57) ضغط سجل العمليات السحابي: يحذف كل عملية
@@ -6128,6 +7882,77 @@ class CloudJoin {
   /// يحذف من /operations كل عملية entity=message تجاوز server_ts عمرها
   /// المقرر — حمولات المرفقات (base64) تختفي من السحابة نهائياً.
   /// يستدعيها المدير في دورة الصيانة. يعيد عدد العقد المحذوفة.
+  static Future<int> _deleteOperationsByCutoff({
+    required String root,
+    required int cutoffMs,
+    bool chatMessagesOnly = false,
+    int pageSize = 500,
+    int maxBatches = 20,
+  }) async {
+    var removed = 0;
+    final token = await _ensureToken();
+    for (final indexField in const ['server_ts', 'server_time']) {
+      for (var batch = 0; batch < maxBatches; batch++) {
+        Map<String, dynamic>? page;
+        try {
+          Future<http.Response> fetchWithToken(String? tok) {
+            final uri = Uri.parse('$root/operations.json').replace(
+              queryParameters: {
+                'orderBy': jsonEncode(indexField),
+                'endAt': '$cutoffMs',
+                'limitToFirst': '$pageSize',
+                if (tok != null && tok.isNotEmpty) 'auth': tok,
+              },
+            );
+            return _client.get(uri).timeout(const Duration(seconds: 30));
+          }
+
+          var res = await fetchWithToken(token);
+          if (_shouldRefreshTokenOnReject(res.statusCode, res.body)) {
+            final fresh = await FirebaseAuthRest.forceRefreshToken();
+            if (fresh != null && fresh.isNotEmpty) {
+              res = await fetchWithToken(fresh);
+            }
+          }
+          if (res.statusCode == 400 && res.body.contains('Index not defined')) {
+            debugPrint(
+                'CloudJoin._deleteOperationsByCutoff: missing .indexOn for $indexField (skipping full dump)');
+            break;
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) break;
+          final body = res.body.trim();
+          if (body.isEmpty || body == 'null') break;
+          final decoded = jsonDecode(body);
+          page = decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+        } catch (e) {
+          debugPrint('CloudJoin._deleteOperationsByCutoff fetch warning: $e');
+          break;
+        }
+        if (page == null || page.isEmpty) break;
+        final deletePatch = <String, dynamic>{};
+        for (final e in page.entries) {
+          final v = e.value;
+          if (v is! Map) continue;
+          if (chatMessagesOnly && '${v['entity_type'] ?? ''}' != 'message') {
+            continue;
+          }
+          final ts = _extractOpServerMs(v);
+          if (ts <= 0 || ts > cutoffMs) continue;
+          deletePatch[e.key] = null;
+        }
+        if (deletePatch.isEmpty) break;
+        final ok = await _patchJsonChecked(
+          '$root/operations.json',
+          deletePatch,
+        );
+        if (!ok) break;
+        removed += deletePatch.length;
+        if (page.length < pageSize) break;
+      }
+    }
+    return removed;
+  }
+
   static Future<int> purgeOldChatOperations({
     required String backendUrl,
     String workspaceId = 'default',
@@ -6135,53 +7960,11 @@ class CloudJoin {
   }) async {
     final root = _root(backendUrl, workspaceId);
     final cutoffMs = DateTime.now().subtract(ttl).millisecondsSinceEpoch;
-    Map<String, dynamic>? all;
-    try {
-      final token = await _ensureToken();
-      final uri = Uri.parse('$root/operations.json').replace(
-        queryParameters: {
-          'orderBy': jsonEncode('server_ts'),
-          'endAt': '$cutoffMs',
-          if (token != null && token.isNotEmpty) 'auth': token,
-        },
-      );
-      var res = await http.get(uri).timeout(const Duration(seconds: 30));
-      if ((res.statusCode == 401 || res.statusCode == 403) && token != null) {
-        final fresh = await FirebaseAuthRest.forceRefreshToken();
-        if (fresh != null) {
-          final rUri = Uri.parse('$root/operations.json').replace(
-            queryParameters: {
-              'orderBy': jsonEncode('server_ts'),
-              'endAt': '$cutoffMs',
-              'auth': fresh,
-            },
-          );
-          res = await http.get(rUri).timeout(const Duration(seconds: 30));
-        }
-      }
-      if (res.statusCode == 400 && res.body.contains('Index not defined')) {
-        all = await _getJson('$root/operations.json');
-      } else if (res.statusCode >= 200 && res.statusCode < 300) {
-        final d = jsonDecode(res.body);
-        all = d is Map ? Map<String, dynamic>.from(d) : null;
-      }
-    } catch (_) {
-      return 0;
-    }
-    if (all == null || all.isEmpty) return 0;
-    var removed = 0;
-    for (final e in all.entries) {
-      final v = e.value;
-      if (v is! Map) continue;
-      if ('${v['entity_type'] ?? ''}' != 'message') continue;
-      final ts = (v['server_ts'] as num?)?.toInt() ?? 0;
-      if (ts == 0 || ts > cutoffMs) continue;
-      try {
-        await _delete('$root/operations/${Uri.encodeComponent(e.key)}.json');
-        removed++;
-      } catch (_) {}
-    }
-    return removed;
+    return _deleteOperationsByCutoff(
+      root: root,
+      cutoffMs: cutoffMs,
+      chatMessagesOnly: true,
+    );
   }
 
   static Future<int> compactOperations({
@@ -6189,108 +7972,157 @@ class CloudJoin {
     String workspaceId = 'default',
     required int throughTsMs,
   }) async {
+    if (throughTsMs <= 0) return 0;
     final root = _root(backendUrl, workspaceId);
-    Map<String, dynamic>? all;
+    return _deleteOperationsByCutoff(
+      root: root,
+      cutoffMs: throughTsMs,
+      chatMessagesOnly: false,
+    );
+  }
+
+  /// تقليم شواهد حذف الأصناف `/deleted_items` المنتهية (TTL الافتراضي 45 يوماً)
+  /// عبر استعلام مفهرس بـ `limitToFirst=500` وحذف دفعي بـ PATCH.
+  static Future<int> pruneExpiredDeletedItems({
+    required String backendUrl,
+    String workspaceId = 'default',
+    Duration ttl = const Duration(days: 45),
+    int pageSize = 500,
+  }) async {
+    final root = _root(backendUrl, workspaceId);
+    final cutoffMs = DateTime.now().subtract(ttl).millisecondsSinceEpoch;
+    var removed = 0;
+    final token = await _ensureToken();
     try {
-      // ترشيح خادمي إن توفر الفهرس.
-      final token = await _ensureToken();
-      var uri = Uri.parse('$root/operations.json').replace(
-        queryParameters: {
-          'orderBy': jsonEncode('server_ts'),
-          'endAt': '$throughTsMs',
-          if (token != null && token.isNotEmpty) 'auth': token,
-        },
-      );
-      var res = await http.get(uri).timeout(const Duration(seconds: 30));
-      if ((res.statusCode == 401 || res.statusCode == 403) && token != null) {
+      Future<http.Response> fetchWithToken(String? tok) {
+        final uri = Uri.parse('$root/deleted_items.json').replace(
+          queryParameters: {
+            'orderBy': jsonEncode('server_time'),
+            'endAt': '$cutoffMs',
+            'limitToFirst': '$pageSize',
+            if (tok != null && tok.isNotEmpty) 'auth': tok,
+          },
+        );
+        return _client.get(uri).timeout(const Duration(seconds: 20));
+      }
+
+      var res = await fetchWithToken(token);
+      if (_shouldRefreshTokenOnReject(res.statusCode, res.body)) {
         final fresh = await FirebaseAuthRest.forceRefreshToken();
-        if (fresh != null) {
-          uri = Uri.parse('$root/operations.json').replace(
-            queryParameters: {
-              'orderBy': jsonEncode('server_ts'),
-              'endAt': '$throughTsMs',
-              'auth': fresh,
-            },
-          );
-          res = await http.get(uri).timeout(const Duration(seconds: 30));
+        if (fresh != null && fresh.isNotEmpty) {
+          res = await fetchWithToken(fresh);
         }
       }
       if (res.statusCode == 400 && res.body.contains('Index not defined')) {
-        all = await _getJson('$root/operations.json');
-      } else if (res.statusCode >= 200 && res.statusCode < 300) {
-        final d = jsonDecode(res.body);
-        all = d is Map ? Map<String, dynamic>.from(d) : null;
+        debugPrint(
+            'CloudJoin.pruneExpiredDeletedItems: missing .indexOn for deleted_items/server_time');
+        return 0;
       }
-    } catch (_) {
-      return 0;
-    }
-    if (all == null || all.isEmpty) return 0;
-    var removed = 0;
-    for (final e in all.entries) {
-      final v = e.value;
-      if (v is! Map) continue;
-      final ts = (v['server_ts'] as num?)?.toInt() ?? 0;
-      if (ts == 0 || ts > throughTsMs) continue;
-      try {
-        await _delete(
-            '$root/operations/${Uri.encodeComponent(e.key)}.json');
-        removed++;
-      } catch (_) {}
+      if (res.statusCode < 200 || res.statusCode >= 300) return 0;
+      final body = res.body.trim();
+      if (body.isEmpty || body == 'null') return 0;
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return 0;
+      final deletePatch = <String, dynamic>{};
+      for (final e in decoded.entries) {
+        final v = e.value;
+        if (v is! Map) continue;
+        final ts = _extractOpServerMs(v);
+        if (ts <= 0 || ts > cutoffMs) continue;
+        deletePatch['${e.key}'] = null;
+      }
+      if (deletePatch.isEmpty) return 0;
+      final ok = await _patchJsonChecked('$root/deleted_items.json', deletePatch);
+      if (ok) removed = deletePatch.length;
+    } catch (e) {
+      debugPrint('CloudJoin.pruneExpiredDeletedItems warning: $e');
     }
     return removed;
   }
 
   /// (أ-2) تقليم فهرس الدعوات المنتهية — ينظّف المسار الأساسي
   /// `workspaces/_invite_index/invites` والجذر التراثي `/invite_index`.
-  /// يعيد عدد المفاتيح المُقلَّمة.
+  /// عند تمرير `workspaceId` يُقصر الاستعلام على دعوات هذه المنشأة فقط (`orderBy="ws"`).
   static Future<int> pruneExpiredInviteIndex({
     required String backendUrl,
+    String? workspaceId,
   }) async {
     final base = backendUrl.trim().replaceAll(RegExp(r'/+$'), '');
     final now = DateTime.now();
+    final wsFilter = workspaceId?.trim() ?? '';
     var pruned = 0;
 
     Future<void> pruneMap(
-      String listUrl,
-      String Function(String key) entryUrl, {
+      String listUrl, {
       bool refreshOnReject = true,
     }) async {
       Map<String, dynamic>? all;
       try {
-        all = await _getJson(listUrl, refreshOnReject: refreshOnReject);
-      } catch (_) {
+        final token = await _ensureToken();
+        final params = <String, String>{
+          if (wsFilter.isNotEmpty) ...{
+            'orderBy': jsonEncode('ws'),
+            'equalTo': jsonEncode(wsFilter),
+          } else ...{
+            'orderBy': jsonEncode('expiresAt'),
+            'endAt': jsonEncode(now.toUtc().toIso8601String()),
+            'limitToFirst': '100',
+          },
+        };
+        final baseUri = Uri.parse(listUrl).replace(queryParameters: params);
+        var res = await http
+            .get(_authedUrl(baseUri.toString(), token))
+            .timeout(const Duration(seconds: 20));
+        if (refreshOnReject &&
+            _shouldRefreshTokenOnReject(res.statusCode, res.body)) {
+          final fresh = await FirebaseAuthRest.forceRefreshToken();
+          if (fresh != null && fresh.isNotEmpty) {
+            res = await http
+                .get(_authedUrl(baseUri.toString(), fresh))
+                .timeout(const Duration(seconds: 20));
+          }
+        }
+        if (res.statusCode == 400 && res.body.contains('Index not defined')) {
+          debugPrint(
+              'CloudJoin.pruneExpiredInviteIndex: missing index on $listUrl');
+          return;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) return;
+        final body = res.body.trim();
+        if (body.isEmpty || body == 'null') return;
+        final decoded = jsonDecode(body);
+        all = decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L7356', e, stackTrace: st);
         return;
       }
       if (all == null || all.isEmpty) return;
+      final deletePatch = <String, dynamic>{};
       for (final e in all.entries) {
         final v = e.value;
         if (v is! Map) continue;
+        if (wsFilter.isNotEmpty && '${v['ws'] ?? ''}'.trim() != wsFilter) {
+          continue;
+        }
         final exp = DateTime.tryParse('${v['expiresAt'] ?? ''}');
         if (exp != null && now.isBefore(exp)) continue;
-        try {
-          await _delete(entryUrl(e.key), refreshOnReject: refreshOnReject);
-          pruned++;
-        } catch (_) {}
+        deletePatch[e.key] = null;
       }
+      if (deletePatch.isEmpty) return;
+      final ok = await _patchJsonChecked(
+        listUrl,
+        deletePatch,
+        refreshOnReject: refreshOnReject,
+      );
+      if (ok) pruned += deletePatch.length;
     }
 
-    await pruneMap(
-      '$base/workspaces/_invite_index/invites.json',
-      (k) => _workspaceInviteIndexPath(backendUrl, k),
-    );
-    await pruneMap(
-      '$base/invite_index.json',
-      (k) => _inviteIndexPath(backendUrl, k),
-      refreshOnReject: false,
-    );
+    await pruneMap('$base/workspaces/_invite_index/invites.json');
+    await pruneMap('$base/invite_index.json', refreshOnReject: false);
     return pruned;
   }
 
-  /// تقليم طلبات الانضمام التي سُوّي أمرها وانقضت مهلتها (قبولاً أو رفضاً).
-  ///
-  /// يُستدعى من دورة صيانة المدير بجانب `pruneExpiredEvictions` فيمنع
-  /// تراكم `/joinRequests` بلا حذف فوري يُعلّق العضو المنتظر.
-  /// يعيد عدد الطلبات المُقلَّمة.
+  /// تقليم طلبات الانضمام التي سُوّي أمرها وانقضت مهلتها (قبولاً أو رفضاً) بحذف دفعي PATCH.
   static Future<int> pruneStaleJoinRequests({
     required String backendUrl,
     String workspaceId = 'default',
@@ -6298,13 +8130,14 @@ class CloudJoin {
     final root = _root(backendUrl, workspaceId);
     Map<String, dynamic>? all;
     try {
-      all = await _getJson('$root/joinRequests.json');
-    } catch (_) {
+      all = await _getJson('$root/joinRequests.json?orderBy=%22requestedAt%22&limitToFirst=100');
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L7394', e, stackTrace: st);
       return 0;
     }
     if (all == null || all.isEmpty) return 0;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    var pruned = 0;
+    final deletePatch = <String, dynamic>{};
     for (final e in all.entries) {
       final v = e.value;
       if (v is! Map) continue;
@@ -6318,13 +8151,11 @@ class CloudJoin {
         dueMs = exp.millisecondsSinceEpoch;
       }
       if (nowMs < dueMs) continue;
-      try {
-        await _delete(
-            '$root/joinRequests/${Uri.encodeComponent(e.key)}.json');
-        pruned++;
-      } catch (_) {}
+      deletePatch[e.key] = null;
     }
-    return pruned;
+    if (deletePatch.isEmpty) return 0;
+    final ok = await _patchJsonChecked('$root/joinRequests.json', deletePatch);
+    return ok ? deletePatch.length : 0;
   }
 
   /// (المدير — دفعة 56) «حذف نهائي من السجل»: محو كل أثر سحابي لجهاز
@@ -6346,7 +8177,9 @@ class CloudJoin {
     ]) {
       try {
         await _delete(url);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_join.L7439', e, stackTrace: st);
+      }
     }
   }
 
@@ -6357,15 +8190,21 @@ class CloudJoin {
     required String backendUrl,
     required String deviceId,
     String workspaceId = 'default',
+    String? reqKey,
   }) async {
     if (!await repo.isWorkspaceOwner()) {
       throw const CloudJoinException(
           'رفض طلبات الانضمام متاح لمالك المنشأة فقط.');
     }
-    final req =
-        await _getJson(requestPath(backendUrl, workspaceId, deviceId));
-    await _putJson(requestPath(backendUrl, workspaceId, deviceId), {
-      ...?req,
+    final target = await _resolveJoinRequestTarget(
+      backendUrl: backendUrl,
+      workspaceId: workspaceId,
+      deviceId: deviceId,
+      reqKey: reqKey,
+    );
+    await _putJson(requestPath(backendUrl, workspaceId, target.reqKey), {
+      ...?target.req,
+      'deviceId': deviceId,
       'status': 'rejected',
       'rejectedAt': DateTime.now().toIso8601String(),
     }, timeout: const Duration(seconds: 20));
@@ -6413,7 +8252,7 @@ class CloudJoin {
         _getJson('$root/roster/$enc.json').catchError((_) => null),
         _getJson('$root/joinRequests/$enc.json').catchError((_) => null),
         _getJson('$root/evictions/$enc.json').catchError((_) => null),
-        _getJson('$root/logout_requests.json').catchError((_) => null),
+        _getJson('$root/logout_requests.json?orderBy=%22deviceId%22&equalTo=${Uri.encodeQueryComponent('"$targetDevId"')}').catchError((_) => _getJson('$root/logout_requests.json').catchError((_) => null)),
       ]);
 
       final rosterEntry = checks[0];
@@ -6460,7 +8299,9 @@ class CloudJoin {
             '$root/logout_requests/${Uri.encodeComponent(reqId)}/status.json',
             'approved',
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L7559', e, stackTrace: st);
+        }
       }
       for (final delUrl in [
         '$root/roster/$enc.json',
@@ -6471,7 +8312,9 @@ class CloudJoin {
       ]) {
         try {
           await _delete(delUrl);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_join.L7570', e, stackTrace: st);
+        }
       }
       await _deleteMatching(root, 'members', targetDevId);
       if (localDevId.isNotEmpty && localDevId != targetDevId) {
@@ -6484,12 +8327,15 @@ class CloudJoin {
         ]) {
           try {
             await _delete(delUrl);
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_join.L7583', e, stackTrace: st);
+          }
         }
         await _deleteMatching(root, 'members', localDevId);
       }
       return true;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_join.L7588', e, stackTrace: st);
       return false;
     }
   }

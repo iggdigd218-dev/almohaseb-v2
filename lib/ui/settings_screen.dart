@@ -27,18 +27,25 @@ import 'onboarding_screen.dart';
 import '../services/floating_pos_service.dart';
 import 'splash.dart' show SplashScreen;
 import 'trial_ui.dart' show SubscriptionDetailsSection;
+import 'dialogs/inventory_reconcile_dialog.dart';
 import 'update_section.dart';
+import 'widgets/notification_readiness_row.dart';
 import 'account_section.dart';
 import 'profile_dialog.dart' show showAccountProfileDialog;
 import 'appearance_screen.dart';
+import 'data_health_screen.dart';
 import 'join_approval_flow.dart' show startJoinApprovalFlow;
 import 'package:url_launcher/url_launcher.dart';
 import 'logout_flow.dart' show showLogoutRequestsSheet, showSecuredLogout;
 import 'support_chat_screen.dart';
-import 'gemini_assistant_sheet.dart';
 import 'widgets.dart';
+import 'widgets/accounting_settings_sections.dart';
+import 'widgets/first_visit_tip.dart';
 import '../core/cloud_config.dart';
+import '../core/desktop.dart';
+import '../core/diagnostic_logger.dart';
 import '../core/platform_info.dart';
+import 'desktop_widgets.dart';
 
 /// الإعدادات — نقل مفاتيح `settings.js` كاملة، مع حفظ صريح بزر واحد.
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -405,7 +412,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     ref.watch(appLocaleProvider);
     final isVisit = ref.watch(isVisitModeProvider);
     final settings = ref.watch(settingsProvider);
-    final currencies = ref.watch(currenciesProvider).valueOrNull ?? [];
 
     return settings.when(
       loading: () => const Center(
@@ -445,6 +451,84 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       ),
       data: (st) {
         _hydrate(st);
+        return Stack(
+          children: [
+            _SettingsHome(
+              pageCount: 6,
+              pageBuilder: (subCtx, subRef, index) => _buildSettingsPage(
+                subCtx,
+                subRef,
+                index,
+                fallbackSettings: st,
+              ),
+              onSave: isVisit ? null : _saveAll,
+              saving: _saving,
+              isSaving: () => _saving,
+            ),
+            // شريط حفظ عائم يظهر فور أي تعديل غير محفوظ.
+            if (_dirty && !isVisit)
+              Positioned(
+                left: 12,
+                right: 12,
+                bottom: 12,
+                child: Material(
+                  elevation: 6,
+                  borderRadius: BorderRadius.circular(16),
+                  color: AppColors.primaryOf(context),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: _saving ? null : _saveAll,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 14,
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.save_outlined, color: Colors.white),
+                          const SizedBox(width: 10),
+                          const Expanded(
+                            child: Text(
+                              'لديك تعديلات غير محفوظة',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            _saving ? 'جارٍ الحفظ…' : 'حفظ الآن',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// (Fix 2) يبني القسم الفرعي المطلوب حيّاً داخل Consumer خاص بالصفحة الفرعية
+  /// حتى ينعكس كل تبديل Switch/خيار فوراً دون الخروج من الصفحة والعودة.
+  Widget _buildSettingsPage(
+    BuildContext context,
+    WidgetRef ref,
+    int pageIndex, {
+    required Map<String, String> fallbackSettings,
+  }) {
+        ref.watch(appLocaleProvider);
+        ref.watch(currentUserProvider);
+        ref.watch(restaurantAccountingModeProvider);
+        final isVisit = ref.watch(isVisitModeProvider);
+        final st = ref.watch(settingsProvider).valueOrNull ?? fallbackSettings;
+        final currencies = ref.watch(currenciesProvider).valueOrNull ?? [];
         final isRestaurant =
             isRestaurantBusinessActivity(st['businessActivity']);
         // جهاز العضو داخل مجموعة لا يعدّل بيانات المؤسسة — المجموعة حساب
@@ -550,7 +634,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               ListTile(
                                 contentPadding: EdgeInsets.zero,
                                 enabled: !isVisit,
-                                leading: const Icon(Icons.currency_exchange),
                                 title: const Text('العملة الافتراضية'),
                                 subtitle: Text(st['defaultCurrency'] ?? 'YER'),
                                 trailing: const Icon(Icons.chevron_left),
@@ -838,7 +921,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 contentPadding: EdgeInsets.zero,
                                 enabled: !isVisit,
                                 leading: const Icon(Icons.pin_outlined),
-                                title: const Text('رمز مشرف نقطة البيع (POS Master PIN)'),
+                                title: const Text('رمز مشرف نقطة البيع'),
                                 subtitle: Text(
                                   (st['pos.master_pin'] ?? '').trim().isEmpty
                                       ? 'غير معيّن — مطلوب للموافقة على الخصومات الاستثنائية'
@@ -865,7 +948,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                         final saved = await showDialog<String>(
                                           context: context,
                                           builder: (ctx) => AlertDialog(
-                                            title: const Text('رمز مشرف نقطة البيع (PIN)'),
+                                            title: const Text('رمز مشرف نقطة البيع'),
                                             content: TextField(
                                               controller: ctrl,
                                               obscureText: true,
@@ -929,6 +1012,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       },
                               ),
                             ],
+                          ),
+                          InvoiceSettingsSections(
+                            settings: st,
+                            enabled: !isVisit,
                           ),
                         ]),
                         // [بطاقة الأمان والنسخ الاحتياطي وإعادة الضبط]
@@ -1095,7 +1182,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             const SizedBox(height: 12),
                           ],
                           const _Collapsible(
-                            title: 'إشعارات المبيعات والورديات وجاهزية الخلفية',
+                            title: 'الإشعارات اليومية والدوام',
                             icon: Icons.notifications_active_outlined,
                             color: Color(0xFF0284C7),
                             children: [_DailyAndShiftNotificationsSection()],
@@ -1119,7 +1206,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               hasEmailLinked) ...[
                             const SizedBox(height: 18),
                             const _Collapsible(
-                              title: 'حساب المؤسسة (Google)',
+                              title: 'حساب المؤسسة',
                               icon: Icons.account_circle_outlined,
                               color: Color(0xFF059669),
                               children: [AccountSection()],
@@ -1158,9 +1245,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     ),
                                     title: const Text('طلبات خروج الموظفين'),
                                     subtitle: const Text(
-                                      'مراجعة والموافقة على طلبات تسجيل خروج أو مغادرة أعضاء المنشأة.',
-                                      style: TextStyle(
-                                          fontSize: 11.5, height: 1.5),
+                                      'مراجعة طلبات مغادرة الأعضاء',
+                                      style: TextStyle(fontSize: 11.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_left),
                                     onTap: isVisit
@@ -1179,9 +1265,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       title: const Text(
                                           'إشعارات فورية لكل عمليات الأجهزة'),
                                       subtitle: const Text(
-                                        'تنبيه خارجي بصوت التطبيق على جهاز المدير عند كل عملية بيع أو سند أو حركة من الأجهزة الأخرى.',
-                                        style: TextStyle(
-                                            fontSize: 11.5, height: 1.5),
+                                        'تنبيه فوري بعمليات الأجهزة الأخرى',
+                                        style: TextStyle(fontSize: 11.5),
                                       ),
                                       value: (st['notify.ownerAllPeerOps'] ??
                                               '1') ==
@@ -1285,8 +1370,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     color: Color(0xFF128C4B),
                                   ),
                                   onTap: () async {
+                                    final storeName =
+                                        (st['businessName'] ?? '').trim();
+                                    final supportMsg = storeName.isEmpty
+                                        ? 'السلام عليكم، أحتاج الدعم الفني لتطبيق المحاسب (Almohaseb) — الإصدار: $appFullVersion'
+                                        : 'السلام عليكم، أحتاج الدعم الفني لتطبيق المحاسب (Almohaseb) — المنشأة: $storeName — الإصدار: $appFullVersion';
                                     final uri = Uri.parse(
-                                      'https://wa.me/967774190040?text=${Uri.encodeComponent('السلام عليكم، أحتاج الدعم الفني لتطبيق المحاسب.')}',
+                                      'https://wa.me/967774190040?text=${Uri.encodeComponent(supportMsg)}',
                                     );
                                     final ok = await canLaunchUrl(uri);
                                     if (ok) {
@@ -1323,9 +1413,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       style: TextStyle(fontWeight: FontWeight.w800),
                                     ),
                                     subtitle: const Text(
-                                      'اربط حساب Google لتحويل منشأتك المحلية إلى منشأة سحابية ورفع كافة سجلاتك الحالية كلقطة تأسيسية (Seed Snapshot) لتصبح المدير المالك دون فقدان أي عملية.',
-                                      style: TextStyle(
-                                          fontSize: 11.5, height: 1.5),
+                                      'ربط الحساب لرفع بياناتك السحابية بأمان',
+                                      style: TextStyle(fontSize: 11.5),
                                     ),
                                     trailing: const Icon(Icons.chevron_left),
                                     onTap: isVisit
@@ -1462,6 +1551,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           // (PR-2) صيانة المخزون — للمالك/المدير أو الوضع
                           // المستقل: إعادة مطابقة الأرصدة من السجل التاريخي
                           // ودفع التصحيحات للسحابة فوراً (مخفي لنشاط المطاعم).
+                          if (canEditOrg) ...[
+                            const SizedBox(height: 18),
+                            const _Collapsible(
+                              title: 'فحص صحة البيانات',
+                              icon: Icons.monitor_heart_outlined,
+                              color: Color(0xFF059669),
+                              children: [_DataHealthCard()],
+                            ),
+                          ],
                           if (canEditOrg && !isRestaurant) ...[
                             const SizedBox(height: 18),
                             const _Collapsible(
@@ -1471,8 +1569,108 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               children: [_InventoryMaintenanceCard()],
                             ),
                           ],
-                          const UpdateSection(),
                           const SizedBox(height: 18),
+                          Card(
+                            child: ListTile(
+                              leading: const Icon(
+                                Icons.explore_outlined,
+                                color: Color(0xFF475569),
+                              ),
+                              title: const Text('إعادة الجولة التعريفية'),
+                              subtitle: const Text(
+                                'إظهار التلميحات وبطاقة «بدايتك السريعة» مجدداً',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                              trailing: const Icon(Icons.chevron_left),
+                              onTap: () async {
+                                await FirstVisitTips.resetAll();
+                                if (context.mounted) {
+                                  showSnack(
+                                    context,
+                                    'تمت إعادة تفعيل الجولة التعريفية بنجاح',
+                                  );
+                                }
+                              },
+                            ),
+                          ),
+                        ]),
+                        // [صفحة جهاز العمل ومعلومات التحديث]
+                        _tabPage([
+                          Consumer(
+                            builder: (ctx, rref, _) {
+                              final stMap = rref.watch(settingsProvider).valueOrNull ?? const {};
+                              final wsModeCur = rref.watch(workspaceModeProvider).valueOrNull ?? 'standalone';
+                              final isLinked = wsModeCur != 'standalone';
+                              final devName = rref.watch(ownDeviceNameProvider).valueOrNull ?? (isLinked ? 'جهاز عضو بالمنشأة' : 'جهاز محلي');
+                              final curU = rref.watch(currentUserProvider).valueOrNull;
+                              final ownDevId = (stMap['sync.deviceId'] ?? '').trim();
+                              return Card(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Container(
+                                            width: 44,
+                                            height: 44,
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF0284C7).withValues(alpha: 0.12),
+                                              borderRadius: BorderRadius.circular(12),
+                                            ),
+                                            child: const Icon(Icons.devices_rounded, color: Color(0xFF0284C7), size: 24),
+                                          ),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  devName,
+                                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  'المستخدم: ${curU?.name ?? "عضو"} (${curU?.role.label ?? "مستخدم"})',
+                                                  style: TextStyle(fontSize: 12, color: AppColors.text2Of(ctx)),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                            decoration: BoxDecoration(
+                                              color: (isLinked ? const Color(0xFF10B981) : const Color(0xFF64748B)).withValues(alpha: 0.12),
+                                              borderRadius: BorderRadius.circular(8),
+                                            ),
+                                            child: Text(
+                                              isLinked ? 'متصل بالمنشأة' : 'محلي',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w800,
+                                                color: isLinked ? const Color(0xFF10B981) : const Color(0xFF64748B),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      if (ownDevId.isNotEmpty) ...[
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          'معرف الجهاز: $ownDevId',
+                                          style: TextStyle(fontSize: 11, color: AppColors.text3Of(ctx)),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 12),
+                          const UpdateSection(),
+                          const SizedBox(height: 14),
                           Card(
                             child: Padding(
                               padding: const EdgeInsets.all(16),
@@ -1480,8 +1678,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 children: [
                                   Text(
                                     'المحاسب',
-                                    style:
-                                        Theme.of(context).textTheme.titleMedium,
+                                    style: Theme.of(context).textTheme.titleMedium,
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
@@ -1491,97 +1688,63 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                       color: AppColors.text3Of(context),
                                     ),
                                   ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    'موجب (+) = مستحق لنا «عليه»  ·  سالب (−) = مستحق منا «له»',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      height: 1.6,
-                                      color: AppColors.text3Of(context),
-                                    ),
-                                  ),
                                 ],
                               ),
                             ),
                           ),
                         ]),
+                        // [صفحة إعدادات المحاسبة — PR-D البند أ/2]
+                        AccountingSettingsPage(
+                          settings: st,
+                          enabled: !isVisit,
+                        ),
         ];
-        return Stack(
-          children: [
-            _SettingsHome(
-              pages: pageBodies,
-              onSave: isVisit ? null : _saveAll,
-              saving: _saving,
-            ),
-              // شريط حفظ عائم يظهر فور أي تعديل غير محفوظ.
-              if (_dirty && !isVisit)
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 12,
-                  child: Material(
-                    elevation: 6,
-                    borderRadius: BorderRadius.circular(16),
-                    color: AppColors.primaryOf(context),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(16),
-                      onTap: _saving ? null : _saveAll,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 14,
-                        ),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.save_outlined,
-                                color: Colors.white),
-                            const SizedBox(width: 10),
-                            const Expanded(
-                              child: Text(
-                                'لديك تعديلات غير محفوظة',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              _saving ? 'جارٍ الحفظ…' : 'حفظ الآن',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-          ],
-        );
-      },
-    );
+        if (pageIndex < 0 || pageIndex >= pageBodies.length) {
+          return const SizedBox.shrink();
+        }
+        return pageBodies[pageIndex];
   }
 
   /// (3.70.0) صفحة تبويب: بطاقات مستقلة دائمة الظهور — وإن حجبت
   /// البطاقات حسب نوع الحساب/الدور تظهر حالة فارغة مهذبة.
   Widget _tabPage(List<Widget> children) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 120),
-      children: children.isEmpty
-          ? [
-              const Padding(
-                padding: EdgeInsets.only(top: 48),
-                child: EmptyState(
-                  icon: Icons.tune_rounded,
-                  title: 'لا خيارات متاحة هنا',
-                  message: 'هذا القسم غير متاح لنوع حسابك أو دورك الحالي.',
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isDesktop = isDesktopLayout(context);
+        final list = ListView(
+          padding: EdgeInsets.fromLTRB(
+            isDesktop ? 24 : 14,
+            isDesktop ? 18 : 14,
+            isDesktop ? 24 : 14,
+            120,
+          ),
+          children: children.isEmpty
+              ? [
+                  const Padding(
+                    padding: EdgeInsets.only(top: 48),
+                    child: EmptyState(
+                      icon: Icons.tune_rounded,
+                      title: 'لا خيارات متاحة هنا',
+                      message: 'هذا القسم غير متاح لنوع حسابك أو دورك الحالي.',
+                    ),
+                  ),
+                ]
+              : children,
+        );
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        final content = isDesktop
+            ? Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 920),
+                  child: list,
                 ),
-              ),
-            ]
-          : children,
+              )
+            : list;
+        return ColoredBox(
+          color: isDark ? AppColors.dBg : Colors.white,
+          child: content,
+        );
+      },
     );
   }
 
@@ -1961,172 +2124,341 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 /// (3.98.34) الشاشة الرئيسية للإعدادات: قائمة بطاقات عمودية، كل بطاقة
 /// تفتح صفحة مستقلة (لا تبويبات أفقية ولا تكرار لبطاقات المظهر).
 class _SettingsHome extends ConsumerWidget {
-  final List<Widget> pages;
+  final int pageCount;
+  final Widget Function(BuildContext context, WidgetRef ref, int index)
+      pageBuilder;
   final VoidCallback? onSave;
   final bool saving;
+  final bool Function()? isSaving;
   const _SettingsHome({
-    required this.pages,
+    required this.pageCount,
+    required this.pageBuilder,
     this.onSave,
     this.saving = false,
+    this.isSaving,
   });
 
   static const _items = <(String, String, IconData, Color, int)>[
     (
       'بيانات المؤسسة',
-      'الاسم التجاري والنشاط وبيانات التواصل والعنوان',
+      'الاسم والنشاط والتواصل',
       Icons.storefront_outlined,
       Color(0xFF2563EB),
       0,
     ),
     (
       'الفواتير والبيع',
-      'العملة والترقيم وخيارات الفاتورة ونقطة البيع',
+      'العملة والترقيم ونقطة البيع',
       Icons.receipt_long_outlined,
-      Color(0xFF7C3AED),
+      Color(0xFF475569),
       1,
     ),
     (
-      'المظهر والأصوات',
-      'الوضع الليلي والنهاري وحجم الخط والأصوات والاهتزاز',
+      'المظهر واللغة',
+      'اللغة والمظهر وحجم الخط والأصوات',
       Icons.palette_outlined,
-      Color(0xFFDB2777),
+      Color(0xFF475569),
       -1,
     ),
     (
-      'المساعد الذكي (Gemini)',
-      'محادثة ذكية لإدارة الفواتير والأرصدة والأصناف والأوامر الصوتية',
-      Icons.smart_toy_rounded,
-      Color(0xFF10B981),
-      -2,
-    ),
-    (
       'الأمان',
-      'قفل الشاشة والبصمة والنسخ الاحتياطي وإعادة الضبط',
+      'القفل والبصمة وإعادة الضبط',
       Icons.security_outlined,
-      Color(0xFF059669),
+      Color(0xFF475569),
       2,
     ),
     (
       'النظام والمزامنة',
-      'الإشعارات اليومية والورديات والمزامنة وربط الأجهزة والتحديث',
+      'الإشعارات والمزامنة والدعم',
       Icons.hub_outlined,
-      Color(0xFFEA580C),
+      Color(0xFF475569),
       3,
+    ),
+    (
+      'إعدادات المحاسبة',
+      'المخزن والصندوق والتقريب والسنة المالية',
+      Icons.account_balance_outlined,
+      Color(0xFF0F766E),
+      5,
+    ),
+    (
+      'جهاز العمل والتحديثات',
+      'معلومات الجهاز وتحديثات التطبيق',
+      Icons.devices_other_rounded,
+      Color(0xFF0284C7),
+      4,
     ),
   ];
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isOwner = ref.watch(isOwnerProvider).valueOrNull ?? false;
+    final devRole = ref.watch(deviceRoleProvider).valueOrNull?.role;
+    final wsMode = ref.watch(workspaceModeProvider).valueOrNull ?? 'standalone';
+    final isOwnerAsync = ref.watch(isOwnerProvider).valueOrNull;
+    final isOwner = (wsMode == 'member') ? false : (isOwnerAsync ?? true);
     final curUser = ref.watch(currentUserProvider).valueOrNull;
-    final isAdmin = isOwner || curUser == null || curUser.role == UserRole.admin;
-    final visibleItems = _items.where((it) => it.$5 != -2 || isAdmin).toList();
+    final isDeputy = !isOwner &&
+        (curUser?.role == UserRole.agent || devRole == UserRole.agent);
+    final isAdmin = isDeputy ||
+        ((wsMode == 'member')
+            ? false
+            : (curUser != null
+                ? (curUser.role == UserRole.admin ||
+                    curUser.role == UserRole.agent)
+                : isOwner));
+    final isAccountant = curUser?.role == UserRole.accountant;
+    final canInvoices = isAdmin || isAccountant || (curUser?.can('edit_tx') ?? false);
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 40),
-      children: [
-        const Padding(
-          padding: EdgeInsets.only(bottom: 10),
-          child: LanguageSelectorCard(),
-        ),
-        for (final it in visibleItems)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: Material(
-              color: AppColors.surfaceOf(context),
-              borderRadius: BorderRadius.circular(AppRadius.card),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: () {
-                  if (it.$5 == -2) {
-                    openGeminiAssistantSheet(context, ref);
-                    return;
-                  }
-                  if (it.$5 < 0) {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const AppearanceScreen(),
+    final settingsMap =
+        ref.watch(settingsProvider).valueOrNull ?? const <String, String>{};
+    final isRestaurant =
+        isRestaurantBusinessActivity(settingsMap['businessActivity']);
+    final accountingMode = ref.watch(restaurantAccountingModeProvider);
+    final canAccounting =
+        (isAdmin || isAccountant) && !(isRestaurant && !accountingMode);
+    final visibleItems = _items.where((it) {
+      if (it.$5 == 0 || it.$5 == 2 || it.$5 == 3) return isAdmin;
+      if (it.$5 == 1) return canInvoices;
+      if (it.$5 == 5) return canAccounting;
+      return true; // المظهر واللغة وجهاز العمل والتحديثات متاحة للجميع
+    }).toList();
+    final isDesktop = isDesktopLayout(context);
+
+    void openItem((String, String, IconData, Color, int) it) {
+      if (it.$5 < 0) {
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => const AppearanceScreen(),
+          ),
+        );
+        return;
+      }
+      if (it.$5 >= pageCount) return;
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (subCtx) => Consumer(
+            builder: (subCtx, subRef, _) {
+              final savingNow = isSaving?.call() ?? saving;
+              return Scaffold(
+                backgroundColor: Theme.of(subCtx).brightness == Brightness.dark
+                    ? AppColors.dBg
+                    : Colors.white,
+                appBar: AppBar(
+                  backgroundColor: Theme.of(subCtx).brightness == Brightness.dark
+                      ? AppColors.dSurface
+                      : Colors.white,
+                  surfaceTintColor: Colors.transparent,
+                  title: Text(subCtx.tr(it.$1)),
+                  actions: [
+                    if (onSave != null && (it.$5 == 0 || it.$5 == 1))
+                      IconButton(
+                        tooltip: subCtx.tr('حفظ التعديلات'),
+                        icon: const Icon(Icons.save_outlined),
+                        onPressed: savingNow ? null : onSave,
                       ),
-                    );
-                    return;
-                  }
-                  if (it.$5 >= pages.length) return;
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => Scaffold(
-                        appBar: AppBar(
-                          title: Text(context.tr(it.$1)),
-                          actions: [
-                            if (onSave != null)
-                              IconButton(
-                                tooltip: context.tr('حفظ التعديلات'),
-                                icon: const Icon(Icons.save_outlined),
-                                onPressed: saving ? null : onSave,
+                  ],
+                ),
+                body: pageBuilder(subCtx, subRef, it.$5),
+              );
+            },
+          ),
+        ),
+      );
+    }
+
+    if (isDesktop) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1120),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(4, 4, 4, 36),
+            children: [
+              DesktopPageHeader(
+                icon: Icons.settings_outlined,
+                title: 'الإعدادات والنظام',
+                subtitle: isAdmin
+                    ? 'تهيئة بيانات المنشأة، الفواتير، المظهر، الأمان، والمزامنة السحابية'
+                    : 'تخصيص اللغة، المظهر، الوضع الليلي، الأصوات، ومعلومات الجهاز',
+                actions: [
+                  if (onSave != null && (isAdmin || canInvoices))
+                    FilledButton.icon(
+                      onPressed: saving ? null : onSave,
+                      icon: saving
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
                               ),
-                          ],
-                        ),
-                        body: pages[it.$5],
+                            )
+                          : const Icon(Icons.save_outlined, size: 18),
+                      label: Text(
+                        context.tr(saving ? 'جارٍ الحفظ…' : 'حفظ التعديلات'),
                       ),
                     ),
+                ],
+              ),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final cols = constraints.maxWidth >= 680 ? 2 : 1;
+                  final cardW =
+                      (constraints.maxWidth - (12 * (cols - 1))) / cols;
+                  return Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
+                    children: [
+                      for (final it in visibleItems)
+                        SizedBox(
+                          width: cardW,
+                          child: Material(
+                            color: AppColors.surfaceOf(context),
+                            borderRadius: BorderRadius.circular(14),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: () => openItem(it),
+                              child: Container(
+                                decoration: desktopPanelDecoration(
+                                  context,
+                                  radius: 14,
+                                  color: Colors.transparent,
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 16,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      it.$3,
+                                      size: 22,
+                                      color: Theme.of(context).brightness == Brightness.dark
+                                          ? AppColors.text2Of(context)
+                                          : const Color(0xFF475569),
+                                    ),
+                                    const SizedBox(width: 14),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            context.tr(it.$1),
+                                            style: const TextStyle(
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            context.tr(it.$2),
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              height: 1.4,
+                                              color: AppColors.text2Of(context),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Icon(
+                                      Directionality.of(context) ==
+                                              TextDirection.ltr
+                                          ? Icons.chevron_right
+                                          : Icons.chevron_left,
+                                      size: 20,
+                                      color: AppColors.text3Of(context),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   );
                 },
-                child: Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(AppRadius.card),
-                    boxShadow: AppShadows.card(Theme.of(context).colorScheme),
-                  ),
-                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: it.$4.withValues(alpha: .12),
-                          borderRadius: BorderRadius.circular(11),
-                        ),
-                        child: Icon(it.$3, size: 19, color: it.$4),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              context.tr(it.$1),
-                              style: const TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w800,
-                              ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bg = isDark ? AppColors.dBg : Colors.white;
+    final rowBg = isDark ? AppColors.dSurface : Colors.white;
+    final dividerColor = Theme.of(context).dividerColor.withValues(alpha: 0.45);
+    return Container(
+      color: bg,
+      child: ListView.separated(
+        padding: const EdgeInsets.fromLTRB(0, 6, 0, 32),
+        itemCount: visibleItems.length,
+        separatorBuilder: (_, __) => Divider(
+          height: 1,
+          indent: 52,
+          endIndent: 16,
+          color: dividerColor,
+        ),
+        itemBuilder: (context, idx) {
+          final it = visibleItems[idx];
+          return Material(
+            color: rowBg,
+            child: InkWell(
+              onTap: () => openItem(it),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+                child: Row(
+                  children: [
+                    Icon(
+                      it.$3,
+                      size: 21,
+                      color: isDark
+                          ? AppColors.text2Of(context)
+                          : const Color(0xFF475569),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            context.tr(it.$1),
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
                             ),
-                            const SizedBox(height: 2),
-                            Text(
-                              context.tr(it.$2),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                height: 1.35,
-                                color: AppColors.text2Of(context),
-                              ),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            context.tr(it.$2),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: AppColors.text2Of(context),
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                      Icon(
-                        Directionality.of(context) == TextDirection.ltr
-                            ? Icons.chevron_right
-                            : Icons.chevron_left,
-                        size: 20,
-                        color: AppColors.text3Of(context),
-                      ),
-                    ],
-                  ),
+                    ),
+                    Icon(
+                      Directionality.of(context) == TextDirection.ltr
+                          ? Icons.chevron_right_rounded
+                          : Icons.chevron_left_rounded,
+                      size: 20,
+                      color: AppColors.text3Of(context),
+                    ),
+                  ],
                 ),
               ),
             ),
-          ),
-      ],
+          );
+        },
+      ),
     );
   }
 }
@@ -2152,51 +2484,44 @@ class _Collapsible extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = color ?? AppColors.primaryOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final dividerColor = Theme.of(context).dividerColor.withValues(alpha: 0.45);
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
-        color: AppColors.surfaceOf(context),
-        // (2026-09-24) هوية حديثة: ظل ناعم خفيف بدل الحدود السميكة.
-        borderRadius: BorderRadius.circular(AppRadius.card),
-        boxShadow: AppShadows.card(Theme.of(context).colorScheme),
+        color: isDark ? AppColors.dSurface : Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: dividerColor),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 2),
+            padding: const EdgeInsets.fromLTRB(14, 11, 14, 9),
             child: Row(
               children: [
-                // أيقونة دائرية ملوّنة داخل الكرت المجمّع.
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: c.withValues(alpha: .12),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(icon, color: c, size: 22),
+                Icon(
+                  icon,
+                  color: isDark ? AppColors.text2Of(context) : const Color(0xFF475569),
+                  size: 19,
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 9),
                 Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        context.tr(title),
-                        style: const TextStyle(
-                            fontWeight: FontWeight.w800, fontSize: 15),
-                      ),
-                    ],
+                  child: Text(
+                    context.tr(title),
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 14,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
+          Divider(height: 1, color: dividerColor),
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
             child: Column(
-              // (2026-09-24) كل سطر يحمل أيقونة دائرية ملوّنة متناسقة.
               children: [for (final w in children) _decorate(w, c)],
             ),
           ),
@@ -2210,11 +2535,10 @@ class _Collapsible extends StatelessWidget {
     if (child is SwitchListTile) {
       final sec = child.secondary;
       if (sec is Icon) {
-        final col = sec.color ?? c;
-        return SwitchListTile(
+                return SwitchListTile(
           key: child.key,
           contentPadding: EdgeInsets.zero,
-          secondary: _RoundIcon(icon: sec.icon!, color: col),
+          secondary: _RoundIcon(icon: sec.icon!),
           title: child.title,
           subtitle: child.subtitle,
           value: child.value,
@@ -2226,11 +2550,10 @@ class _Collapsible extends StatelessWidget {
     if (child is ListTile) {
       final lead = child.leading;
       if (lead is Icon) {
-        final col = lead.color ?? c;
-        return ListTile(
+                return ListTile(
           key: child.key,
           contentPadding: EdgeInsets.zero,
-          leading: _RoundIcon(icon: lead.icon!, color: col),
+          leading: _RoundIcon(icon: lead.icon!),
           title: child.title,
           subtitle: child.subtitle,
           trailing: child.trailing,
@@ -2246,21 +2569,19 @@ class _Collapsible extends StatelessWidget {
 
 /// أيقونة دائرية ملوّنة بخلفية باستيل ناعمة — عنصر الهوية في القوائم.
 class _RoundIcon extends StatelessWidget {
-  const _RoundIcon({required this.icon, required this.color});
+  const _RoundIcon({required this.icon});
 
   final IconData icon;
-  final Color color;
 
   @override
-  Widget build(BuildContext context) => Container(
-        width: 36,
-        height: 36,
-        decoration: BoxDecoration(
-          color: color.withValues(alpha: .12),
-          shape: BoxShape.circle,
-        ),
-        child: Icon(icon, color: color, size: 19),
-      );
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Icon(
+      icon,
+      color: isDark ? AppColors.text2Of(context) : const Color(0xFF475569),
+      size: 20,
+    );
+  }
 }
 
 /// خيار «تهيئة المجموعة من الصفر» — جهاز المدير فقط:
@@ -2745,8 +3066,12 @@ class _DeleteAccountTileState extends ConsumerState<_DeleteAccountTile> {
         // فك ربط Google إن وُجد (أفضل جهد — الجدول يُمحى محلياً على أي حال).
         try {
           await GoogleAuthService(db).signOut();
-        } catch (_) {}
-      } catch (_) {}
+        } catch (e) {
+          DiagnosticLogger.instance.recordError('settings.delete_account.sign_out', e);
+        }
+      } catch (e) {
+        DiagnosticLogger.instance.recordError('settings.delete_account.cloud', e);
+      }
       // 2) المحلي: مسح كامل (ملف القاعدة + الوسائط + ملفات الاقتران).
       await FactoryReset.wipeAllLocalData();
       Sfx.success();
@@ -3115,7 +3440,7 @@ class _FloatingPosSectionState extends State<_FloatingPosSection> {
                   child: Text(
                     'يمكنك أيضاً تفعيل واستخدام الميزة مباشرة من لوحة '
                     'الإعدادات السريعة (الستارة) أعلى هاتفك عبر بلاطة '
-                    '«استعلام نكسورا».',
+                    '«استعلام المحاسب».',
                     style: TextStyle(fontSize: 10.5, height: 1.6),
                   ),
                 ),
@@ -3244,50 +3569,96 @@ class _LeavePendingDialogState extends State<_LeavePendingDialog> {
   }
 }
 
-/// (PR-2) بطاقة «إعادة مطابقة المخزون» — صيانة يدوية للمالك/المدير:
-/// تعيد احتساب رصيد كل صنف من الكمية الافتتاحية وسجل حركات المخزون
-/// وصافي مبيعات ومرتجعات الفواتير، ثم ترفع الأرصدة المصحّحة إلى السحابة
-/// فوراً — فتتطابق عليها بقية الأجهزة (بما فيها المثبّتة مسبقاً).
+/// (المرحلة 5) بطاقة فتح شاشة «فحص صحة البيانات» — للمالك/المدير فقط، قراءة فقط 100%.
+class _DataHealthCard extends StatelessWidget {
+  const _DataHealthCard();
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: ListTile(
+        leading: const Icon(
+          Icons.monitor_heart_outlined,
+          color: Color(0xFF059669),
+        ),
+        title: const Text('فحص صحة البيانات'),
+        subtitle: const Text(
+          'مطابقة الأرصدة والمخازن والمزامنة (قراءة فقط)',
+          style: TextStyle(fontSize: 11.5),
+        ),
+        trailing: const Icon(Icons.chevron_left),
+        onTap: () {
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => const DataHealthScreen(),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// (المرحلة 1) بطاقة «إعادة مطابقة المخزون» على خطوتين:
+/// (أ) معاينة جدول الفروقات فقط (الاسم | الحالي | المقترح | الفرق | السبب) بدون أي كتابة.
+/// (ب) اعتماد وتطبيق للمالك/المدير فقط مع أخذ لقطة أمان مسبقة قبل التطبيق.
 class _InventoryMaintenanceCard extends ConsumerWidget {
   const _InventoryMaintenanceCard();
 
   Future<void> _run(BuildContext context, WidgetRef ref) async {
     if (ref.read(isVisitModeProvider) || ref.read(repoProvider).isVisitMode) {
-      showSnack(context, 'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لصيانة المخزون', error: true);
+      showSnack(
+        context,
+        'وضع الزيارة للمعاينة فقط — أنهِ الزيارة لصيانة المخزون',
+        error: true,
+      );
       return;
     }
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('إعادة مطابقة المخزون'),
-        content: const Text(
-          'سيُعاد احتساب رصيد كل صنف من الكمية الافتتاحية عند إنشائه وسجل '
-          'حركات المخزون وصافي مبيعات ومرتجعات الفواتير غير المحذوفة.\n\n'
-          'الأرصدة المصحّحة تُرفع إلى السحابة فوراً لتتطابق عليها كل الأجهزة. '
-          'الإجراء آمن ومتوافق: الأصناف السليمة لا تتغير.',
-          textAlign: TextAlign.start,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('إلغاء'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('مطابقة الآن'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
     final repo = ref.read(repoProvider);
+    final isOwner = await repo.isWorkspaceOwner();
+
     try {
-      final fixed = await repo.reconcileInventory(pushToCloud: true);
+      final preview = await repo.previewInventoryReconciliation();
+      if (!context.mounted) return;
+      if (preview.isEmpty) {
+        showSnack(context, 'المخزون مطابق بالفعل — لا توجد أي فروقات');
+        return;
+      }
+
+      var baselinedCount = 0;
+      final selectedIds = await InventoryReconcileDialog.show(
+        context,
+        preview: preview,
+        isOwner: isOwner,
+        onBaselineCurrentInventory: isOwner
+            ? () async {
+                baselinedCount = await repo.baselineCurrentInventoryAsTruth(
+                  createSafetySnapshot: true,
+                );
+              }
+            : null,
+      );
+      if (baselinedCount > 0) {
+        if (!context.mounted) return;
+        showSnack(
+          context,
+          'تم أخذ لقطة أمان واعتماد المخزون الحالي كخط أساس موثّق لـ $baselinedCount صنفاً دون تغيير أي كمية.',
+        );
+        return;
+      }
+      if (selectedIds == null || selectedIds.isEmpty || !isOwner) return;
+
+      final fixed = await repo.reconcileInventory(
+        pushToCloud: true,
+        managerApproved: true,
+        createSafetySnapshot: true,
+        selectedItemIds: selectedIds,
+      );
       if (!context.mounted) return;
       showSnack(
         context,
         fixed > 0
-            ? 'تمت المطابقة: صُحّح $fixed صنفاً ورُفعت الأرصدة إلى السحابة'
+            ? 'تم أخذ لقطة أمان وتطبيق المطابقة للمحدد: صُحّح $fixed صنفاً ورُفعت الأرصدة للسحابة'
             : 'المخزون مطابق بالفعل — لا حاجة لأي تصحيح',
       );
     } catch (e) {
@@ -3302,14 +3673,14 @@ class _InventoryMaintenanceCard extends ConsumerWidget {
     return Card(
       child: ListTile(
         enabled: !isVisit,
-        leading: const Icon(Icons.fact_check_outlined,
-            color: Color(0xFF0284C7)),
+        leading: const Icon(
+          Icons.fact_check_outlined,
+          color: Color(0xFF0284C7),
+        ),
         title: const Text('إعادة مطابقة المخزون'),
         subtitle: const Text(
-          'تصحيح الأرصدة من السجل التاريخي (الافتتاحية + الحركات ± صافي '
-          'الفواتير) ورفعها للسحابة — يعالج تصفير المخزون بعد إعادة '
-          'التثبيت والتباعد القديم بين الأجهزة.',
-          style: TextStyle(fontSize: 11.5, height: 1.5),
+          'معاينة الفروقات واعتماد المحدد فقط مع لقطة أمان',
+          style: TextStyle(fontSize: 11.5),
         ),
         trailing: const Icon(Icons.chevron_left),
         onTap: isVisit ? null : () => _run(context, ref),
@@ -3455,10 +3826,10 @@ class _DailyAndShiftNotificationsSectionState
             key: const ValueKey('settings_shift_notify_switch'),
             contentPadding: EdgeInsets.zero,
             secondary: const Icon(Icons.schedule_rounded, color: Color(0xFF0284C7)),
-            title: const Text('تنبيهات موعد انتهاء الدوام (إعداد ثانوي اختياري)'),
+            title: const Text('تنبيه نهاية الدوام'),
             subtitle: const Text(
-              'الوضع الأساسي يعتمد إغلاق الوردية عند تسليمها أو تبديل المستخدم؛ فعّل هذا الخيار فقط للتذكير التلقائي عند وقت محدد.',
-              style: TextStyle(fontSize: 11.5, height: 1.45),
+              'تذكير اختياري في وقت محدد',
+              style: TextStyle(fontSize: 11.5),
             ),
             value: cfg.shiftEnabled,
             onChanged: isVisit
@@ -3477,11 +3848,10 @@ class _DailyAndShiftNotificationsSectionState
               contentPadding: EdgeInsets.zero,
               enabled: !isVisit,
               leading: const Icon(Icons.access_time_filled_rounded, color: Color(0xFF0EA5E9)),
-              title: const Text('الوقت الاختياري لتنبيه نهاية الدوام'),
+              title: const Text('موعد تنبيه نهاية الدوام'),
               subtitle: Text(
-                'الموعد الاختياري: ${cfg.arabicShiftTimeLabel} (${cfg.formattedShiftDefaultTime}) '
-                '— ويمكن تخصيصه لكل مستخدم من شاشة المستخدمين.',
-                style: const TextStyle(fontSize: 11.5, height: 1.45),
+                cfg.arabicShiftTimeLabel,
+                style: const TextStyle(fontSize: 11.5),
               ),
               trailing: const Icon(Icons.chevron_left),
               onTap: isVisit
@@ -3543,38 +3913,14 @@ class _DailyAndShiftNotificationsSectionState
           ),
         ),
         if (PlatformInfo.isAndroid) ...[
-          const SizedBox(height: 14),
-          const Divider(height: 1),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              const Icon(Icons.verified_user_outlined,
-                  size: 18, color: Color(0xFF059669)),
-              const SizedBox(width: 8),
-              const Expanded(
-                child: Text(
-                  'جاهزية وصول الإشعارات حتى عند إغلاق التطبيق',
-                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
-                ),
-              ),
-              IconButton(
-                tooltip: 'تحديث الحالة',
-                onPressed: _checkingOs ? null : _refreshOsReadiness,
-                icon: _checkingOs
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh_rounded, size: 18),
-              ),
-            ],
-          ),
-          _OsReadinessRow(
-            title: 'إذن إشعارات النظام',
-            granted: _notifPerm,
-            actionLabel: 'منح الإذن',
-            onAction: () async {
+          NotificationReadinessRow(
+            notificationsGranted: _notifPerm,
+            batteryExempt: _batteryExempt,
+            exactAlarmOk: _exactAlarmOk,
+            checking: _checkingOs,
+            onRefresh: _refreshOsReadiness,
+            onRequestNotifications: () async {
               final granted = await NexKeepAlive.requestPermission(
                 NexKeepAlive.permNotifications,
               );
@@ -3584,98 +3930,19 @@ class _DailyAndShiftNotificationsSectionState
               await Future<void>.delayed(const Duration(milliseconds: 400));
               await _refreshOsReadiness();
             },
-          ),
-          _OsReadinessRow(
-            title: 'إعفاء تحسينات البطارية (توفير الطاقة)',
-            granted: _batteryExempt,
-            actionLabel: 'استثناء البطارية',
-            onAction: () async {
+            onRequestBatteryExempt: () async {
               await NexKeepAlive.requestBatteryExempt();
               await Future<void>.delayed(const Duration(milliseconds: 500));
               await _refreshOsReadiness();
             },
-          ),
-          _OsReadinessRow(
-            title: 'المنبّهات الدقيقة في الخلفية',
-            granted: _exactAlarmOk,
-            actionLabel: 'تفعيل من النظام',
-            onAction: () async {
+            onOpenExactAlarm: () async {
               await NexKeepAlive.openExactAlarmSettings();
               await Future<void>.delayed(const Duration(milliseconds: 500));
               await _refreshOsReadiness();
             },
           ),
-          const SizedBox(height: 6),
-          Text(
-            'ملاحظة للأجهزة ذات إدارة الطاقة الصارمة (شاومي، هواوي، سامسونج، أوبو): تفعيل استثناء البطارية والسماح بالتشغيل التلقائي يضمن وصول إشعار منتصف الليل ونهاية الدوام حتى بعد إغلاق التطبيق.',
-            style: TextStyle(
-              fontSize: 11,
-              height: 1.45,
-              color: AppColors.text3Of(context),
-            ),
-          ),
         ],
       ],
-    );
-  }
-}
-
-class _OsReadinessRow extends StatelessWidget {
-  final String title;
-  final bool granted;
-  final String actionLabel;
-  final VoidCallback onAction;
-
-  const _OsReadinessRow({
-    required this.title,
-    required this.granted,
-    required this.actionLabel,
-    required this.onAction,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    const okColor = Color(0xFF059669);
-    const warnColor = Color(0xFFD97706);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          Icon(
-            granted ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
-            size: 18,
-            color: granted ? okColor : warnColor,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              title,
-              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-            ),
-          ),
-          if (granted)
-            const Text(
-              'مفعّل',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w800,
-                color: okColor,
-              ),
-            )
-          else
-            TextButton(
-              onPressed: onAction,
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-              ),
-              child: Text(
-                actionLabel,
-                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
-              ),
-            ),
-        ],
-      ),
     );
   }
 }

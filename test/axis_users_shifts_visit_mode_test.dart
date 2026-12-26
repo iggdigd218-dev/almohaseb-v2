@@ -795,8 +795,8 @@ void main() {
           accountId: custId,
           accountKind: AccountKind.customer,
           type: OpType.debit,
-          amount: 5000.0,
-          currency: 'YER',
+          amount: 10.0,
+          currency: 'USD',
           date: DateTime.now(),
           description: 'سلفة شخصية',
           createdAt: DateTime.now(),
@@ -1553,12 +1553,13 @@ void main() {
         await settle(tester);
 
         await tester.tap(find.byKey(ValueKey('switch_close_shift_$ownerId')));
-        await settle(tester);
+        await waitForFinder(tester, find.byType(TextField));
         await tester.enterText(find.byType(TextField).last, '1357');
         await tester.tap(find.text('تأكيد'));
         await settle(tester);
 
         // يظهر مربع حوار تأكيد إغلاق الوردية والانتقال مباشرة دون قفل أو مطالبة برمز الموظف الغائب
+        await waitForFinder(tester, find.text('إغلاق والانتقال الآن'));
         expect(find.text('إغلاق والانتقال الآن'), findsOneWidget);
         await tester.tap(find.text('إغلاق والانتقال الآن'));
         await waitForFinder(
@@ -2008,6 +2009,7 @@ void main() {
         await settle(tester);
 
         // يتجاوز قفل جهاز العضو ويصل مباشرة لحوار تسليم وإغلاق الوردية
+        await waitForFinder(tester, find.text('إغلاق والانتقال الآن'));
         expect(find.text('إغلاق والانتقال الآن'), findsOneWidget);
         await tester.tap(find.text('إغلاق والانتقال الآن'));
         await waitForFinder(

@@ -382,6 +382,18 @@ class Tx {
 
   /// نوع المستند: فارغ/sale للمبيعات والعمليات التقليدية، و'purchase' لفاتورة المشتريات.
   final String docKind;
+
+  /// معرّف الجهاز المنفّذ للعملية (v35 لعزل إجمالي المبيعات/الوارد لكل جهاز).
+  final String deviceId;
+
+  /// معرّف الصندوق/الخزينة المرتبط بالعملية النقدية (v35).
+  final int? cashboxId;
+
+  /// معرّف المخزن المرتبط بالفاتورة/الحركة (v35).
+  final int? warehouseId;
+
+  /// معرّف بند المصروف التشغيلي (v35).
+  final int? expenseCategoryId;
   final DateTime date;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -411,6 +423,10 @@ class Tx {
     this.originalTxId,
     this.shiftId,
     this.docKind = '',
+    this.deviceId = '',
+    this.cashboxId,
+    this.warehouseId,
+    this.expenseCategoryId,
     required this.date,
     required this.createdAt,
     required this.updatedAt,
@@ -458,12 +474,19 @@ class Tx {
     String? originalTxId,
     int? shiftId,
     String? docKind,
+    String? deviceId,
+    int? cashboxId,
+    int? warehouseId,
+    int? expenseCategoryId,
     DateTime? date,
     bool clearAccountId = false,
     bool clearFromId = false,
     bool clearToId = false,
     bool clearOriginalTxId = false,
     bool clearShiftId = false,
+    bool clearCashboxId = false,
+    bool clearWarehouseId = false,
+    bool clearExpenseCategoryId = false,
   }) =>
       Tx(
         id: id ?? this.id,
@@ -491,6 +514,13 @@ class Tx {
             clearOriginalTxId ? null : (originalTxId ?? this.originalTxId),
         shiftId: clearShiftId ? null : (shiftId ?? this.shiftId),
         docKind: docKind ?? this.docKind,
+        deviceId: deviceId ?? this.deviceId,
+        cashboxId: clearCashboxId ? null : (cashboxId ?? this.cashboxId),
+        warehouseId:
+            clearWarehouseId ? null : (warehouseId ?? this.warehouseId),
+        expenseCategoryId: clearExpenseCategoryId
+            ? null
+            : (expenseCategoryId ?? this.expenseCategoryId),
         date: date ?? this.date,
         createdAt: createdAt,
         updatedAt: DateTime.now(),
@@ -522,6 +552,10 @@ class Tx {
           'original_tx_id': originalTxId,
         if (shiftId != null) 'shift_id': shiftId,
         if (docKind.isNotEmpty) 'doc_kind': docKind,
+        if (deviceId.isNotEmpty) 'device_id': deviceId,
+        if (cashboxId != null) 'cashbox_id': cashboxId,
+        if (warehouseId != null) 'warehouse_id': warehouseId,
+        if (expenseCategoryId != null) 'expense_category_id': expenseCategoryId,
         'date': date.toIso8601String(),
         'created_at': createdAt.toIso8601String(),
         'updated_at': updatedAt.toIso8601String(),
@@ -557,6 +591,10 @@ class Tx {
             : '${m['original_tx_id']}'.trim(),
         shiftId: (m['shift_id'] as num?)?.toInt(),
         docKind: '${m['doc_kind'] ?? ''}'.trim(),
+        deviceId: '${m['device_id'] ?? ''}'.trim(),
+        cashboxId: (m['cashbox_id'] as num?)?.toInt(),
+        warehouseId: (m['warehouse_id'] as num?)?.toInt(),
+        expenseCategoryId: (m['expense_category_id'] as num?)?.toInt(),
         date: safeParseDateTime(m['date'], fallbackRaw: m['created_at']),
         createdAt: safeParseDateTime(m['created_at'], fallbackRaw: m['date']),
         updatedAt: safeParseDateTime(
@@ -729,6 +767,7 @@ class Voucher {
   final int? createdByUserId;
   final String cashierName;
   final int? shiftId;
+  final int? cashboxId;
 
   final DateTime date;
   final DateTime createdAt;
@@ -748,6 +787,7 @@ class Voucher {
     this.createdByUserId,
     this.cashierName = '',
     this.shiftId,
+    this.cashboxId,
     required this.date,
     required this.createdAt,
     required this.updatedAt,
@@ -784,6 +824,7 @@ class Voucher {
     int? createdByUserId,
     String? cashierName,
     int? shiftId,
+    int? cashboxId,
     DateTime? date,
     DateTime? updatedAt,
   }) =>
@@ -801,6 +842,7 @@ class Voucher {
         createdByUserId: createdByUserId ?? this.createdByUserId,
         cashierName: cashierName ?? this.cashierName,
         shiftId: shiftId ?? this.shiftId,
+        cashboxId: cashboxId ?? this.cashboxId,
         date: date ?? this.date,
         createdAt: createdAt,
         updatedAt: updatedAt ?? DateTime.now(),
@@ -820,6 +862,7 @@ class Voucher {
         if (createdByUserId != null) 'created_by_user_id': createdByUserId,
         if (cashierName.isNotEmpty) 'cashier_name': cashierName,
         if (shiftId != null) 'shift_id': shiftId,
+        if (cashboxId != null) 'cashbox_id': cashboxId,
         'date': date.toIso8601String(),
         'created_at': createdAt.toIso8601String(),
         'updated_at': updatedAt.toIso8601String(),
@@ -839,6 +882,7 @@ class Voucher {
         createdByUserId: (m['created_by_user_id'] as num?)?.toInt(),
         cashierName: (m['cashier_name'] ?? '') as String,
         shiftId: (m['shift_id'] as num?)?.toInt(),
+        cashboxId: (m['cashbox_id'] as num?)?.toInt(),
         date: safeParseDateTime(m['date'], fallbackRaw: m['created_at']),
         createdAt: safeParseDateTime(m['created_at'], fallbackRaw: m['date']),
         updatedAt: safeParseDateTime(
@@ -911,6 +955,8 @@ const kPerms = <Perm>[
   Perm('manage_users', 'إدارة المستخدمين'),
   Perm('approve_vouchers', 'اعتماد/إلغاء السندات'),
   Perm('manage_currencies', 'إدارة العملات'),
+  Perm('manage_employees', 'إدارة الموظفين'),
+  Perm('manage_payroll', 'صرف الرواتب والسلف'),
 ];
 
 /// الصلاحيات الافتراضية لكل دور — منقولة حرفيًا من `defaultPerms`.
@@ -935,6 +981,8 @@ Map<String, bool> defaultPerms(UserRole role) {
         'manage_currencies': true,
         'manage_backup': false,
         'manage_users': false,
+        'manage_employees': false,
+        'manage_payroll': false,
       };
     case UserRole.cashier:
       return {
@@ -948,6 +996,8 @@ Map<String, bool> defaultPerms(UserRole role) {
         'manage_currencies': false,
         'manage_backup': false,
         'manage_users': false,
+        'manage_employees': false,
+        'manage_payroll': false,
       };
     case UserRole.dataentry:
       return {
@@ -961,6 +1011,8 @@ Map<String, bool> defaultPerms(UserRole role) {
         'manage_currencies': false,
         'manage_backup': false,
         'manage_users': false,
+        'manage_employees': false,
+        'manage_payroll': false,
       };
     case UserRole.viewer:
       return {
@@ -974,6 +1026,8 @@ Map<String, bool> defaultPerms(UserRole role) {
         'manage_currencies': false,
         'manage_backup': false,
         'manage_users': false,
+        'manage_employees': false,
+        'manage_payroll': false,
       };
   }
 }
@@ -1202,10 +1256,13 @@ class ChatMessage {
 
 /// نوع حركة المخزون.
 enum StockKind {
+  opening('opening', 'رصيد افتتاحي'),
   purchase('purchase', 'شراء'),
   sale('sale', 'بيع'),
   adjust('adjust', 'تسوية'),
-  ret('return', 'مرتجع');
+  ret('return', 'مرتجع مبيعات'),
+  purchaseReturn('purchase_return', 'مرتجع مشتريات'),
+  reversal('reversal', 'قيد عكس');
 
   final String code;
   final String label;
@@ -1214,6 +1271,9 @@ enum StockKind {
   static StockKind fromCode(String c) {
     final normalized = c.trim();
     if (normalized == 'returnIn') return StockKind.ret;
+    if (normalized == 'purchase_return' || normalized == 'purchaseReturn') {
+      return StockKind.purchaseReturn;
+    }
     return StockKind.values.firstWhere(
       (e) => e.code == normalized,
       orElse: () => StockKind.purchase,
@@ -1222,20 +1282,26 @@ enum StockKind {
 
   /// إشارة تأثير الحركة على الكمية المتبقية.
   int get qtySign => switch (this) {
+        StockKind.opening => 1,
         StockKind.purchase => 1,
         StockKind.ret => 1,
         StockKind.sale => -1,
         StockKind.adjust => 1,
+        StockKind.purchaseReturn => -1,
+        StockKind.reversal => 1,
       };
 
   /// إشارة الحركة الكمية من رمزها النصي في قاعدة البيانات والمزامنة (مصدر موحد):
-  /// purchase / return / returnIn => +1، وما عداها (sale أو غير معروف) => -1.
+  /// opening / purchase / return / returnIn / reversal => +1 (reversal تخزن الإشارة في quantity)،
+  /// وما عداها (sale أو purchase_return أو غير معروف) => -1.
   /// ملاحظة: حركة adjust (الجرد المطلق) تُفحص صراحةً قبل استدعاء هذه الدالة.
   static int signForCode(String code) {
     final normalized = code.trim();
-    if (normalized == purchase.code ||
+    if (normalized == opening.code ||
+        normalized == purchase.code ||
         normalized == ret.code ||
-        normalized == 'returnIn') {
+        normalized == 'returnIn' ||
+        normalized == reversal.code) {
       return 1;
     }
     return -1;
@@ -1366,6 +1432,11 @@ class WorkShift {
   final int invoiceCount;
   final int? handoverToUserId;
   final String handoverToUserName;
+  final int? cashboxId;
+  final double openingCash;
+  final double closingCashExpected;
+  final double closingCashActual;
+  final double cashVariance;
   final String notes;
   final String notifiedAt;
   final DateTime updatedAt;
@@ -1386,6 +1457,11 @@ class WorkShift {
     this.invoiceCount = 0,
     this.handoverToUserId,
     this.handoverToUserName = '',
+    this.cashboxId,
+    this.openingCash = 0,
+    this.closingCashExpected = 0,
+    this.closingCashActual = 0,
+    this.cashVariance = 0,
     this.notes = '',
     this.notifiedAt = '',
     required this.updatedAt,
@@ -1418,6 +1494,11 @@ class WorkShift {
     int? invoiceCount,
     int? handoverToUserId,
     String? handoverToUserName,
+    int? cashboxId,
+    double? openingCash,
+    double? closingCashExpected,
+    double? closingCashActual,
+    double? cashVariance,
     String? notes,
     String? notifiedAt,
     DateTime? updatedAt,
@@ -1438,6 +1519,11 @@ class WorkShift {
         invoiceCount: invoiceCount ?? this.invoiceCount,
         handoverToUserId: handoverToUserId ?? this.handoverToUserId,
         handoverToUserName: handoverToUserName ?? this.handoverToUserName,
+        cashboxId: cashboxId ?? this.cashboxId,
+        openingCash: openingCash ?? this.openingCash,
+        closingCashExpected: closingCashExpected ?? this.closingCashExpected,
+        closingCashActual: closingCashActual ?? this.closingCashActual,
+        cashVariance: cashVariance ?? this.cashVariance,
         notes: notes ?? this.notes,
         notifiedAt: notifiedAt ?? this.notifiedAt,
         updatedAt: updatedAt ?? DateTime.now(),
@@ -1459,6 +1545,11 @@ class WorkShift {
         'invoice_count': invoiceCount,
         'handover_to_user_id': handoverToUserId,
         'handover_to_user_name': handoverToUserName,
+        'cashbox_id': cashboxId,
+        'opening_cash': openingCash,
+        'closing_cash_expected': closingCashExpected,
+        'closing_cash_actual': closingCashActual,
+        'cash_variance': cashVariance,
         'notes': notes,
         'notified_at': notifiedAt,
         'updated_at': updatedAt.toIso8601String(),
@@ -1487,6 +1578,11 @@ class WorkShift {
       invoiceCount: ((m['invoice_count'] ?? 0) as num).toInt(),
       handoverToUserId: (m['handover_to_user_id'] as num?)?.toInt(),
       handoverToUserName: '${m['handover_to_user_name'] ?? ''}'.trim(),
+      cashboxId: (m['cashbox_id'] as num?)?.toInt(),
+      openingCash: ((m['opening_cash'] ?? 0) as num).toDouble(),
+      closingCashExpected: ((m['closing_cash_expected'] ?? 0) as num).toDouble(),
+      closingCashActual: ((m['closing_cash_actual'] ?? 0) as num).toDouble(),
+      cashVariance: ((m['cash_variance'] ?? 0) as num).toDouble(),
       notes: '${m['notes'] ?? ''}'.trim(),
       notifiedAt: '${m['notified_at'] ?? ''}'.trim(),
       updatedAt: safeParseDateTime(m['updated_at'], fallback: opened),
@@ -1977,7 +2073,7 @@ class Item {
   }
 }
 
-/// حركة مخزنية (شراء/بيع/تسوية/مرتجع).
+/// حركة مخزنية (تأسيس/شراء/بيع/تسوية/مرتجع/عكس).
 class StockMove {
   final int? id;
   final int itemId;
@@ -1985,6 +2081,12 @@ class StockMove {
   final double quantity;
   final double unitPrice;
   final int? accountId;
+  final int? warehouseId;
+  final int? reversesMoveId;
+  final double unitCost;
+  final double wacAfter;
+  final double? qtyAfter;
+  final String moveUid;
   final String notes;
   final DateTime date;
   final DateTime createdAt;
@@ -1996,6 +2098,12 @@ class StockMove {
     required this.quantity,
     this.unitPrice = 0,
     this.accountId,
+    this.warehouseId,
+    this.reversesMoveId,
+    this.unitCost = 0,
+    this.wacAfter = 0,
+    this.qtyAfter,
+    this.moveUid = '',
     this.notes = '',
     required this.date,
     required this.createdAt,
@@ -2014,6 +2122,12 @@ class StockMove {
         'quantity': quantity,
         'unit_price': unitPrice,
         'account_id': accountId,
+        if (warehouseId != null) 'warehouse_id': warehouseId,
+        if (reversesMoveId != null) 'reverses_move_id': reversesMoveId,
+        if (unitCost != 0) 'unit_cost': unitCost,
+        if (wacAfter != 0) 'wac_after': wacAfter,
+        if (qtyAfter != null) 'qty_after': qtyAfter,
+        if (moveUid.isNotEmpty) 'move_uid': moveUid,
         'notes': notes,
         'date': date.toIso8601String(),
         'created_at': createdAt.toIso8601String(),
@@ -2028,6 +2142,12 @@ class StockMove {
       quantity: ((m['quantity'] ?? 0) as num).toDouble(),
       unitPrice: ((m['unit_price'] ?? 0) as num).toDouble(),
       accountId: (m['account_id'] as num?)?.toInt(),
+      warehouseId: (m['warehouse_id'] as num?)?.toInt(),
+      reversesMoveId: (m['reverses_move_id'] as num?)?.toInt(),
+      unitCost: ((m['unit_cost'] ?? 0) as num).toDouble(),
+      wacAfter: ((m['wac_after'] ?? 0) as num).toDouble(),
+      qtyAfter: (m['qty_after'] as num?)?.toDouble(),
+      moveUid: '${m['move_uid'] ?? ''}'.trim(),
       notes: '${m['notes'] ?? ''}',
       date: d,
       createdAt: safeParseDateTime(m['created_at'], fallback: d),
@@ -2064,6 +2184,21 @@ class StockHistoryEntry {
   /// قبل أول حركة) — يُعرض كأول سطر في الجدول دون نوع حركة ولا تغيير.
   final bool isOpening;
 
+  /// معرف الحساب المرتبط (مورد أو عميل) إن وُجد.
+  final int? accountId;
+
+  /// اسم الحساب المرتبط إن وُجد.
+  final String accountName;
+
+  /// معرف المخزن المرتبط بالحركة إن وُجد.
+  final int? warehouseId;
+
+  /// اسم المخزن المرتبط بالحركة إن وُجد.
+  final String warehouseName;
+
+  /// رقم الفاتورة أو السند المرجعي إن وُجد.
+  final String docNumber;
+
   /// التغيير الفعلي المحتسب في الرصيد (يفيد خاصةً حركات الجرد `adjust`
   /// حيث تمثل `quantity` الرصيد الجديد بينما التغيير هو `quantity - الرصيد السابق`).
   final double? _delta;
@@ -2077,6 +2212,11 @@ class StockHistoryEntry {
     this.notes = '',
     this.deviceName = '',
     this.isOpening = false,
+    this.accountId,
+    this.accountName = '',
+    this.warehouseId,
+    this.warehouseName = '',
+    this.docNumber = '',
     double? delta,
   }) : _delta = delta;
 
@@ -2096,6 +2236,11 @@ class StockHistoryEntry {
         'running_qty': runningQty,
         'is_opening': isOpening,
         'delta': delta,
+        'account_id': accountId,
+        'account_name': accountName,
+        'warehouse_id': warehouseId,
+        'warehouse_name': warehouseName,
+        'doc_number': docNumber,
       };
 }
 
@@ -2205,6 +2350,676 @@ class Reminder {
       createdByUserId: (m['created_by_user_id'] as num?)?.toInt(),
       createdAt: created,
       updatedAt: safeParseDateTime(m['updated_at'], fallback: created),
+    );
+  }
+}
+
+// ==================== (v35) الصندوق / الخزائن والمصروفات ====================
+
+enum CashboxKind {
+  main('main', 'خزينة رئيسية'),
+  drawer('drawer', 'صندوق كاشير / عهدة'),
+  bank('bank', 'حساب بنكي'),
+  wallet('wallet', 'محفظة إلكترونية');
+
+  const CashboxKind(this.code, this.label);
+  final String code;
+  final String label;
+
+  static CashboxKind fromCode(String s) => CashboxKind.values.firstWhere(
+        (e) => e.code == s.trim().toLowerCase(),
+        orElse: () => CashboxKind.drawer,
+      );
+}
+
+class Cashbox {
+  final int? id;
+  final String name;
+  final CashboxKind kind;
+  final String currency;
+  final double openingBalance;
+  final int? ownerUserId;
+  final String deviceId;
+  final bool isMain;
+  final bool active;
+  final String notes;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  /// الرصيد المحسوب (Opening + In - Out) — يُعبّأ عند القراءة.
+  final double currentBalance;
+
+  const Cashbox({
+    this.id,
+    required this.name,
+    this.kind = CashboxKind.drawer,
+    this.currency = 'YER',
+    this.openingBalance = 0,
+    this.ownerUserId,
+    this.deviceId = '',
+    this.isMain = false,
+    this.active = true,
+    this.notes = '',
+    this.currentBalance = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  Cashbox copyWith({
+    int? id,
+    String? name,
+    CashboxKind? kind,
+    String? currency,
+    double? openingBalance,
+    int? ownerUserId,
+    String? deviceId,
+    bool? isMain,
+    bool? active,
+    String? notes,
+    double? currentBalance,
+    bool clearOwnerUserId = false,
+  }) =>
+      Cashbox(
+        id: id ?? this.id,
+        name: name ?? this.name,
+        kind: kind ?? this.kind,
+        currency: currency ?? this.currency,
+        openingBalance: openingBalance ?? this.openingBalance,
+        ownerUserId:
+            clearOwnerUserId ? null : (ownerUserId ?? this.ownerUserId),
+        deviceId: deviceId ?? this.deviceId,
+        isMain: isMain ?? this.isMain,
+        active: active ?? this.active,
+        notes: notes ?? this.notes,
+        currentBalance: currentBalance ?? this.currentBalance,
+        createdAt: createdAt,
+        updatedAt: DateTime.now(),
+      );
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'name': name,
+        'kind': kind.code,
+        'currency': currency,
+        'opening_balance': openingBalance,
+        'owner_user_id': ownerUserId,
+        'device_id': deviceId,
+        'is_main': isMain ? 1 : 0,
+        'active': active ? 1 : 0,
+        'notes': notes,
+        'created_at': createdAt.toIso8601String(),
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory Cashbox.fromMap(Map<String, Object?> m, {double? computedBalance}) {
+    final created = safeParseDateTime(m['created_at'], fallback: DateTime.now());
+    final openBal = ((m['opening_balance'] ?? 0) as num).toDouble();
+    return Cashbox(
+      id: (m['id'] as num?)?.toInt(),
+      name: '${m['name'] ?? ''}'.trim(),
+      kind: CashboxKind.fromCode('${m['kind'] ?? 'drawer'}'),
+      currency: '${m['currency'] ?? 'YER'}'.trim().isEmpty
+          ? 'YER'
+          : '${m['currency']}'.trim(),
+      openingBalance: openBal,
+      ownerUserId: (m['owner_user_id'] as num?)?.toInt(),
+      deviceId: '${m['device_id'] ?? ''}'.trim(),
+      isMain: ((m['is_main'] ?? 0) as num).toInt() == 1 ||
+          '${m['kind'] ?? ''}'.trim().toLowerCase() == 'main',
+      active: ((m['active'] ?? 1) as num).toInt() == 1,
+      notes: '${m['notes'] ?? ''}',
+      currentBalance: computedBalance ?? openBal,
+      createdAt: created,
+      updatedAt: safeParseDateTime(m['updated_at'], fallback: created),
+    );
+  }
+}
+
+class CashboxMove {
+  final int? id;
+  final int cashboxId;
+  final String direction; // 'in' | 'out'
+  final double amount;
+  final String currency;
+  final int? txId;
+  final int? voucherId;
+  final int? shiftId;
+  final String refKind;
+  final String description;
+  final String deviceId;
+  final int? createdByUserId;
+  final DateTime date;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  const CashboxMove({
+    this.id,
+    required this.cashboxId,
+    required this.direction,
+    required this.amount,
+    this.currency = 'YER',
+    this.txId,
+    this.voucherId,
+    this.shiftId,
+    this.refKind = '',
+    this.description = '',
+    this.deviceId = '',
+    this.createdByUserId,
+    required this.date,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  bool get isIn => direction == 'in';
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'cashbox_id': cashboxId,
+        'direction': direction,
+        'amount': amount,
+        'currency': currency,
+        if (txId != null) 'tx_id': txId,
+        if (voucherId != null) 'voucher_id': voucherId,
+        if (shiftId != null) 'shift_id': shiftId,
+        'ref_kind': refKind,
+        'description': description,
+        'device_id': deviceId,
+        if (createdByUserId != null) 'created_by_user_id': createdByUserId,
+        'date': date.toIso8601String(),
+        'created_at': createdAt.toIso8601String(),
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory CashboxMove.fromMap(Map<String, Object?> m) {
+    final dt = safeParseDateTime(m['date'], fallbackRaw: m['created_at']);
+    return CashboxMove(
+      id: (m['id'] as num?)?.toInt(),
+      cashboxId: ((m['cashbox_id'] ?? 0) as num).toInt(),
+      direction: '${m['direction'] ?? 'in'}'.trim(),
+      amount: ((m['amount'] ?? 0) as num).toDouble(),
+      currency: '${m['currency'] ?? 'YER'}'.trim(),
+      txId: (m['tx_id'] as num?)?.toInt(),
+      voucherId: (m['voucher_id'] as num?)?.toInt(),
+      shiftId: (m['shift_id'] as num?)?.toInt(),
+      refKind: '${m['ref_kind'] ?? ''}'.trim(),
+      description: '${m['description'] ?? ''}',
+      deviceId: '${m['device_id'] ?? ''}'.trim(),
+      createdByUserId: (m['created_by_user_id'] as num?)?.toInt(),
+      date: dt,
+      createdAt: safeParseDateTime(m['created_at'], fallback: dt),
+      updatedAt: safeParseDateTime(m['updated_at'], fallback: dt),
+    );
+  }
+}
+
+class ExpenseCategory {
+  final int? id;
+  final String name;
+  final String icon;
+  final double monthlyBudget;
+  final bool active;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  const ExpenseCategory({
+    this.id,
+    required this.name,
+    this.icon = 'receipt_long',
+    this.monthlyBudget = 0,
+    this.active = true,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'name': name,
+        'icon': icon,
+        'monthly_budget': monthlyBudget,
+        'active': active ? 1 : 0,
+        'created_at': createdAt.toIso8601String(),
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory ExpenseCategory.fromMap(Map<String, Object?> m) {
+    final created = safeParseDateTime(m['created_at'], fallback: DateTime.now());
+    return ExpenseCategory(
+      id: (m['id'] as num?)?.toInt(),
+      name: '${m['name'] ?? ''}'.trim(),
+      icon: '${m['icon'] ?? 'receipt_long'}'.trim(),
+      monthlyBudget: ((m['monthly_budget'] ?? 0) as num).toDouble(),
+      active: ((m['active'] ?? 1) as num).toInt() == 1,
+      createdAt: created,
+      updatedAt: safeParseDateTime(m['updated_at'], fallback: created),
+    );
+  }
+}
+
+// ==================== (v35) تعدد المخازن والتحويلات ====================
+
+class Warehouse {
+  final int? id;
+  final String name;
+  final String code;
+  final String location;
+  final String managerName;
+  final bool isDefault;
+  final bool active;
+  final String notes;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  const Warehouse({
+    this.id,
+    required this.name,
+    this.code = '',
+    this.location = '',
+    this.managerName = '',
+    this.isDefault = false,
+    this.active = true,
+    this.notes = '',
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  Warehouse copyWith({
+    int? id,
+    String? name,
+    String? code,
+    String? location,
+    String? managerName,
+    bool? isDefault,
+    bool? active,
+    String? notes,
+  }) =>
+      Warehouse(
+        id: id ?? this.id,
+        name: name ?? this.name,
+        code: code ?? this.code,
+        location: location ?? this.location,
+        managerName: managerName ?? this.managerName,
+        isDefault: isDefault ?? this.isDefault,
+        active: active ?? this.active,
+        notes: notes ?? this.notes,
+        createdAt: createdAt,
+        updatedAt: DateTime.now(),
+      );
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'name': name,
+        'code': code,
+        'location': location,
+        'manager_name': managerName,
+        'is_default': isDefault ? 1 : 0,
+        'active': active ? 1 : 0,
+        'notes': notes,
+        'created_at': createdAt.toIso8601String(),
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory Warehouse.fromMap(Map<String, Object?> m) {
+    final created = safeParseDateTime(m['created_at'], fallback: DateTime.now());
+    return Warehouse(
+      id: (m['id'] as num?)?.toInt(),
+      name: '${m['name'] ?? ''}'.trim(),
+      code: '${m['code'] ?? ''}'.trim(),
+      location: '${m['location'] ?? ''}'.trim(),
+      managerName: '${m['manager_name'] ?? ''}'.trim(),
+      isDefault: ((m['is_default'] ?? 0) as num).toInt() == 1,
+      active: ((m['active'] ?? 1) as num).toInt() == 1,
+      notes: '${m['notes'] ?? ''}',
+      createdAt: created,
+      updatedAt: safeParseDateTime(m['updated_at'], fallback: created),
+    );
+  }
+}
+
+class WarehouseStock {
+  final int? id;
+  final int warehouseId;
+  final int itemId;
+  final double quantity;
+  final double minQuantity;
+  final DateTime updatedAt;
+
+  const WarehouseStock({
+    this.id,
+    required this.warehouseId,
+    required this.itemId,
+    required this.quantity,
+    this.minQuantity = 0,
+    required this.updatedAt,
+  });
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'warehouse_id': warehouseId,
+        'item_id': itemId,
+        'quantity': quantity,
+        'min_quantity': minQuantity,
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory WarehouseStock.fromMap(Map<String, Object?> m) => WarehouseStock(
+        id: (m['id'] as num?)?.toInt(),
+        warehouseId: ((m['warehouse_id'] ?? 0) as num).toInt(),
+        itemId: ((m['item_id'] ?? 0) as num).toInt(),
+        quantity: ((m['quantity'] ?? 0) as num).toDouble(),
+        minQuantity: ((m['min_quantity'] ?? 0) as num).toDouble(),
+        updatedAt: safeParseDateTime(m['updated_at'], fallback: DateTime.now()),
+      );
+}
+
+class WarehouseTransferItem {
+  final int? id;
+  final int? transferId;
+  final int itemId;
+  final String itemName;
+  final double qty;
+  final String unit;
+  final double unitFactor;
+
+  const WarehouseTransferItem({
+    this.id,
+    this.transferId,
+    required this.itemId,
+    required this.itemName,
+    required this.qty,
+    this.unit = 'حبة',
+    this.unitFactor = 1,
+  });
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        if (transferId != null) 'transfer_id': transferId,
+        'item_id': itemId,
+        'item_name': itemName,
+        'qty': qty,
+        'unit': unit,
+        'unit_factor': unitFactor,
+      };
+
+  factory WarehouseTransferItem.fromMap(Map<String, Object?> m) =>
+      WarehouseTransferItem(
+        id: (m['id'] as num?)?.toInt(),
+        transferId: (m['transfer_id'] as num?)?.toInt(),
+        itemId: ((m['item_id'] ?? 0) as num).toInt(),
+        itemName: '${m['item_name'] ?? ''}',
+        qty: ((m['qty'] ?? 0) as num).toDouble(),
+        unit: '${m['unit'] ?? 'حبة'}',
+        unitFactor: ((m['unit_factor'] ?? 1) as num).toDouble(),
+      );
+}
+
+class WarehouseTransfer {
+  final int? id;
+  final String number;
+  final int fromWarehouseId;
+  final int toWarehouseId;
+  final String status;
+  final String notes;
+  final int? createdByUserId;
+  final String deviceId;
+  final DateTime date;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final List<WarehouseTransferItem> items;
+
+  const WarehouseTransfer({
+    this.id,
+    required this.number,
+    required this.fromWarehouseId,
+    required this.toWarehouseId,
+    this.status = 'completed',
+    this.notes = '',
+    this.createdByUserId,
+    this.deviceId = '',
+    required this.date,
+    required this.createdAt,
+    required this.updatedAt,
+    this.items = const [],
+  });
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'number': number,
+        'from_warehouse_id': fromWarehouseId,
+        'to_warehouse_id': toWarehouseId,
+        'status': status,
+        'notes': notes,
+        if (createdByUserId != null) 'created_by_user_id': createdByUserId,
+        'device_id': deviceId,
+        'date': date.toIso8601String(),
+        'created_at': createdAt.toIso8601String(),
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory WarehouseTransfer.fromMap(
+    Map<String, Object?> m, {
+    List<WarehouseTransferItem> items = const [],
+  }) {
+    final dt = safeParseDateTime(m['date'], fallbackRaw: m['created_at']);
+    return WarehouseTransfer(
+      id: (m['id'] as num?)?.toInt(),
+      number: '${m['number'] ?? ''}'.trim(),
+      fromWarehouseId: ((m['from_warehouse_id'] ?? 0) as num).toInt(),
+      toWarehouseId: ((m['to_warehouse_id'] ?? 0) as num).toInt(),
+      status: '${m['status'] ?? 'completed'}'.trim(),
+      notes: '${m['notes'] ?? ''}',
+      createdByUserId: (m['created_by_user_id'] as num?)?.toInt(),
+      deviceId: '${m['device_id'] ?? ''}'.trim(),
+      date: dt,
+      createdAt: safeParseDateTime(m['created_at'], fallback: dt),
+      updatedAt: safeParseDateTime(m['updated_at'], fallback: dt),
+      items: items,
+    );
+  }
+}
+
+// ==================== (v35) الموظفون والرواتب والسلف ====================
+
+enum EmployeeLedgerKind {
+  salary('salary', 'صرف راتب'),
+  advance('advance', 'سلفة مالية'),
+  bonus('bonus', 'مكافأة / بدل'),
+  deduction('deduction', 'خصم'),
+  repayment('repayment', 'سداد سلفة');
+
+  const EmployeeLedgerKind(this.code, this.label);
+  final String code;
+  final String label;
+
+  static EmployeeLedgerKind fromCode(String s) =>
+      EmployeeLedgerKind.values.firstWhere(
+        (e) => e.code == s.trim().toLowerCase(),
+        orElse: () => EmployeeLedgerKind.advance,
+      );
+}
+
+class Employee {
+  final int? id;
+  final String name;
+  final String phone;
+  final String jobTitle;
+  final String department;
+  final double baseSalary;
+  final String currency;
+  final String hireDate;
+  final int? userId;
+  final int? accountId;
+  final bool active;
+  final String notes;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  /// إجمالي السلف غير المسددة (يُحسب عند القراءة).
+  final double outstandingAdvances;
+
+  const Employee({
+    this.id,
+    required this.name,
+    this.phone = '',
+    this.jobTitle = '',
+    this.department = '',
+    this.baseSalary = 0,
+    this.currency = 'YER',
+    this.hireDate = '',
+    this.userId,
+    this.accountId,
+    this.active = true,
+    this.notes = '',
+    this.outstandingAdvances = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  Employee copyWith({
+    int? id,
+    String? name,
+    String? phone,
+    String? jobTitle,
+    String? department,
+    double? baseSalary,
+    String? currency,
+    String? hireDate,
+    int? userId,
+    int? accountId,
+    bool? active,
+    String? notes,
+    double? outstandingAdvances,
+    bool clearUserId = false,
+    bool clearAccountId = false,
+  }) =>
+      Employee(
+        id: id ?? this.id,
+        name: name ?? this.name,
+        phone: phone ?? this.phone,
+        jobTitle: jobTitle ?? this.jobTitle,
+        department: department ?? this.department,
+        baseSalary: baseSalary ?? this.baseSalary,
+        currency: currency ?? this.currency,
+        hireDate: hireDate ?? this.hireDate,
+        userId: clearUserId ? null : (userId ?? this.userId),
+        accountId: clearAccountId ? null : (accountId ?? this.accountId),
+        active: active ?? this.active,
+        notes: notes ?? this.notes,
+        outstandingAdvances: outstandingAdvances ?? this.outstandingAdvances,
+        createdAt: createdAt,
+        updatedAt: DateTime.now(),
+      );
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'name': name,
+        'phone': phone,
+        'job_title': jobTitle,
+        'department': department,
+        'base_salary': baseSalary,
+        'currency': currency,
+        'hire_date': hireDate,
+        'user_id': userId,
+        'account_id': accountId,
+        'active': active ? 1 : 0,
+        'notes': notes,
+        'created_at': createdAt.toIso8601String(),
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory Employee.fromMap(
+    Map<String, Object?> m, {
+    double outstandingAdvances = 0,
+  }) {
+    final created = safeParseDateTime(m['created_at'], fallback: DateTime.now());
+    return Employee(
+      id: (m['id'] as num?)?.toInt(),
+      name: '${m['name'] ?? ''}'.trim(),
+      phone: '${m['phone'] ?? ''}'.trim(),
+      jobTitle: '${m['job_title'] ?? ''}'.trim(),
+      department: '${m['department'] ?? ''}'.trim(),
+      baseSalary: ((m['base_salary'] ?? 0) as num).toDouble(),
+      currency: '${m['currency'] ?? 'YER'}'.trim().isEmpty
+          ? 'YER'
+          : '${m['currency']}'.trim(),
+      hireDate: '${m['hire_date'] ?? ''}'.trim(),
+      userId: (m['user_id'] as num?)?.toInt(),
+      accountId: (m['account_id'] as num?)?.toInt(),
+      active: ((m['active'] ?? 1) as num).toInt() == 1,
+      notes: '${m['notes'] ?? ''}',
+      outstandingAdvances: outstandingAdvances,
+      createdAt: created,
+      updatedAt: safeParseDateTime(m['updated_at'], fallback: created),
+    );
+  }
+}
+
+class EmployeeLedgerEntry {
+  final int? id;
+  final int employeeId;
+  final EmployeeLedgerKind kind;
+  final double amount;
+  final String currency;
+  final String periodMonth;
+  final int? cashboxId;
+  final int? txId;
+  final String notes;
+  final int? createdByUserId;
+  final String deviceId;
+  final DateTime date;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  const EmployeeLedgerEntry({
+    this.id,
+    required this.employeeId,
+    required this.kind,
+    required this.amount,
+    this.currency = 'YER',
+    this.periodMonth = '',
+    this.cashboxId,
+    this.txId,
+    this.notes = '',
+    this.createdByUserId,
+    this.deviceId = '',
+    required this.date,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'employee_id': employeeId,
+        'kind': kind.code,
+        'amount': amount,
+        'currency': currency,
+        'period_month': periodMonth,
+        if (cashboxId != null) 'cashbox_id': cashboxId,
+        if (txId != null) 'tx_id': txId,
+        'notes': notes,
+        if (createdByUserId != null) 'created_by_user_id': createdByUserId,
+        'device_id': deviceId,
+        'date': date.toIso8601String(),
+        'created_at': createdAt.toIso8601String(),
+        'updated_at': updatedAt.toIso8601String(),
+      };
+
+  factory EmployeeLedgerEntry.fromMap(Map<String, Object?> m) {
+    final dt = safeParseDateTime(m['date'], fallbackRaw: m['created_at']);
+    return EmployeeLedgerEntry(
+      id: (m['id'] as num?)?.toInt(),
+      employeeId: ((m['employee_id'] ?? 0) as num).toInt(),
+      kind: EmployeeLedgerKind.fromCode('${m['kind'] ?? 'advance'}'),
+      amount: ((m['amount'] ?? 0) as num).toDouble(),
+      currency: '${m['currency'] ?? 'YER'}'.trim(),
+      periodMonth: '${m['period_month'] ?? ''}'.trim(),
+      cashboxId: (m['cashbox_id'] as num?)?.toInt(),
+      txId: (m['tx_id'] as num?)?.toInt(),
+      notes: '${m['notes'] ?? ''}',
+      createdByUserId: (m['created_by_user_id'] as num?)?.toInt(),
+      deviceId: '${m['device_id'] ?? ''}'.trim(),
+      date: dt,
+      createdAt: safeParseDateTime(m['created_at'], fallback: dt),
+      updatedAt: safeParseDateTime(m['updated_at'], fallback: dt),
     );
   }
 }

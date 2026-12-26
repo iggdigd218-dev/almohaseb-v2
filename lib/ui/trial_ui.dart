@@ -612,21 +612,23 @@ class _SubscriptionDetailsSectionState
                 ],
               ],
             ),
-            const SizedBox(height: 10),
-            OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 11),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
+            if (!isLifetime) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+                onPressed: () => showVoucherRedeemDialog(context),
+                icon: const Icon(Icons.confirmation_number_outlined, size: 18),
+                label: const Text(
+                  'شحن كود تمديد أو ترقية',
+                  style: TextStyle(fontWeight: FontWeight.w800),
                 ),
               ),
-              onPressed: () => showVoucherRedeemDialog(context),
-              icon: const Icon(Icons.confirmation_number_outlined, size: 18),
-              label: const Text(
-                'شحن كود تفعيل (Voucher Key)',
-                style: TextStyle(fontWeight: FontWeight.w800),
-              ),
-            ),
+            ],
           ],
         ),
       ),
@@ -1121,8 +1123,10 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
       // (Device ID، بصمة التفعيل، معرف المنشأة، البريد، الهاتف) — فكلها
       // مُسجلّة سلفاً في طلب التسجيل الخاطفي ولا حاجة لتكرارها للمستخدم.
       final msg =
-          'مرحباً، أود طلب ترخيص وتفعيل اشتراك تطبيق المحاسب:\n'
+          'السلام عليكم، أود طلب تفعيل اشتراك تطبيق المحاسب (Almohaseb):\n'
           '🏢 اسم المنشأة: $storeName\n'
+          '👤 الاسم: $clientName\n'
+          '${email.isNotEmpty ? '📧 البريد الإلكتروني: $email\n' : ''}'
           '⚡ كود التفعيل: $licenseKey';
 
       final ok = await launchActivationWhatsApp(msg);
@@ -1634,57 +1638,67 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
             ),
             const SizedBox(height: 18),
 
-            // بطاقة شحن كود التفعيل الذاتي (Voucher Key)
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: const Color(0xFF7C3AED).withValues(alpha: .06),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: const Color(0xFF7C3AED).withValues(alpha: .25),
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Row(
+            // بطاقة شحن كود التمديد أو الترقية — مخفية تماماً لاشتراكات مدى الحياة
+            Builder(
+              builder: (context) {
+                final sub = SubscriptionGuard.lastState;
+                final isLifetime = sub.status == 'active' &&
+                    (sub.planType == 'lifetime' ||
+                        sub.expiresAtMs >=
+                            DateTime(2090).millisecondsSinceEpoch);
+                if (isLifetime) return const SizedBox.shrink();
+                return Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF7C3AED).withValues(alpha: .06),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: const Color(0xFF7C3AED).withValues(alpha: .25),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Icon(Icons.confirmation_number_outlined,
-                          color: Color(0xFF7C3AED), size: 20),
-                      SizedBox(width: 8),
+                      const Row(
+                        children: [
+                          Icon(Icons.confirmation_number_outlined,
+                              color: Color(0xFF7C3AED), size: 20),
+                          SizedBox(width: 8),
+                          Text(
+                            'شحن كود تمديد أو ترقية',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF7C3AED),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
                       Text(
-                        'شحن كود الترخيص (تفعيل ذاتي فوري)',
+                        'إذا حصلت على كود مسبق الدفع، اشحنه هنا لتمديد أو ترقية اشتراكك فورياً دون انتظار.',
                         style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF7C3AED),
+                          fontSize: 11.5,
+                          color: AppColors.text2Of(context),
+                          height: 1.4,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                        ),
+                        onPressed: () => showVoucherRedeemDialog(context),
+                        icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                        label: const Text(
+                          'شحن كود تمديد أو ترقية',
+                          style: TextStyle(fontWeight: FontWeight.w800),
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'إذا حصلت على كود تفعيل مسبق الدفع (Voucher)، اشحنه هنا لتفعيل حسابك فورياً دون انتظار.',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: AppColors.text2Of(context),
-                      height: 1.4,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  FilledButton.tonalIcon(
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                    ),
-                    onPressed: () => showVoucherRedeemDialog(context),
-                    icon: const Icon(Icons.qr_code_2_rounded, size: 18),
-                    label: const Text(
-                      'إدخال كود الشحن والتفعيل',
-                      style: TextStyle(fontWeight: FontWeight.w800),
-                    ),
-                  ),
-                ],
-              ),
+                );
+              },
             ),
             const SizedBox(height: 18),
             const Divider(height: 1),
@@ -1913,9 +1927,15 @@ class SeatUsageBadge extends ConsumerWidget {
             Icon(full ? Icons.event_busy : Icons.devices, size: 13,
                 color: color),
             const SizedBox(width: 5),
-            Text('الأجهزة $connected/$maxSeats',
-                style: TextStyle(
-                    fontSize: 11, fontWeight: FontWeight.w800, color: color)),
+            Text(
+              '\u2066$connected\u2069 من \u2066$maxSeats\u2069 أجهزة',
+              textDirection: TextDirection.rtl,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+                color: color,
+              ),
+            ),
           ],
         ),
       ),
@@ -1946,8 +1966,21 @@ Future<bool> ensureFeatureUnlocked(
   return false;
 }
 
-/// حوار شحن وتفعيل كود الترخيص الذاتي (Voucher Key).
+/// حوار شحن وتفعيل كود التمديد أو الترقية (محجوب لاشتراكات مدى الحياة).
 Future<void> showVoucherRedeemDialog(BuildContext context) async {
+  final current = SubscriptionGuard.lastState;
+  final isLifetime = current.status == 'active' &&
+      (current.planType == 'lifetime' ||
+          current.expiresAtMs >= DateTime(2090).millisecondsSinceEpoch);
+  if (isLifetime) {
+    if (context.mounted) {
+      showSnack(
+        context,
+        'اشتراك هذه المنشأة مفعّل مدى الحياة بالفعل ولا يحتاج إلى شحن كود.',
+      );
+    }
+    return;
+  }
   final ctrl = TextEditingController();
   bool submitting = false;
 
@@ -1968,7 +2001,7 @@ Future<void> showVoucherRedeemDialog(BuildContext context) async {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const Text(
-              'أدخل كود الشحن مسبق الدفع (Voucher) لتمديد وتفعيل حسابك تلقائياً وبشكل فوري:',
+              'أدخل كود الشحن مسبق الدفع لتمديد وتفعيل حسابك فوراً:',
               style: TextStyle(fontSize: 12.5, height: 1.5),
             ),
             const SizedBox(height: 14),
@@ -2119,7 +2152,8 @@ class FrozenAccountBarrier extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                 ),
-                onPressed: () => launchActivationWhatsApp('السلام عليكم، تم تعليق حساب المنشأة في التطبيق، نرجو المساعدة.'),
+                onPressed: () => launchActivationWhatsApp(
+                    'السلام عليكم، تم تعليق حساب المنشأة في تطبيق المحاسب (Almohaseb)، نرجو المساعدة.'),
                 icon: const Icon(Icons.chat_outlined),
                 label: const Text('تواصل مع الإدارة (واتساب)', style: TextStyle(fontWeight: FontWeight.w800)),
               ),
@@ -2345,7 +2379,7 @@ class _MaintenanceModeBarrierState
                           borderRadius: BorderRadius.circular(14)),
                     ),
                     onPressed: () => launchActivationWhatsApp(
-                        'السلام عليكم، بخصوص وضع صيانة النظام المؤقت.'),
+                        'السلام عليكم، أحتاج مساعدة بخصوص وضع صيانة نظام تطبيق المحاسب (Almohaseb).'),
                     icon: const Icon(Icons.chat_outlined),
                     label: const Text('تواصل مع الدعم الفني'),
                   ),

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:printing/printing.dart';
 
 import '../core/accounting.dart';
+import '../core/desktop.dart';
 import '../core/format.dart';
 import '../core/l10n.dart';
 import '../core/models.dart';
@@ -11,10 +12,12 @@ import '../core/thermal_invoice_doc.dart';
 import '../core/theme.dart';
 import '../data/providers.dart';
 import '../data/sync/subscription_guard.dart' show Feature;
+import 'desktop_widgets.dart';
 import 'tx_form.dart';
 import 'trial_ui.dart' show ensureFeatureUnlocked, featureNeedsStamp;
 import 'tx_share.dart';
 import 'widgets.dart';
+import 'widgets/first_visit_tip.dart';
 
 class TransactionsScreen extends ConsumerWidget {
   const TransactionsScreen({super.key});
@@ -26,10 +29,25 @@ class TransactionsScreen extends ConsumerWidget {
     // (قانون 2026-09-19) زر «إضافة عملية» صريح داخل الشاشة نفسها.
     final me = ref.watch(currentUserProvider).valueOrNull;
     final canAdd = me != null && me.can('add_tx');
+    final isDesktop = isDesktopLayout(context);
 
     return Column(
       children: [
+        if (isDesktop)
+          DesktopPageHeader(
+            icon: Icons.receipt_long_rounded,
+            title: 'العمليات والقيود المالية',
+            subtitle: 'سجل المبيعات والمصروفات والسندات والتحويلات',
+            countLabel: page.valueOrNull != null
+                ? '${page.valueOrNull!.items.length} عملية'
+                : null,
+          ),
         _TxFilterBar(canAdd: canAdd),
+        const FirstVisitTip(
+          tipId: 'transactions',
+          message: 'كل فاتورة أو مصروف تُسجَّل هنا وتُحدّث أرصدة الحسابات تلقائياً.',
+        ),
+        if (isDesktop) const SizedBox(height: 10),
         Expanded(
           child: page.when(
             skipLoadingOnReload: true,
@@ -74,7 +92,7 @@ class TransactionsScreen extends ConsumerWidget {
                 return EmptyState(
                   icon: Icons.receipt_long_outlined,
                   title: context.tr('لا توجد عمليات مطابقة'),
-                  message: context.tr('غيّر معايير البحث أو سجّل عملية جديدة.'),
+                  message: context.tr('سجّل أول عملية أو فاتورة الآن لتبدأ متابعة حركة نشاطك بدقة.'),
                   action: canAdd
                       ? FilledButton.icon(
                           onPressed: () => openTxForm(context, ref),
@@ -84,13 +102,26 @@ class TransactionsScreen extends ConsumerWidget {
                       : null,
                 );
               }
+              if (isDesktop) {
+                return RefreshIndicator(
+                  onRefresh: () async => bump(ref),
+                  child: ListView(
+                    padding: const EdgeInsets.only(bottom: 24),
+                    children: [
+                      _DesktopTxTotalsBar(page: p, hidden: hidden),
+                      const SizedBox(height: 12),
+                      _DesktopTransactionsTable(page: p, hidden: hidden),
+                    ],
+                  ),
+                );
+              }
               // (دفعة 58) سحب للأسفل = إعادة تحميل + مزامنة فورية.
               return RefreshIndicator(
                 onRefresh: () async => bump(ref),
                 child: ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 96),
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 96),
                   itemCount: p.items.length + 1,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  separatorBuilder: (_, __) => const SizedBox(height: 6),
                   itemBuilder: (context, i) {
                     if (i == 0) return _Totals(page: p, hidden: hidden);
                     final idx = i - 1;
@@ -155,101 +186,195 @@ class _TxFilterBarState extends ConsumerState<_TxFilterBar> {
     final currencies = ref.watch(currenciesProvider).valueOrNull ?? [];
 
     final activeFilters = _activeCount(f);
+    final isDesktop = isDesktopLayout(context);
+
+    final searchField = TextField(
+      controller: _q,
+      decoration: InputDecoration(
+        hintText: context.tr('بحث بالبيان أو المرجع أو الحساب...'),
+        prefixIcon: const Icon(Icons.search, size: 19),
+        isDense: true,
+        suffixIconConstraints: const BoxConstraints(minHeight: 36),
+        suffixIcon: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (f.query.isNotEmpty)
+              IconButton(
+                tooltip: context.tr('مسح نص البحث'),
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.clear, size: 18),
+                onPressed: () {
+                  _q.clear();
+                  _set(f.copyWith(query: ''));
+                },
+              ),
+            if (f.isActive)
+              IconButton(
+                tooltip: context.tr('مسح كل الفلاتر'),
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.filter_alt_off_outlined, size: 19),
+                color: AppColors.dangerOf(context),
+                onPressed: () {
+                  _q.clear();
+                  _set(const TxFilter());
+                },
+              ),
+            if (!isDesktop)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: 4),
+                child: IconButton(
+                  key: const ValueKey('tx_embedded_filter_btn'),
+                  tooltip: context.tr('تصفية وبحث متقدّم'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () async {
+                    final ok = await ensureFeatureUnlocked(context, ref,
+                        featureKey: 'advanced_search',
+                        featureName: context.tr('البحث الشامل المتقدم'),
+                        description:
+                            'فلترة عميقة بالحساب والعملة والنوع والفترة '
+                            'الزمنية للوصول لأي عملية في ثوانٍ.');
+                    if (ok) _openFilters(f, accounts, currencies);
+                  },
+                  icon: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Icon(
+                        Icons.tune_rounded,
+                        size: 20,
+                        color: f.isActive
+                            ? AppColors.primaryOf(context)
+                            : AppColors.text2Of(context),
+                      ),
+                      if (f.isActive && activeFilters > 0)
+                        PositionedDirectional(
+                          top: -5,
+                          end: -6,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.primaryOf(context),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              '$activeFilters',
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.onPrimary,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+      onChanged: (v) => _set(f.copyWith(query: v)),
+    );
+
+    if (isDesktop) {
+      return DesktopToolbar(
+        searchField: searchField,
+        filters: [
+          OutlinedButton.icon(
+            onPressed: () => _pickType(f),
+            icon: const Icon(Icons.category_outlined, size: 16),
+            label: Text(
+              f.type?.label ?? context.tr('كل الأنواع'),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => _pickRange(f),
+            icon: const Icon(Icons.date_range_rounded, size: 16),
+            label: Text(
+              _rangeLabel(f),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+          ),
+          if (currencies.length > 1)
+            OutlinedButton.icon(
+              onPressed: () => _pickCurrency(f, currencies),
+              icon: const Icon(Icons.currency_exchange_rounded, size: 15),
+              label: Text(
+                f.currency ?? context.tr('كل العملات'),
+                style:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+          OutlinedButton.icon(
+            key: const ValueKey('tx_embedded_filter_btn'),
+            onPressed: () async {
+              final ok = await ensureFeatureUnlocked(
+                context,
+                ref,
+                featureKey: 'advanced_search',
+                featureName: context.tr('البحث الشامل المتقدم'),
+                description: 'فلترة عميقة بالحساب والعملة والنوع والفترة '
+                    'الزمنية للوصول لأي عملية في ثوانٍ.',
+              );
+              if (ok) _openFilters(f, accounts, currencies);
+            },
+            icon: Icon(
+              Icons.tune_rounded,
+              size: 16,
+              color: f.isActive ? AppColors.primaryOf(context) : null,
+            ),
+            label: Text(
+              activeFilters > 0
+                  ? '${context.tr('تصفية')} ($activeFilters)'
+                  : context.tr('تصفية متقدمة'),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: f.isActive ? AppColors.primaryOf(context) : null,
+              ),
+            ),
+          ),
+          if (f.isActive)
+            TextButton.icon(
+              onPressed: () {
+                _q.clear();
+                _set(const TxFilter());
+              },
+              icon: Icon(
+                Icons.filter_alt_off_outlined,
+                size: 16,
+                color: AppColors.dangerOf(context),
+              ),
+              label: Text(
+                context.tr('مسح'),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: AppColors.dangerOf(context),
+                ),
+              ),
+            ),
+        ],
+        actions: [
+          if (widget.canAdd)
+            FilledButton.icon(
+              key: const ValueKey('tx_add_btn'),
+              onPressed: () => openTxForm(context, ref),
+              icon: const Icon(Icons.add, size: 18),
+              label: Text(context.tr('إضافة عملية')),
+            ),
+        ],
+      );
+    }
+
     return Container(
       color: AppColors.surfaceOf(context),
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
       child: Row(
         children: [
-          Expanded(
-            child: TextField(
-              controller: _q,
-              decoration: InputDecoration(
-                hintText: context.tr('بحث بالبيان أو المرجع أو الحساب...'),
-                prefixIcon: const Icon(Icons.search),
-                isDense: true,
-                suffixIconConstraints: const BoxConstraints(minHeight: 38),
-                suffixIcon: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (f.query.isNotEmpty)
-                      IconButton(
-                        tooltip: context.tr('مسح نص البحث'),
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.clear, size: 18),
-                        onPressed: () {
-                          _q.clear();
-                          _set(f.copyWith(query: ''));
-                        },
-                      ),
-                    if (f.isActive)
-                      IconButton(
-                        tooltip: context.tr('مسح كل الفلاتر'),
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.filter_alt_off_outlined, size: 19),
-                        color: AppColors.dangerOf(context),
-                        onPressed: () {
-                          _q.clear();
-                          _set(const TxFilter());
-                        },
-                      ),
-                    Padding(
-                      padding: const EdgeInsetsDirectional.only(end: 4),
-                      child: IconButton(
-                        key: const ValueKey('tx_embedded_filter_btn'),
-                        tooltip: context.tr('تصفية وبحث متقدّم'),
-                        visualDensity: VisualDensity.compact,
-                        onPressed: () async {
-                          final ok = await ensureFeatureUnlocked(context, ref,
-                              featureKey: 'advanced_search',
-                              featureName: context.tr('البحث الشامل المتقدم'),
-                              description:
-                                  'فلترة عميقة بالحساب والعملة والنوع والفترة '
-                                  'الزمنية للوصول لأي عملية في ثوانٍ.');
-                          if (ok) _openFilters(f, accounts, currencies);
-                        },
-                        icon: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            Icon(
-                              Icons.tune_rounded,
-                              size: 20,
-                              color: f.isActive
-                                  ? AppColors.primaryOf(context)
-                                  : AppColors.text2Of(context),
-                            ),
-                            if (f.isActive && activeFilters > 0)
-                              PositionedDirectional(
-                                top: -5,
-                                end: -6,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: AppColors.primaryOf(context),
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  child: Text(
-                                    '$activeFilters',
-                                    style: TextStyle(
-                                      color: Theme.of(context).colorScheme.onPrimary,
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.w800,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              onChanged: (v) => _set(f.copyWith(query: v)),
-            ),
-          ),
+          Expanded(child: searchField),
           if (widget.canAdd) ...[
             const SizedBox(width: 8),
             FilledButton.icon(
@@ -618,7 +743,7 @@ class _Totals extends ConsumerWidget {
                   Expanded(
                     child: StatCard(
                       title:
-                          '${context.tr('وارد')} ($code) • ${context.tr(period.label)}',
+                          '${context.tr(page.isDeviceScopedTotals ? 'وارد هذا الجهاز' : 'وارد')} ($code) • ${context.tr(period.label)}',
                       value: hidden
                           ? '••••'
                           : Fmt.money(page.inflowByCurrency[code] ?? 0),
@@ -631,7 +756,7 @@ class _Totals extends ConsumerWidget {
                   Expanded(
                     child: StatCard(
                       title:
-                          '${context.tr('صادر')} ($code) • ${context.tr(period.label)}',
+                          '${context.tr(page.isDeviceScopedTotals ? 'صادر هذا الجهاز' : 'صادر')} ($code) • ${context.tr(period.label)}',
                       value: hidden
                           ? '••••'
                           : Fmt.money(page.outflowByCurrency[code] ?? 0),
@@ -686,6 +811,424 @@ class _Totals extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _DesktopTxTotalsBar extends ConsumerWidget {
+  final TxPage page;
+  final bool hidden;
+  const _DesktopTxTotalsBar({required this.page, required this.hidden});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final period = ref.watch(txTotalsPeriodProvider);
+    final rawCodes = {
+      ...page.inflowByCurrency.keys,
+      ...page.outflowByCurrency.keys,
+    }.toList();
+    final codes = rawCodes.isEmpty ? const <String>['YER'] : rawCodes;
+    final primary = AppColors.primaryOf(context);
+    final green = AppColors.greenOf(context);
+    final danger = AppColors.dangerOf(context);
+
+    final mainCode = codes.first;
+    final inflow = page.inflowByCurrency[mainCode] ?? 0;
+    final outflow = page.outflowByCurrency[mainCode] ?? 0;
+    final net = inflow - outflow;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final cards = [
+              DesktopHeroStatCard(
+                title:
+                    '${context.tr(page.isDeviceScopedTotals ? 'وارد هذا الجهاز' : 'إجمالي الوارد')} ($mainCode)',
+                value: hidden ? '••••••' : Fmt.money(inflow),
+                caption: context.tr(period.label),
+                icon: Icons.south_west_rounded,
+                color: green,
+              ),
+              DesktopHeroStatCard(
+                title:
+                    '${context.tr(page.isDeviceScopedTotals ? 'صادر هذا الجهاز' : 'إجمالي الصادر')} ($mainCode)',
+                value: hidden ? '••••••' : Fmt.money(outflow),
+                caption: context.tr(period.label),
+                icon: Icons.north_east_rounded,
+                color: danger,
+              ),
+              DesktopHeroStatCard(
+                title: '${context.tr('الصافي')} ($mainCode)',
+                value: hidden ? '••••••' : Fmt.money(net),
+                caption: '${page.items.length} ${context.tr('عملية')}',
+                icon: Icons.account_balance_rounded,
+                color: net >= 0 ? primary : danger,
+              ),
+            ];
+            if (constraints.maxWidth >= 720) {
+              return Row(
+                children: [
+                  Expanded(child: cards[0]),
+                  const SizedBox(width: 12),
+                  Expanded(child: cards[1]),
+                  const SizedBox(width: 12),
+                  Expanded(child: cards[2]),
+                ],
+              );
+            }
+            return Column(
+              children: [
+                cards[0],
+                const SizedBox(height: 8),
+                cards[1],
+                const SizedBox(height: 8),
+                cards[2],
+              ],
+            );
+          },
+        ),
+        if (codes.length > 1) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final code in codes.skip(1))
+                DesktopStatusBadge(
+                  label:
+                      '$code · ${context.tr('وارد')}: ${hidden ? '••••' : Fmt.money(page.inflowByCurrency[code] ?? 0)} | ${context.tr('صادر')}: ${hidden ? '••••' : Fmt.money(page.outflowByCurrency[code] ?? 0)}',
+                  color: primary,
+                ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _DesktopTransactionsTable extends ConsumerWidget {
+  final TxPage page;
+  final bool hidden;
+  const _DesktopTransactionsTable({required this.page, required this.hidden});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isOwner = ref.watch(isOwnerProvider).valueOrNull ?? true;
+    final wsMode =
+        ref.watch(workspaceModeProvider).valueOrNull ?? 'standalone';
+    final me = ref.watch(currentUserProvider).valueOrNull;
+    final devRole = ref.watch(deviceRoleProvider).valueOrNull?.role;
+    final restrictedMember = isRestrictedWorkspaceMember(
+      workspaceMode: wsMode,
+      isOwner: isOwner,
+      user: me,
+      deviceRole: devRole,
+    );
+    final perms = ref.read(effectivePermissionsProvider).valueOrNull;
+    final canEditTx = !restrictedMember;
+    final canDeleteTx = !restrictedMember &&
+        (perms?.canDeleteTx ?? (me?.can('delete_tx') ?? false));
+    final cashCustomer = context.tr('عميل نقدي');
+    final period = ref.watch(txTotalsPeriodProvider);
+
+    return DesktopDataTable(
+      horizontalPadding: 14,
+      rowMinHeight: 48,
+      headerBar: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            Icon(Icons.table_rows_rounded,
+                size: 18, color: AppColors.primaryOf(context)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '${context.tr('جدول العمليات')} (${page.items.length})',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w900,
+                  color: AppColors.textOf(context),
+                ),
+              ),
+            ),
+            PopupMenuButton<TxTotalsPeriod>(
+              tooltip: context.tr('تغيير فترة الإجماليات'),
+              onSelected: (p) =>
+                  ref.read(txTotalsPeriodProvider.notifier).state = p,
+              itemBuilder: (_) => [
+                for (final p in TxTotalsPeriod.values)
+                  PopupMenuItem(
+                    value: p,
+                    child: Text(context.tr(p.label)),
+                  ),
+              ],
+              child: DesktopStatusBadge(
+                label: '${context.tr('الفترة')}: ${context.tr(period.label)}',
+                icon: Icons.calendar_today_rounded,
+                color: AppColors.primaryOf(context),
+              ),
+            ),
+          ],
+        ),
+      ),
+      columns: const [
+        DesktopTableColumn(
+          label: '#',
+          minWidth: 38,
+          flex: 1,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'التاريخ والوقت',
+          minWidth: 126,
+          flex: 2,
+          alignment: AlignmentDirectional.centerStart,
+        ),
+        DesktopTableColumn(
+          label: 'النوع',
+          minWidth: 92,
+          flex: 2,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'الحساب / الطرف',
+          minWidth: 140,
+          flex: 3,
+          alignment: AlignmentDirectional.centerStart,
+        ),
+        DesktopTableColumn(
+          label: 'البيان / الأصناف',
+          minWidth: 150,
+          flex: 3,
+          alignment: AlignmentDirectional.centerStart,
+        ),
+        DesktopTableColumn(
+          label: 'المبلغ',
+          minWidth: 108,
+          flex: 2,
+          alignment: AlignmentDirectional.centerEnd,
+        ),
+        DesktopTableColumn(
+          label: 'المنفذ',
+          minWidth: 96,
+          flex: 2,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'إجراءات',
+          minWidth: 132,
+          flex: 2,
+          alignment: Alignment.center,
+        ),
+      ],
+      rows: [
+        for (var idx = 0; idx < page.items.length; idx++)
+          () {
+            final t = page.items[idx];
+            final txId = t.id;
+            final account = t.type == OpType.transfer
+                ? page.accounts[t.fromId]
+                : page.accounts[t.accountId];
+            final toAccount = page.accounts[t.toId];
+            final isTransfer = t.type == OpType.transfer;
+            final customCust = t.customCustomerName ?? '';
+            final defaultParty =
+                customCust.isNotEmpty ? customCust : cashCustomer;
+            final partyName = isTransfer
+                ? '${account?.name.trim().isNotEmpty == true ? account!.name : cashCustomer} ← ${toAccount?.name.trim().isNotEmpty == true ? toAccount!.name : cashCustomer}'
+                : (account?.name.trim().isNotEmpty == true
+                    ? account!.name
+                    : defaultParty);
+            final cleanItems = Fmt.stripInternalTags(
+              (txId != null ? page.itemsSummaryByTxId[txId] : null) ?? '',
+            );
+            final cleanDesc = Fmt.stripInternalTags(t.description);
+            final details = cleanItems.isNotEmpty
+                ? cleanItems
+                : (cleanDesc.isNotEmpty ? cleanDesc : context.tr(t.type.label));
+            final executor =
+                ((txId != null ? page.executorByTxId[txId] : null) ??
+                        t.cashierName)
+                    .trim();
+            final group = opGroup(t.type);
+            final color = switch (group) {
+              'inflow' => AppColors.greenOf(context),
+              'outflow' => AppColors.dangerOf(context),
+              'receivable' => AppColors.infoOf(context),
+              'payable' => AppColors.accentOf(context),
+              _ => AppColors.violetOf(context),
+            };
+
+            return DesktopTableRowData(
+              onTap: () => showTxDetails(
+                context,
+                ref,
+                tx: t,
+                account: account,
+                toAccount: toAccount,
+              ),
+              cells: [
+                Text(
+                  '${idx + 1}',
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.text3Of(context),
+                  ),
+                ),
+                Text(
+                  '${Fmt.date(t.date)} · ${Fmt.clock(t.createdAt)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.text2Of(context),
+                  ),
+                ),
+                DesktopStatusBadge(
+                  label: context.tr(t.type.label),
+                  color: color,
+                ),
+                Text(
+                  partyName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textOf(context),
+                  ),
+                ),
+                Text(
+                  details,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: AppColors.text2Of(context),
+                  ),
+                ),
+                Text(
+                  hidden ? '••••' : '${Fmt.money(t.amount)} ${t.currency}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w900,
+                    color: color,
+                  ),
+                ),
+                Text(
+                  executor.isEmpty ? '—' : executor,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.text3Of(context),
+                  ),
+                ),
+                Wrap(
+                  spacing: 2,
+                  runSpacing: 2,
+                  alignment: WrapAlignment.center,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    IconButton(
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(26, 26),
+                        padding: EdgeInsets.zero,
+                      ),
+                      tooltip: context.tr('عرض'),
+                      onPressed: () => showTxDetails(
+                        context,
+                        ref,
+                        tx: t,
+                        account: account,
+                        toAccount: toAccount,
+                      ),
+                      icon: Icon(
+                        Icons.visibility_outlined,
+                        size: 16,
+                        color: AppColors.infoOf(context),
+                      ),
+                    ),
+                    if (canEditTx)
+                      IconButton(
+                        style: IconButton.styleFrom(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          minimumSize: const Size(26, 26),
+                          padding: EdgeInsets.zero,
+                        ),
+                        tooltip: context.tr('تعديل'),
+                        onPressed: () => openTxForm(context, ref, existing: t),
+                        icon: Icon(
+                          Icons.edit_outlined,
+                          size: 16,
+                          color: AppColors.primaryOf(context),
+                        ),
+                      ),
+                    IconButton(
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: const Size(26, 26),
+                        padding: EdgeInsets.zero,
+                      ),
+                      tooltip: context.tr('واتساب / سند'),
+                      onPressed: () => TxShare.sendNow(context, ref, tx: t),
+                      icon: Icon(
+                        Icons.send_rounded,
+                        size: 15,
+                        color: AppColors.greenOf(context),
+                      ),
+                    ),
+                    if (canDeleteTx && t.id != null)
+                      IconButton(
+                        style: IconButton.styleFrom(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          minimumSize: const Size(26, 26),
+                          padding: EdgeInsets.zero,
+                        ),
+                        tooltip: context.tr('حذف'),
+                        onPressed: () async {
+                          final ok = await confirmDialog(
+                            context,
+                            title: 'حذف عملية',
+                            message:
+                                'سيُحذف السجل ويُحدَّث رصيد الحساب تلقائيًا. هل تريد المتابعة؟',
+                            danger: true,
+                          );
+                          if (ok == true) {
+                            await ref.read(repoProvider).deleteTx(t.id!);
+                            bump(ref);
+                            if (context.mounted) {
+                              showSnack(
+                                context,
+                                'تم حذف العملية وتحديث الرصيد',
+                              );
+                            }
+                          }
+                        },
+                        icon: Icon(
+                          Icons.delete_outline,
+                          size: 16,
+                          color: AppColors.dangerOf(context),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            );
+          }(),
+      ],
     );
   }
 }
@@ -752,20 +1295,20 @@ class _TxCard extends ConsumerWidget {
         borderRadius: BorderRadius.circular(16),
         onTap: () => _menu(context, ref),
         child: Padding(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           child: Row(
             children: [
               Container(
-                width: 44,
-                height: 44,
+                width: 38,
+                height: 38,
                 decoration: BoxDecoration(
                   color: color.withValues(alpha: .12),
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(10),
                 ),
                 alignment: Alignment.center,
-                child: Text(tx.type.icon, style: const TextStyle(fontSize: 19)),
+                child: Text(tx.type.icon, style: const TextStyle(fontSize: 17)),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -779,13 +1322,13 @@ class _TxCard extends ConsumerWidget {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontWeight: FontWeight.w700,
-                              fontSize: 14.5,
+                              fontSize: 14,
                             ),
                           ),
                         ),
                         if (tx.image.trim().isNotEmpty ||
                             tx.attachment.trim().isNotEmpty) ...[
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 5),
                           InkWell(
                             onTap: () => showReceiptPreview(
                               context,
@@ -799,17 +1342,17 @@ class _TxCard extends ConsumerWidget {
                                   horizontal: 3, vertical: 2),
                               child: Icon(
                                 Icons.photo_outlined,
-                                size: 16,
+                                size: 15,
                                 color: AppColors.primaryOf(context),
                               ),
                             ),
                           ),
                         ],
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 5),
                         _buildCompactSyncBadge(context, ref),
                       ],
                     ),
-                    const SizedBox(height: 3),
+                    const SizedBox(height: 2.5),
                     Row(
                       children: [
                         Pill(tx.type.label, color: color),
@@ -820,14 +1363,14 @@ class _TxCard extends ConsumerWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 11.5,
+                              fontSize: 11,
                               color: AppColors.text3Of(context),
                             ),
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 5),
+                    const SizedBox(height: 3.5),
                     // سطر نظيف وغير مزدحم يعرض ملخص أصناف الفاتورة (أو البيان) بجانب اسم الجهاز/الموظف المنفذ.
                     Row(
                       children: [
@@ -835,7 +1378,7 @@ class _TxCard extends ConsumerWidget {
                           hasItemsSummary
                               ? Icons.shopping_bag_outlined
                               : Icons.notes_rounded,
-                          size: 13.5,
+                          size: 13,
                           color: AppColors.text2Of(context),
                         ),
                         const SizedBox(width: 4),
@@ -845,28 +1388,28 @@ class _TxCard extends ConsumerWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 12,
+                              fontSize: 11.5,
                               fontWeight: FontWeight.w600,
                               color: AppColors.text2Of(context),
                             ),
                           ),
                         ),
                         if (cleanExecutor.isNotEmpty) ...[
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           Icon(
                             Icons.person_outline_rounded,
-                            size: 13,
+                            size: 12.5,
                             color: AppColors.text3Of(context),
                           ),
                           const SizedBox(width: 3),
                           ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 110),
+                            constraints: const BoxConstraints(maxWidth: 105),
                             child: Text(
                               cleanExecutor,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 11.5,
+                                fontSize: 11,
                                 fontWeight: FontWeight.w700,
                                 color: AppColors.text3Of(context),
                               ),
@@ -886,15 +1429,15 @@ class _TxCard extends ConsumerWidget {
                     hidden ? '••••' : Fmt.money(tx.amount),
                     style: TextStyle(
                       fontWeight: FontWeight.w800,
-                      fontSize: 15.5,
+                      fontSize: 14.5,
                       color: AppColors.textOf(context),
                     ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 1.5),
                   Text(
                     tx.currency,
                     style: TextStyle(
-                      fontSize: 11,
+                      fontSize: 10.5,
                       fontWeight: FontWeight.w700,
                       color: AppColors.text3Of(context),
                     ),
@@ -908,38 +1451,41 @@ class _TxCard extends ConsumerWidget {
     );
   }
 
-  /// (المتطلب 3) بادج واحد مصغّر وأنيق جداً يحتوي على علامة صح (أو أيقونة انتظار صغيرة) وعداد الأجهزة المتزامنة.
+  /// (المتطلب 3) شارة مزامنة صادقة:
+  /// - للمالك مع متتبع تسليم لأكثر من جهاز: يعرض العداد الفعلي `✓ X/Y` عند اكتمال الكل فقط.
+  /// - للعضو (أو بلا متتبع تسليم للأقران / devices <= 1): يمنع عرض `✓ 1/1` مضللة،
+  ///   ويعرض `مرفوع للسحابة` أو `بانتظار الرفع` أو `فشل الرفع`.
   Widget _buildCompactSyncBadge(BuildContext context, WidgetRef ref) {
     final mode = ref.watch(workspaceModeProvider).value ?? 'standalone';
     final isOwner = ref.watch(isOwnerProvider).value ?? (mode == 'host');
     final badges =
         isOwner ? ref.watch(txDeliveryBadgesProvider).valueOrNull : null;
     final b = badges?['${tx.id}'];
-    final hasTracker = isOwner && b != null && b.total > 1;
+    final devices = ref.watch(devicesProvider).valueOrNull ?? const [];
+    final state = computeCompactTxSyncBadgeState(
+      mode: mode,
+      isOwner: isOwner,
+      txSyncState: tx.syncState,
+      txStatus: tx.status,
+      rosterDeviceCount: devices.length,
+      trackerBadge: b,
+    );
 
-    final int delivered;
-    final int total;
-    final bool isComplete;
+    final badgeColor = state.isFailed
+        ? Colors.red.shade700
+        : (state.isComplete
+            ? Colors.green.shade700
+            : (state.isUploadedOnly
+                ? const Color(0xFF0284C7)
+                : Colors.amber.shade900));
 
-    if (hasTracker) {
-      delivered = b.delivered;
-      total = b.total;
-      isComplete = tx.syncState == 'synced' && b.all;
-    } else {
-      final devices = ref.watch(devicesProvider).valueOrNull ?? const [];
-      final rosterTotal = devices.length > 1 ? devices.length : 1;
-      total = b?.total ?? rosterTotal;
-      final isSynced =
-          mode == 'standalone' || tx.syncState == 'synced' || tx.status == 'done' && tx.syncState != 'pending' && tx.syncState != 'syncing' && tx.syncState != 'failed';
-      delivered = b?.delivered ?? (isSynced ? total : 1);
-      isComplete = isSynced && delivered >= total;
-    }
-
-    final badgeColor =
-        isComplete ? Colors.green.shade700 : Colors.amber.shade900;
-    final text = isComplete
-        ? '✓ $delivered/$total'
-        : '$delivered/$total';
+    final IconData? iconData = state.isFailed
+        ? Icons.error_outline_rounded
+        : (state.isComplete
+            ? null
+            : (state.isUploadedOnly
+                ? Icons.cloud_done_outlined
+                : Icons.hourglass_top_rounded));
 
     final pill = Container(
       key: ValueKey('tx_compact_sync_badge_${tx.id ?? index}'),
@@ -952,16 +1498,16 @@ class _TxCard extends ConsumerWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (!isComplete) ...[
+          if (iconData != null) ...[
             Icon(
-              Icons.hourglass_top_rounded,
+              iconData,
               size: 11,
               color: badgeColor,
             ),
-            const SizedBox(width: 2),
+            const SizedBox(width: 3),
           ],
           Text(
-            text,
+            state.text,
             style: TextStyle(
               fontSize: 10.5,
               fontWeight: FontWeight.w800,
@@ -972,10 +1518,16 @@ class _TxCard extends ConsumerWidget {
       ),
     );
 
-    if (hasTracker) {
+    if (state.hasTracker && b != null) {
       return InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: () => _showDeliveryDetailsSheet(context, b),
+        child: pill,
+      );
+    }
+    if (state.tooltip != null && state.tooltip!.isNotEmpty) {
+      return Tooltip(
+        message: state.tooltip!,
         child: pill,
       );
     }
@@ -1174,61 +1726,155 @@ class _TxCard extends ConsumerWidget {
     final canEditTx = !restrictedMember;
     final canDeleteTx = !restrictedMember &&
         (perms?.canDeleteTx ?? (me?.can('delete_tx') ?? false));
+    final cashLabel = context.tr('عميل نقدي');
+    final partyTitle = tx.type == OpType.transfer
+        ? '${account?.name ?? cashLabel} ← ${toAccount?.name ?? cashLabel}'
+        : (account?.name.trim().isNotEmpty == true
+            ? account!.name
+            : ((tx.customCustomerName ?? '').isNotEmpty
+                ? tx.customCustomerName!
+                : cashLabel));
     final action = await showModalBottomSheet<String>(
       context: context,
-      builder: (_) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 8),
-            // «عرض العملية» أول الخيارات: نافذة تفاصيل كاملة للقراءة فقط.
-            ListTile(
-              leading: Icon(Icons.visibility_outlined,
-                  color: AppColors.infoOf(context)),
-              title: const Text('عرض العملية'),
-              onTap: () => Navigator.pop(context, 'view'),
-            ),
-            if (canEditTx)
-              ListTile(
-                leading: const Icon(Icons.edit_outlined),
-                title: const Text('تعديل العملية'),
-                onTap: () => Navigator.pop(context, 'edit'),
-              ),
-            ListTile(
-              leading: const Icon(Icons.copy_all_outlined),
-              title: const Text('تكرار العملية'),
-              onTap: () => Navigator.pop(context, 'copy'),
-            ),
-            ListTile(
-              leading: Icon(Icons.send, color: AppColors.primaryOf(context)),
-              title: const Text('إرسال واتساب'),
-              onTap: () => Navigator.pop(context, 'send'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.image_outlined),
-              title: Text(
-                tx.image.trim().isNotEmpty || tx.attachment.trim().isNotEmpty
-                    ? 'معاينة الصورة المرفقة / الإيصال'
-                    : 'صورة الإيصال',
-              ),
-              onTap: () => Navigator.pop(context, 'image'),
-            ),
-            if (canDeleteTx)
-              ListTile(
-                leading: Icon(
-                  Icons.delete_outline,
-                  color: AppColors.dangerOf(context),
+      showDragHandle: true,
+      builder: (sheetCtx) {
+        Widget quickBtn({
+          required String value,
+          required IconData icon,
+          required String label,
+          required Color color,
+        }) {
+          return Expanded(
+            child: Material(
+              color: color.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => Navigator.pop(sheetCtx, value),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(icon, color: color, size: 22),
+                      const SizedBox(height: 4),
+                      Text(
+                        context.tr(label),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: color,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                title: Text(
-                  'حذف العملية',
-                  style: TextStyle(color: AppColors.dangerOf(context)),
-                ),
-                onTap: () => Navigator.pop(context, 'delete'),
               ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
+            ),
+          );
+        }
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          partyTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        hidden
+                            ? '••••'
+                            : '${Fmt.money(tx.amount)} ${tx.currency}',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w900,
+                          color: AppColors.primaryOf(sheetCtx),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    quickBtn(
+                      value: 'view',
+                      icon: Icons.visibility_outlined,
+                      label: 'عرض',
+                      color: AppColors.infoOf(sheetCtx),
+                    ),
+                    if (canEditTx) ...[
+                      const SizedBox(width: 8),
+                      quickBtn(
+                        value: 'edit',
+                        icon: Icons.edit_outlined,
+                        label: 'تعديل',
+                        color: AppColors.primaryOf(sheetCtx),
+                      ),
+                    ],
+                    const SizedBox(width: 8),
+                    quickBtn(
+                      value: 'send',
+                      icon: Icons.send_rounded,
+                      label: 'واتساب',
+                      color: AppColors.greenOf(sheetCtx),
+                    ),
+                    const SizedBox(width: 8),
+                    quickBtn(
+                      value: 'image',
+                      icon: Icons.image_outlined,
+                      label: 'الإيصال',
+                      color: const Color(0xFFD97706),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                const Divider(height: 12),
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.copy_all_outlined),
+                  title: Text(context.tr('تكرار العملية')),
+                  onTap: () => Navigator.pop(sheetCtx, 'copy'),
+                ),
+                if (canDeleteTx)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(
+                      Icons.delete_outline,
+                      color: AppColors.dangerOf(sheetCtx),
+                    ),
+                    title: Text(
+                      context.tr('حذف العملية'),
+                      style: TextStyle(
+                        color: AppColors.dangerOf(sheetCtx),
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    onTap: () => Navigator.pop(sheetCtx, 'delete'),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
     );
     if (action == null || !context.mounted) return;
 
@@ -1898,5 +2544,103 @@ Widget _detailKvRow(
         ),
       ],
     ),
+  );
+}
+
+
+/// نموذج حالة شارة المزامنة المصغّرة لفاتورة/حركة واحدة.
+class CompactTxSyncBadgeState {
+  final String text;
+  final bool isComplete;
+  final bool isUploadedOnly;
+  final bool isFailed;
+  final bool hasTracker;
+  final String? tooltip;
+
+  const CompactTxSyncBadgeState({
+    required this.text,
+    required this.isComplete,
+    this.isUploadedOnly = false,
+    this.isFailed = false,
+    this.hasTracker = false,
+    this.tooltip,
+  });
+}
+
+/// يحسب حالة شارة المزامنة بصدق تام دون عرض «1/1 ✓» مضللة لوضع العضو أو بلا تأكيد تسليم للأقران.
+CompactTxSyncBadgeState computeCompactTxSyncBadgeState({
+  required String mode,
+  required bool isOwner,
+  required String txSyncState,
+  required String txStatus,
+  required int rosterDeviceCount,
+  TxDeliveryBadge? trackerBadge,
+}) {
+  final isStandalone = mode == 'standalone';
+  final isFailed = txSyncState == 'failed';
+  final isSynced = isStandalone ||
+      txSyncState == 'synced' ||
+      (txStatus == 'done' &&
+          txSyncState != 'pending' &&
+          txSyncState != 'syncing' &&
+          txSyncState != 'failed');
+
+  if (isOwner && trackerBadge != null && trackerBadge.total > 1) {
+    final complete = txSyncState == 'synced' && trackerBadge.all;
+    return CompactTxSyncBadgeState(
+      text: complete
+          ? '✓ ${trackerBadge.delivered}/${trackerBadge.total}'
+          : '${trackerBadge.delivered}/${trackerBadge.total}',
+      isComplete: complete,
+      isFailed: isFailed,
+      hasTracker: true,
+    );
+  }
+
+  if (isStandalone) {
+    return const CompactTxSyncBadgeState(
+      text: 'محلي',
+      isComplete: true,
+    );
+  }
+
+  if (!isOwner || rosterDeviceCount <= 1) {
+    if (isFailed) {
+      return const CompactTxSyncBadgeState(
+        text: 'فشل الرفع',
+        isComplete: false,
+        isFailed: true,
+        tooltip: 'تعذّر رفع العملية للسحابة',
+      );
+    }
+    if (isSynced) {
+      return const CompactTxSyncBadgeState(
+        text: 'مرفوع للسحابة',
+        isComplete: false,
+        isUploadedOnly: true,
+        tooltip: 'تم الرفع للسحابة فقط — لا يوجد تأكيد استلام من جهاز المدير بعد',
+      );
+    }
+    return const CompactTxSyncBadgeState(
+      text: 'بانتظار الرفع',
+      isComplete: false,
+      tooltip: 'العملية محفوظة محلياً وبانتظار الرفع إلى السحابة',
+    );
+  }
+
+  if (isFailed) {
+    return CompactTxSyncBadgeState(
+      text: '0/$rosterDeviceCount',
+      isComplete: false,
+      isFailed: true,
+    );
+  }
+  return CompactTxSyncBadgeState(
+    text: isSynced ? 'مرفوع للسحابة' : '1/$rosterDeviceCount',
+    isComplete: false,
+    isUploadedOnly: isSynced,
+    tooltip: isSynced
+        ? 'تم الرفع للسحابة — بانتظار تأكيد استلام $rosterDeviceCount أجهزة'
+        : 'بانتظار المزامنة مع بقية الأجهزة',
   );
 }

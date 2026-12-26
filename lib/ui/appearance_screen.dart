@@ -2,10 +2,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/desktop.dart';
 import '../core/l10n.dart';
 import '../core/sfx.dart';
 import '../core/theme.dart';
 import '../data/providers.dart';
+import 'desktop_widgets.dart';
 
 /// بطاقة اختيار لغة التطبيق (العربية / English) مع حفظ فوري في SharedPreferences وتطبيق الاتجاه RTL/LTR دون إعادة تشغيل.
 class LanguageSelectorCard extends ConsumerWidget {
@@ -18,8 +20,16 @@ class LanguageSelectorCard extends ConsumerWidget {
     final l10n = AppLocalizations.of(context);
     final primary = AppColors.primaryOf(context);
 
-    return Card(
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
       key: const ValueKey('settings_language_card'),
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.dSurface : Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: Theme.of(context).dividerColor.withValues(alpha: 0.45),
+        ),
+      ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
         child: Column(
@@ -258,22 +268,36 @@ class AppearanceScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final st = ref.watch(settingsProvider).valueOrNull ?? {};
-    return Scaffold(
-      appBar: AppBar(title: Text(context.tr('المظهر والأصوات'))),
-      body: ListView(
-        padding: const EdgeInsets.all(14),
-        children: [
-          const LanguageSelectorCard(),
+    final isDesktop = isDesktopLayout(context);
+    final list = ListView(
+      padding: EdgeInsets.all(isDesktop ? 24 : 14),
+      children: [
+        if (isDesktop)
+          const DesktopPageHeader(
+            icon: Icons.palette_outlined,
+            title: 'المظهر واللغة',
+            subtitle: 'اللغة والمظهر وحجم الخط والأصوات',
+          ),
+        const LanguageSelectorCard(),
+        const SizedBox(height: 12),
+        const ThemeModeSelectorCard(),
           const SizedBox(height: 12),
-          const ThemeModeSelectorCard(),
-          const SizedBox(height: 12),
-          Card(
+          Container(
+            decoration: BoxDecoration(
+              color: Theme.of(context).brightness == Brightness.dark
+                  ? AppColors.dSurface
+                  : Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: Theme.of(context).dividerColor.withValues(alpha: 0.45),
+              ),
+            ),
             child: Column(
               children: [
                 SwitchListTile(
                   secondary: const Icon(Icons.format_size),
                   title: const Text('خط أكبر في لوحة التحكم'),
-                  subtitle: const Text('تكبير الأرقام والعناوين'),
+                  subtitle: null,
                   value: (st['bigText'] ?? '1') == '1',
                   onChanged: (v) async {
                     await ref
@@ -288,8 +312,7 @@ class AppearanceScreen extends ConsumerWidget {
                 SwitchListTile(
                   secondary: const Icon(Icons.volume_off_outlined),
                   title: const Text('الوضع الصامت'),
-                  subtitle: const Text(
-                      'كتم كل الأصوات والاهتزازات — تصل الإشعارات صامتة'),
+                  subtitle: null,
                   value: (st['sfxMute'] ?? '0') == '1',
                   onChanged: (v) async {
                     await ref
@@ -308,7 +331,7 @@ class AppearanceScreen extends ConsumerWidget {
                 SwitchListTile(
                   secondary: const Icon(Icons.volume_up_outlined),
                   title: const Text('الأصوات'),
-                  subtitle: const Text('نغمات النجاح والخطأ والأزرار'),
+                  subtitle: null,
                   value: (st['sfxSound'] ?? '1') == '1',
                   onChanged: (v) async {
                     await ref
@@ -324,7 +347,7 @@ class AppearanceScreen extends ConsumerWidget {
                 SwitchListTile(
                   secondary: const Icon(Icons.vibration_outlined),
                   title: const Text('الاهتزاز'),
-                  subtitle: const Text('ردود اهتزازية عند الحفظ والدفع'),
+                  subtitle: null,
                   value: (st['sfxHaptic'] ?? '1') == '1',
                   onChanged: (v) async {
                     await ref
@@ -339,44 +362,25 @@ class AppearanceScreen extends ConsumerWidget {
               ],
             ),
           ),
-          const SizedBox(height: 12),
-          // معاينة الأصوات: جرّب كل نوع تفاعل قبل استخدامه فعلياً.
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.music_note_outlined,
-                          color: AppColors.primaryOf(context), size: 20),
-                      const SizedBox(width: 8),
-                      const Text('معاينة الأصوات والاهتزازات',
-                          style: TextStyle(
-                              fontWeight: FontWeight.w700, fontSize: 14.5)),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final (_, label, play) in Sfx.previewable())
-                        ActionChip(
-                          avatar: const Icon(Icons.play_arrow, size: 16),
-                          label: Text(label,
-                              style: const TextStyle(fontSize: 12)),
-                          onPressed: play,
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
+
         ],
+    );
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Scaffold(
+      backgroundColor: isDark ? AppColors.dBg : Colors.white,
+      appBar: AppBar(
+        backgroundColor: isDark ? AppColors.dSurface : Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: Text(context.tr('المظهر واللغة')),
       ),
+      body: isDesktop
+          ? Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 920),
+                child: list,
+              ),
+            )
+          : list,
     );
   }
 }

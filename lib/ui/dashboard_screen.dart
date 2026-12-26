@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/accounting.dart';
+import '../core/business_activity.dart';
 import '../core/desktop.dart';
 import '../core/format.dart';
 import '../core/l10n.dart';
@@ -11,8 +12,12 @@ import '../core/models.dart';
 import '../core/sfx.dart';
 import '../core/theme.dart';
 import '../data/providers.dart';
-import 'home_shell.dart' show AppScreen;
+import 'desktop_widgets.dart';
+import 'home_shell.dart' show AppScreen, DrawerItems;
+import 'reports_screen.dart' show ReportTab, reportTabProvider;
 import 'widgets.dart';
+import 'widgets/quick_start_card.dart';
+import 'widgets/restaurant_shift_close_sheet.dart';
 
 /// لوحة التحكم الرئيسية — تصميم مبسّط وقابل للتخصيص المرن (ملاحظة #7):
 ///  - بطاقة ملخّص الحساب أعلى الشاشة مع سحب أفقي بين العملات.
@@ -129,6 +134,33 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       target: AppScreen.currencies,
     ),
     _Tile(
+      id: 'cashboxes',
+      label: 'الصناديق والمصروفات',
+      subtitle: 'الخزائن والمصروفات التشغيلية',
+      icon: Icons.account_balance_wallet_rounded,
+      g1: Color(0xFF10B981),
+      g2: Color(0xFF059669),
+      target: AppScreen.cashboxes,
+    ),
+    _Tile(
+      id: 'warehouses',
+      label: 'المخازن والتحويلات',
+      subtitle: 'المستودعات وأرصدة الأصناف',
+      icon: Icons.warehouse_rounded,
+      g1: Color(0xFF0EA5E9),
+      g2: Color(0xFF0284C7),
+      target: AppScreen.warehouses,
+    ),
+    _Tile(
+      id: 'employees',
+      label: 'الموظفون والرواتب',
+      subtitle: 'الرواتب والسلف والحوافز',
+      icon: Icons.badge_rounded,
+      g1: Color(0xFFA78BFA),
+      g2: Color(0xFF7C3AED),
+      target: AppScreen.employees,
+    ),
+    _Tile(
       id: 'backup',
       label: 'النسخ الاحتياطي',
       subtitle: 'النسخ المحلي وGoogle Drive',
@@ -167,6 +199,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   ];
 
   bool _editMode = false;
+  int _desktopCurrencyIdx = 0;
   List<String>? _localOverrideIds;
   final ScrollController _cardsScrollCtrl = ScrollController();
 
@@ -184,6 +217,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final isOwner = (wsMode == 'member') ? false : (isOwnerAsync ?? true);
     final googleLinked = ref.read(googleLinkedProvider).valueOrNull ?? false;
     final st = ref.read(settingsProvider).valueOrNull ?? const <String, String>{};
+    final isRestaurant = isRestaurantBusinessActivity(st['businessActivity']);
+    final accountingMode = ref.read(restaurantAccountingModeProvider);
+    if (isRestaurant &&
+        !accountingMode &&
+        DrawerItems.isHiddenInSimpleRestaurant(s)) {
+      return false;
+    }
     final isLocalStandalone =
         (wsMode == 'standalone' && !googleLinked) ||
             (st['account.type'] ?? '') == 'individual';
@@ -211,6 +251,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       AppScreen.accounts => isAdmin || isAccountant || can('edit_tx'),
       AppScreen.reports => can('view_reports'),
       AppScreen.currencies => can('manage_currencies'),
+      AppScreen.cashboxes => isAdmin || isAccountant,
+      AppScreen.warehouses => isAdmin || isAccountant || can('edit_tx'),
+      AppScreen.employees => isAdmin || isAccountant,
       AppScreen.backup => () {
           if (wsMode == 'member') return false;
           if (user != null &&
@@ -224,7 +267,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         }(),
       AppScreen.chat => !isLocalStandalone,
       AppScreen.activity => isAdmin,
-      AppScreen.settings => isAdmin,
+      AppScreen.settings => true,
       _ => false,
     };
   }
@@ -687,25 +730,90 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         ref.watch(pendingRemindersCountProvider).valueOrNull ?? 0;
     final alerts = ref.watch(alertsProvider).valueOrNull ?? const [];
 
-    // إعادة مزامنة الصلاحيات عند التغيير
+    // إعادة مزامنة الصلاحيات ووضع المطاعم البسيط عند التغيير
     ref.watch(currentUserProvider);
     ref.watch(isOwnerProvider);
     ref.watch(workspaceModeProvider);
+    final isRestaurant = ref.watch(isRestaurantActivityProvider);
+    final accountingMode = ref.watch(restaurantAccountingModeProvider);
+    final simpleRestaurant = isRestaurant && !accountingMode;
+    final todayOrdersCount = simpleRestaurant
+        ? (ref.watch(todayRestaurantOrdersCountProvider).valueOrNull ?? 0)
+        : 0;
 
     final activeTiles = _resolveActiveTiles(settings);
     final isDesktop = isDesktopLayout(context);
+
+    if (isDesktop) {
+      final curs = currencies.valueOrNull ?? kDefaultCurrencies;
+      final effectiveCurs = curs.isEmpty ? kDefaultCurrencies : curs;
+      final curIdx = _desktopCurrencyIdx.clamp(0, effectiveCurs.length - 1);
+      final activeCur = effectiveCurs[curIdx];
+      final recentTxs = ref.watch(recentTxProvider).valueOrNull ?? const <Tx>[];
+      final accounts = ref.watch(allAccountsProvider).valueOrNull ?? const <Account>[];
+      final cashboxes = ref.watch(cashboxesProvider).valueOrNull ?? const <Cashbox>[];
+      final invSummary = ref.watch(inventorySummaryProvider).valueOrNull;
+
+      return RefreshIndicator(
+        onRefresh: () async => bump(ref),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            return summary.when(
+              skipLoadingOnReload: true,
+              skipLoadingOnRefresh: true,
+              loading: () => const Center(child: CircularProgressIndicator()),
+              error: (e, _) => Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      EmptyState(
+                        icon: Icons.error_outline,
+                        title: 'تعذّر تحميل الملخّص',
+                        message:
+                            '${e.toString().length > 200 ? '${e.toString().substring(0, 200)}…' : e}',
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton.icon(
+                        onPressed: () => bump(ref),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              data: (s) => _buildDesktopDashboard(
+                context,
+                maxWidth: constraints.maxWidth,
+                summary: s,
+                currencies: effectiveCurs,
+                activeCur: activeCur,
+                activeCurIdx: curIdx,
+                hidden: hidden,
+                activeTiles: activeTiles,
+                pendingReminders: pendingReminders,
+                alerts: alerts,
+                recentTxs: recentTxs,
+                accounts: accounts,
+                cashboxes: cashboxes,
+                invSummary: invSummary,
+                simpleRestaurant: simpleRestaurant,
+                todayOrdersCount: todayOrdersCount,
+              ),
+            );
+          },
+        ),
+      );
+    }
 
     return RefreshIndicator(
       onRefresh: () async => bump(ref),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final twoColDesktop = isDesktop && constraints.maxWidth >= 860;
-          final compactDesktop = isDesktop && constraints.maxWidth >= 640;
-
           final content = ListView(
-            padding: isDesktop
-                ? const EdgeInsets.fromLTRB(22, 16, 22, 36)
-                : const EdgeInsets.fromLTRB(14, 4, 14, 96),
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 96),
             children: [
               summary.when(
                 skipLoadingOnReload: true,
@@ -742,142 +850,38 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     owedByUs: s.owedByUs,
                     salesByCurrency: s.salesByCurrency,
                     hidden: hidden,
-                    desktopMode: isDesktop,
-                    onToggleHidden: () async {
-                      final next = !hidden;
-                      ref.read(hideBalancesProvider.notifier).state = next;
-                      try {
-                        await ref
-                            .read(repoProvider)
-                            .setSetting('hideBalances', next ? '1' : '0');
-                      } catch (_) {}
-                    },
+                    desktopMode: false,
+                    onToggleHidden: _toggleHiddenBalances,
                   );
 
                   final tilesGrid = _buildQuickCardsSection(
                     context,
                     activeTiles: activeTiles,
                     pendingReminders: pendingReminders,
-                    compact: compactDesktop,
+                    compact: false,
                   );
-
-                  if (twoColDesktop) {
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(
-                          width: 400,
-                          child: DesktopPanel(
-                            padding: const EdgeInsets.all(14),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      Icons.account_balance_wallet_outlined,
-                                      size: 18,
-                                      color: AppColors.primaryOf(context),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      context.tr('ملخّص الأرصدة والعملات'),
-                                      style: const TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w800,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 12),
-                                currencyCard,
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 18),
-                        Expanded(
-                          child: DesktopPanel(
-                            padding: const EdgeInsets.all(16),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      Icons.grid_view_rounded,
-                                      size: 18,
-                                      color: AppColors.primaryOf(context),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        context.tr('الأقسام والاختصارات السريعة'),
-                                        style: const TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w800,
-                                        ),
-                                      ),
-                                    ),
-                                    if (!_editMode)
-                                      TextButton.icon(
-                                        style: TextButton.styleFrom(
-                                          visualDensity: VisualDensity.compact,
-                                        ),
-                                        onPressed: () {
-                                          Sfx.tap();
-                                          setState(() => _editMode = true);
-                                        },
-                                        icon: const Icon(
-                                          Icons.tune_rounded,
-                                          size: 16,
-                                        ),
-                                        label: const Text('تخصيص'),
-                                      ),
-                                  ],
-                                ),
-                                const SizedBox(height: 10),
-                                if (_editMode) _buildEditBanner(context),
-                                tilesGrid,
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  }
-
-                  if (compactDesktop) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        DesktopPanel(
-                          padding: const EdgeInsets.all(14),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 520),
-                            child: currencyCard,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        DesktopPanel(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              if (_editMode) _buildEditBanner(context),
-                              tilesGrid,
-                            ],
-                          ),
-                        ),
-                      ],
-                    );
-                  }
 
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       currencyCard,
+                      if (simpleRestaurant) ...[
+                        const SizedBox(height: 10),
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: FilledButton.tonalIcon(
+                            key: const ValueKey('dashboard_shift_close_mobile_btn'),
+                            onPressed: () {
+                              Sfx.tap();
+                              showRestaurantShiftCloseSheet(context);
+                            },
+                            icon: const Icon(Icons.event_available_rounded, size: 18),
+                            label: const Text('إقفال اليومية السريع'),
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 14),
+                      QuickStartCard(onOpen: widget.onOpen),
                       if (_editMode) _buildEditBanner(context),
                       tilesGrid,
                     ],
@@ -885,55 +889,942 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 },
               ),
               const SizedBox(height: 18),
-              if (twoColDesktop && alerts.isNotEmpty)
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      flex: 5,
-                      child: DesktopPanel(
-                        padding: const EdgeInsets.all(14),
-                        child: _Alerts(onOpen: widget.onOpen),
-                      ),
-                    ),
-                    const SizedBox(width: 18),
-                    Expanded(
-                      flex: 7,
-                      child: DesktopPanel(
-                        padding: const EdgeInsets.all(14),
-                        child: _Recent(onOpen: widget.onOpen),
-                      ),
-                    ),
-                  ],
-                )
-              else if (isDesktop) ...[
-                if (alerts.isNotEmpty) ...[
-                  DesktopPanel(
-                    padding: const EdgeInsets.all(14),
-                    child: _Alerts(onOpen: widget.onOpen),
-                  ),
-                  const SizedBox(height: 14),
-                ],
-                DesktopPanel(
-                  padding: const EdgeInsets.all(14),
-                  child: _Recent(onOpen: widget.onOpen),
-                ),
-              ] else ...[
-                _Alerts(onOpen: widget.onOpen),
-                const SizedBox(height: 8),
-                _Recent(onOpen: widget.onOpen),
-              ],
+              _Alerts(onOpen: widget.onOpen),
+              const SizedBox(height: 8),
+              _Recent(onOpen: widget.onOpen),
             ],
           );
 
-          if (!isDesktop) return content;
-          return Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1320),
-              child: content,
-            ),
-          );
+          return content;
         },
+      ),
+    );
+  }
+
+  Future<void> _toggleHiddenBalances() async {
+    final next = !ref.read(hideBalancesProvider);
+    ref.read(hideBalancesProvider.notifier).state = next;
+    try {
+      await ref
+          .read(repoProvider)
+          .setSetting('hideBalances', next ? '1' : '0');
+    } catch (_) {}
+  }
+
+  Widget _buildDesktopDashboard(
+    BuildContext context, {
+    required double maxWidth,
+    required Summary summary,
+    required List<CurrencyDef> currencies,
+    required CurrencyDef activeCur,
+    required int activeCurIdx,
+    required bool hidden,
+    required List<_Tile> activeTiles,
+    required int pendingReminders,
+    required List<AccountWithBalance> alerts,
+    required List<Tx> recentTxs,
+    required List<Account> accounts,
+    required List<Cashbox> cashboxes,
+    required Map<String, double>? invSummary,
+    bool simpleRestaurant = false,
+    int todayOrdersCount = 0,
+  }) {
+    final primary = AppColors.primaryOf(context);
+    final danger = AppColors.dangerOf(context);
+    final green = AppColors.greenOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    final owedToUs = summary.owedToUs[activeCur.code] ?? 0;
+    final owedByUs = summary.owedByUs[activeCur.code] ?? 0;
+    final netVal = summary.net[activeCur.code] ?? 0;
+    final salesVal = summary.salesByCurrency[activeCur.code] ?? 0;
+
+    final cashboxTotal = cashboxes
+        .where((cb) => cb.active && cb.currency == activeCur.code)
+        .fold<double>(0, (sum, cb) => sum + cb.currentBalance);
+    final invVal = invSummary?['value'] ?? 0;
+
+    String moneyStr(double v, [CurrencyDef? cur]) {
+      if (hidden) return '••••••';
+      final c = cur ?? activeCur;
+      return Fmt.money(v, c.decimal);
+    }
+
+
+
+    final heroRow = simpleRestaurant
+        ? (maxWidth >= 600
+            ? Row(
+                children: [
+                  Expanded(
+                    child: DesktopHeroStatCard(
+                      title: context.tr('مبيعات اليوم'),
+                      value: moneyStr(salesVal),
+                      currencyLabel: '${activeCur.name} (${activeCur.symbol})',
+                      icon: Icons.point_of_sale_rounded,
+                      color: green,
+                      tintBackground: isDark
+                          ? Color.alphaBlend(
+                              green.withValues(alpha: 0.14),
+                              AppColors.dSurface,
+                            )
+                          : const Color(0xFFECFDF5),
+                      onTap: () => widget.onOpen?.call(AppScreen.transactions),
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: DesktopHeroStatCard(
+                      title: context.tr('عدد الطلبات اليوم'),
+                      value: hidden ? '•••' : '$todayOrdersCount',
+                      currencyLabel: context.tr('طلب'),
+                      icon: Icons.receipt_long_rounded,
+                      color: primary,
+                      tintBackground: isDark
+                          ? Color.alphaBlend(
+                              primary.withValues(alpha: 0.14),
+                              AppColors.dSurface,
+                            )
+                          : const Color(0xFFEFF6FF),
+                      onTap: () => widget.onOpen?.call(AppScreen.transactions),
+                    ),
+                  ),
+                ],
+              )
+            : Column(
+                children: [
+                  DesktopHeroStatCard(
+                    title: context.tr('مبيعات اليوم'),
+                    value: moneyStr(salesVal),
+                    currencyLabel: '${activeCur.name} (${activeCur.symbol})',
+                    icon: Icons.point_of_sale_rounded,
+                    color: green,
+                    onTap: () => widget.onOpen?.call(AppScreen.transactions),
+                  ),
+                  const SizedBox(height: 10),
+                  DesktopHeroStatCard(
+                    title: context.tr('عدد الطلبات اليوم'),
+                    value: hidden ? '•••' : '$todayOrdersCount',
+                    currencyLabel: context.tr('طلب'),
+                    icon: Icons.receipt_long_rounded,
+                    color: primary,
+                    onTap: () => widget.onOpen?.call(AppScreen.transactions),
+                  ),
+                ],
+              ))
+        : (maxWidth >= 600
+            ? Row(
+                children: [
+                  Expanded(
+                    child: DesktopHeroStatCard(
+                      title: context.tr('لك'),
+                      value: moneyStr(owedToUs),
+                      currencyLabel: '${activeCur.name} (${activeCur.symbol})',
+                      icon: Icons.account_balance_wallet_rounded,
+                      color: primary,
+                      tintBackground: isDark
+                          ? Color.alphaBlend(
+                              primary.withValues(alpha: 0.14),
+                              AppColors.dSurface,
+                            )
+                          : const Color(0xFFEFF6FF),
+                      onTap: () => widget.onOpen?.call(AppScreen.accounts),
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: DesktopHeroStatCard(
+                      title: context.tr('عليك'),
+                      value: moneyStr(owedByUs),
+                      currencyLabel: '${activeCur.name} (${activeCur.symbol})',
+                      icon: Icons.account_balance_wallet_rounded,
+                      color: danger,
+                      tintBackground: isDark
+                          ? Color.alphaBlend(
+                              danger.withValues(alpha: 0.14),
+                              AppColors.dSurface,
+                            )
+                          : const Color(0xFFFEF2F2),
+                      onTap: () => widget.onOpen?.call(AppScreen.suppliers),
+                    ),
+                  ),
+                ],
+              )
+            : Column(
+                children: [
+                  DesktopHeroStatCard(
+                    title: context.tr('لك'),
+                    value: moneyStr(owedToUs),
+                    currencyLabel: '${activeCur.name} (${activeCur.symbol})',
+                    icon: Icons.account_balance_wallet_rounded,
+                    color: primary,
+                    onTap: () => widget.onOpen?.call(AppScreen.accounts),
+                  ),
+                  const SizedBox(height: 10),
+                  DesktopHeroStatCard(
+                    title: context.tr('عليك'),
+                    value: moneyStr(owedByUs),
+                    currencyLabel: '${activeCur.name} (${activeCur.symbol})',
+                    icon: Icons.account_balance_wallet_rounded,
+                    color: danger,
+                    onTap: () => widget.onOpen?.call(AppScreen.suppliers),
+                  ),
+                ],
+              ));
+
+    // جدول آخر العمليات على طراز الصورة المرجعية
+    final shownTxs = recentTxs.take(6).toList();
+    final recentTable = DesktopDataTable(
+      horizontalPadding: 14,
+      rowMinHeight: 46,
+      headerBar: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            Icon(Icons.history_rounded, size: 19, color: AppColors.textOf(context)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                context.tr('آخر العمليات'),
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w900,
+                  color: AppColors.textOf(context),
+                ),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => widget.onOpen?.call(AppScreen.transactions),
+              icon: const Icon(Icons.arrow_forward_rounded, size: 16),
+              label: Text(context.tr('عرض الكل')),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                textStyle: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      columns: const [
+        DesktopTableColumn(
+          label: '#',
+          minWidth: 40,
+          flex: 1,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'التاريخ',
+          minWidth: 135,
+          flex: 2,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'النوع',
+          minWidth: 100,
+          flex: 2,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'العميل / الحساب',
+          minWidth: 155,
+          flex: 3,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'المبلغ',
+          minWidth: 112,
+          flex: 2,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'الحالة',
+          minWidth: 94,
+          flex: 1,
+          alignment: Alignment.center,
+        ),
+      ],
+      rows: [
+        for (var i = 0; i < shownTxs.length; i++)
+          () {
+            final tx = shownTxs[i];
+            final c = currencies.firstWhere(
+              (x) => x.code == tx.currency,
+              orElse: () => activeCur,
+            );
+            final acc = accounts.where((a) => a.id == tx.accountId).toList();
+            final rawAccName = acc.isEmpty ? '' : acc.first.name.trim();
+            final customCustName = (tx.customCustomerName ?? '').trim();
+            final partyName = rawAccName.isEmpty
+                ? (tx.type == OpType.transfer
+                    ? context.tr('تحويل', 'Transfer')
+                    : (customCustName.isNotEmpty
+                        ? customCustName
+                        : context.tr('عميل نقدي')))
+                : rawAccName;
+            final grp = opGroup(tx.type);
+            final typeColor = switch (tx.type) {
+              OpType.revenue => primary,
+              OpType.inflow => green,
+              OpType.expense => const Color(0xFFEA580C),
+              OpType.outflow => const Color(0xFFEA580C),
+              OpType.credit => const Color(0xFF7C3AED),
+              OpType.debit => const Color(0xFF0284C7),
+              OpType.transfer => const Color(0xFF0D9488),
+              OpType.settle => AppColors.text2Of(context),
+            };
+            final amountColor = grp == 'inflow'
+                ? green
+                : (grp == 'outflow' ? danger : AppColors.textOf(context));
+
+            return DesktopTableRowData(
+              onTap: () => widget.onOpen?.call(AppScreen.transactions),
+              cells: [
+                Text(
+                  '${i + 1}',
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.text2Of(context),
+                  ),
+                ),
+                Text(
+                  Fmt.dateTime(tx.date),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.text2Of(context),
+                  ),
+                ),
+                DesktopStatusBadge(
+                  label: context.tr(tx.type.label),
+                  color: typeColor,
+                ),
+                Text(
+                  partyName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textOf(context),
+                  ),
+                ),
+                Text(
+                  hidden
+                      ? '••••••'
+                      : '${Fmt.money(tx.amount, c.decimal)} ${c.symbol}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w900,
+                    color: amountColor,
+                  ),
+                ),
+                DesktopStatusBadge(
+                  label: context.tr('ناجحة'),
+                  icon: Icons.check_circle_rounded,
+                  color: green,
+                ),
+              ],
+            );
+          }(),
+      ],
+      emptyState: const Padding(
+        padding: EdgeInsets.symmetric(vertical: 28),
+        child: EmptyState(
+          icon: Icons.receipt_long_outlined,
+          title: 'لا توجد عمليات بعد',
+          message: 'ابدأ بتسجيل أول عملية مالية',
+        ),
+      ),
+    );
+
+    // البطاقات الثلاث السفلية على طراز الصورة 5
+    final quickActionsPanel = DesktopPanel(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.bolt_rounded, size: 18, color: primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  context.tr('العمليات السريعة'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.textOf(context),
+                  ),
+                ),
+              ),
+              if (simpleRestaurant) ...[
+                FilledButton.tonalIcon(
+                  key: const ValueKey('dashboard_shift_close_btn'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  ),
+                  onPressed: () {
+                    Sfx.tap();
+                    showRestaurantShiftCloseSheet(context);
+                  },
+                  icon: const Icon(Icons.event_available_rounded, size: 16),
+                  label: const Text(
+                    'إقفال اليومية',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                iconSize: 18,
+                tooltip: context.tr('إضافة بطاقة'),
+                onPressed: () => _openAddTileSheet(activeTiles),
+                icon: Icon(Icons.add_circle_outline_rounded, color: primary),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+                onPressed: () {
+                  Sfx.tap();
+                  setState(() => _editMode = !_editMode);
+                },
+                child: Text(
+                  _editMode ? context.tr('تم') : context.tr('تخصيص'),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (_editMode) _buildEditBanner(context),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 92,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: activeTiles.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (ctx, idx) {
+                final t = activeTiles[idx];
+                final badge = t.id == 'reminders' ? pendingReminders : 0;
+                return SizedBox(
+                  width: 92,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Positioned.fill(
+                        child: Material(
+                          color: AppColors.surface2Of(context),
+                          borderRadius: BorderRadius.circular(12),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () {
+                              if (_editMode) return;
+                              widget.onOpen?.call(t.target);
+                            },
+                            onLongPress: () {
+                              Sfx.tap();
+                              setState(() => _editMode = true);
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: _editMode
+                                      ? primary.withValues(alpha: 0.45)
+                                      : AppColors.borderOf(context),
+                                ),
+                              ),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Badge(
+                                    isLabelVisible: badge > 0 && !_editMode,
+                                    label: Text('$badge'),
+                                    child: Icon(
+                                      t.icon,
+                                      size: 24,
+                                      color: primary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 7),
+                                  Text(
+                                    context.tr(t.label),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      height: 1.15,
+                                      color: AppColors.textOf(context),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (_editMode)
+                        PositionedDirectional(
+                          top: -4,
+                          end: -4,
+                          child: InkWell(
+                            onTap: () {
+                              Sfx.tap();
+                              final next = activeTiles
+                                  .where((x) => x.id != t.id)
+                                  .map((x) => x.id)
+                                  .toList();
+                              _persistLayout(next);
+                            },
+                            child: Container(
+                              width: 20,
+                              height: 20,
+                              decoration: BoxDecoration(
+                                color: danger,
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(
+                                Icons.close_rounded,
+                                size: 12,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+
+    final latestReportsPanel = DesktopPanel(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.description_outlined, size: 18, color: primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  context.tr('أحدث التقارير'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.textOf(context),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _DesktopReportLinkRow(
+            icon: Icons.trending_up_rounded,
+            label: context.tr('تقرير المبيعات'),
+            onTap: () {
+              ref.read(reportTabProvider.notifier).state = ReportTab.detail;
+              widget.onOpen?.call(AppScreen.reports);
+            },
+          ),
+          Divider(height: 1, color: AppColors.borderOf(context)),
+          _DesktopReportLinkRow(
+            icon: Icons.shopping_cart_outlined,
+            label: context.tr('تقرير المشتريات'),
+            onTap: () {
+              ref.read(reportTabProvider.notifier).state = ReportTab.pl;
+              widget.onOpen?.call(AppScreen.reports);
+            },
+          ),
+          Divider(height: 1, color: AppColors.borderOf(context)),
+          _DesktopReportLinkRow(
+            icon: Icons.receipt_long_outlined,
+            label: context.tr('تقرير الحسابات'),
+            onTap: () {
+              ref.read(reportTabProvider.notifier).state = ReportTab.account;
+              widget.onOpen?.call(AppScreen.reports);
+            },
+          ),
+        ],
+      ),
+    );
+
+    final balancesPanel = DesktopPanel(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.bar_chart_rounded, size: 18, color: primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  context.tr('أرصدة الحسابات'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.textOf(context),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _DesktopBalanceRow(
+            label: context.tr('العملاء'),
+            value: hidden
+                ? '••••••'
+                : '${Fmt.money(owedToUs, activeCur.decimal)} ${activeCur.symbol}',
+            valueColor: AppColors.textOf(context),
+            onTap: () => widget.onOpen?.call(AppScreen.accounts),
+          ),
+          Divider(height: 1, color: AppColors.borderOf(context)),
+          _DesktopBalanceRow(
+            label: context.tr('الموردون'),
+            value: hidden
+                ? '••••••'
+                : '${Fmt.money(owedByUs, activeCur.decimal)} ${activeCur.symbol}',
+            valueColor: danger,
+            onTap: () => widget.onOpen?.call(AppScreen.suppliers),
+          ),
+          Divider(height: 1, color: AppColors.borderOf(context)),
+          _DesktopBalanceRow(
+            label: context.tr('الصندوق'),
+            value: hidden
+                ? '••••••'
+                : '${Fmt.money(cashboxTotal, activeCur.decimal)} ${activeCur.symbol}',
+            valueColor: green,
+            onTap: () => widget.onOpen?.call(AppScreen.cashboxes),
+          ),
+          if (invVal > 0) ...[
+            Divider(height: 1, color: AppColors.borderOf(context)),
+            _DesktopBalanceRow(
+              label: context.tr('المخزون'),
+              value: hidden
+                  ? '••••••'
+                  : '${Fmt.money(invVal, activeCur.decimal)} ${activeCur.symbol}',
+              valueColor: primary,
+              onTap: () => widget.onOpen?.call(AppScreen.inventory),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    final Widget bentoBottom;
+    if (maxWidth >= 920) {
+      bentoBottom = Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(flex: simpleRestaurant ? 58 : 42, child: quickActionsPanel),
+          const SizedBox(width: 12),
+          Expanded(flex: simpleRestaurant ? 42 : 28, child: latestReportsPanel),
+          if (!simpleRestaurant) ...[
+            const SizedBox(width: 12),
+            Expanded(flex: 30, child: balancesPanel),
+          ],
+        ],
+      );
+    } else if (maxWidth >= 640) {
+      bentoBottom = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          quickActionsPanel,
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: latestReportsPanel),
+              if (!simpleRestaurant) ...[
+                const SizedBox(width: 12),
+                Expanded(child: balancesPanel),
+              ],
+            ],
+          ),
+        ],
+      );
+    } else {
+      bentoBottom = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          quickActionsPanel,
+          const SizedBox(height: 12),
+          latestReportsPanel,
+          if (!simpleRestaurant) ...[
+            const SizedBox(height: 12),
+            balancesPanel,
+          ],
+        ],
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(4, 2, 4, 22),
+      children: [
+        QuickStartCard(onOpen: widget.onOpen),
+        // شريط العملات والملخّص السريع + زر إخفاء الأرصدة
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (var i = 0; i < currencies.length; i++)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => setState(() => _desktopCurrencyIdx = i),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: i == activeCurIdx
+                            ? primary
+                            : AppColors.surfaceOf(context),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: i == activeCurIdx
+                              ? primary
+                              : AppColors.borderOf(context),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(currencies[i].flag,
+                              style: const TextStyle(fontSize: 13)),
+                          const SizedBox(width: 5),
+                          Text(
+                            currencies[i].code,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: i == activeCurIdx
+                                  ? Colors.white
+                                  : AppColors.textOf(context),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                DesktopStatusBadge(
+                  label:
+                      '${context.tr('صافي الرصيد')}: ${hidden ? '••••••' : '${Fmt.money(netVal, activeCur.decimal)} ${activeCur.symbol}'}',
+                  color: netVal >= 0 ? primary : danger,
+                ),
+                if (salesVal > 0)
+                  DesktopStatusBadge(
+                    label:
+                        '${context.tr('المبيعات')}: ${hidden ? '••••••' : '${Fmt.money(salesVal, activeCur.decimal)} ${activeCur.symbol}'}',
+                    color: green,
+                  ),
+                Material(
+                  color: AppColors.surfaceOf(context),
+                  borderRadius: BorderRadius.circular(10),
+                  child: InkWell(
+                    key: const ValueKey('toggle_hide_balances_btn'),
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: _toggleHiddenBalances,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: AppColors.borderOf(context)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            hidden
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                            size: 16,
+                            color: primary,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            hidden ? context.tr('إظهار') : context.tr('إخفاء'),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                              color: AppColors.text2Of(context),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        heroRow,
+        if (alerts.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          DesktopPanel(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: _Alerts(onOpen: widget.onOpen),
+          ),
+        ],
+        const SizedBox(height: 14),
+        recentTable,
+        const SizedBox(height: 14),
+        bentoBottom,
+      ],
+    );
+  }
+}
+
+class _DesktopReportLinkRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  const _DesktopReportLinkRow({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
+        child: Row(
+          children: [
+            Icon(icon, size: 17, color: AppColors.text2Of(context)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.textOf(context),
+                ),
+              ),
+            ),
+            Icon(
+              Icons.chevron_right_rounded,
+              size: 18,
+              color: AppColors.text3Of(context),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DesktopBalanceRow extends StatelessWidget {
+  final String label;
+  final String value;
+  final Color valueColor;
+  final VoidCallback? onTap;
+
+  const _DesktopBalanceRow({
+    required this.label,
+    required this.value,
+    required this.valueColor,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.text2Of(context),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              value,
+              style: desktopTabularStyle(
+                context,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w900,
+                color: valueColor,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

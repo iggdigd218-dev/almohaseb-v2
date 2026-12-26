@@ -132,6 +132,7 @@ void main() {
         late ProviderContainer container;
         await tester.runAsync(() async {
           (repo, db, dir, engine) = await _openFreshRepo('req1_6_7a');
+          await repo.setSetting('cashbox.allowNegative', '1');
           final now = DateTime.now();
           await repo.saveTx(
             Tx(
@@ -403,7 +404,8 @@ void main() {
           // المتطلب 3: عدم وجود البادجات الثلاثة القديمة، ووجود البادج الموحد المصغر + ملخص الأصناف + اسم المنفذ
           expect(find.text('ناجحة'), findsNothing);
           expect(find.text('بانتظار المزامنة'), findsNothing);
-          expect(find.textContaining('✓ 1/1'), findsWidgets);
+          expect(find.textContaining('محلي'), findsWidgets);
+          expect(find.textContaining('✓ 1/1'), findsNothing);
           expect(find.textContaining('حليب نادك، خبز أبيض +2'), findsOneWidget);
           expect(find.textContaining('محمد الكاشير'), findsOneWidget);
 
@@ -791,22 +793,30 @@ void main() {
             Directionality.of(tester.element(find.byType(SettingsScreen))),
             TextDirection.rtl,
           );
+          // بطاقة اللغة لم تعد مكررة أعلى الإعدادات الرئيسية — توجد داخل «المظهر واللغة» فقط.
+          expect(
+            find.byKey(const ValueKey('settings_language_card')),
+            findsNothing,
+          );
+          expect(find.text('بيانات المؤسسة'), findsOneWidget);
+
+          await tester.tap(find.text('المظهر واللغة'));
+          await _pumpRealAsync(tester, cycles: 2);
           expect(
             find.byKey(const ValueKey('settings_language_card')),
             findsOneWidget,
           );
-          expect(find.text('بيانات المؤسسة'), findsOneWidget);
 
           // النقر على خيار English لتبديل اللغة فوراً
           await tester.tap(find.byKey(const ValueKey('lang_option_en')));
           await _pumpRealAsync(tester, cycles: 2);
-
           expect(container.read(appLocaleProvider).languageCode, 'en');
           expect(
-            Directionality.of(tester.element(find.byType(SettingsScreen))),
+            Directionality.of(
+              tester.element(find.byKey(const ValueKey('settings_language_card'))),
+            ),
             TextDirection.ltr,
           );
-          expect(find.text('Business Profile'), findsOneWidget);
 
           final sp = await SharedPreferences.getInstance();
           expect(sp.getString('app_locale'), 'en');
@@ -814,12 +824,15 @@ void main() {
           // العودة إلى العربية
           await tester.tap(find.byKey(const ValueKey('lang_option_ar')));
           await _pumpRealAsync(tester, cycles: 2);
-
           expect(container.read(appLocaleProvider).languageCode, 'ar');
           expect(
-            Directionality.of(tester.element(find.byType(SettingsScreen))),
+            Directionality.of(
+              tester.element(find.byKey(const ValueKey('settings_language_card'))),
+            ),
             TextDirection.rtl,
           );
+          await tester.tap(find.byType(BackButton));
+          await _pumpRealAsync(tester, cycles: 2);
           expect(find.text('بيانات المؤسسة'), findsOneWidget);
           expect(sp.getString('app_locale'), 'ar');
         } finally {
