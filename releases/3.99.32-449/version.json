@@ -1,0 +1,37 @@
+{
+  "version": "3.99.32+449",
+  "minSupported": "3.13.0",
+  "sha256": "bdeae29c1247ced39ea1b1b549e6af6bb1a4656b146b9c91bfbceeab517e1eb7",
+  "sha256Variants": {
+    "arm64": "bdeae29c1247ced39ea1b1b549e6af6bb1a4656b146b9c91bfbceeab517e1eb7",
+    "armv7": "53fcdf12f86910ec8e42ef5e932e957bb30d8a1cf39cc715c1160b26b8343013"
+  },
+  "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/latest",
+  "download_url": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+  "downloads": {
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
+    },
+    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
+  },
+  "downloadsMirror": {
+    "android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/nexora-armv7.apk"
+    },
+    "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/NexoraSetup.exe"
+  },
+  "downloadsFallbackGithub": {
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
+    },
+    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
+  },
+  "publishedAt": "2026-12-26T22:35:44Z",
+  "notes": "• دعم قراءة وفك لقطات السحابة المضغوطة (snapshot_gz/joinSnapshot_gz) في تبديل المساحة والاسترداد الكامل.\n• حماية النسخة السحابية الصامتة (backup.json) من الاستبدال بإصدارات أقدم أو بأرصدة سالبة متضخمة.\n• توحيد منطق حركات المخزون الافتتاحية وقاطع دائرة الجرد بين كافة الأجهزة ومنع عودة الأرصدة للسالب."
+}
