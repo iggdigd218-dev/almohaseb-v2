@@ -1,9 +1,9 @@
 {
   "version": "1.8.19+69",
-  "sha256": "448ccf5edf07aeafa504768f21ac903f7dfbadfa61b32c8f8780b23d91adadf7",
+  "sha256": "ea535c1b6d81c1eec043aa886b4c213d7cb0dba058f561ad173e62e0b90b72cb",
   "sha256Variants": {
-    "arm64": "448ccf5edf07aeafa504768f21ac903f7dfbadfa61b32c8f8780b23d91adadf7",
-    "armv7": "ffa44aed782170554b70fb7821358afc2a8afa67ccc0cfa58b147a403d7b6a5a"
+    "arm64": "ea535c1b6d81c1eec043aa886b4c213d7cb0dba058f561ad173e62e0b90b72cb",
+    "armv7": "3638b45efe4156d6d1c7c1b8ff4182f8b11a34967f63e40253007119e41f580e"
   },
   "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/admin-latest",
   "downloads": {
@@ -20,6 +20,6 @@
       "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/admin-latest/license-admin-armv7.apk"
     }
   },
-  "publishedAt": "2026-12-19T22:47:10Z",
+  "publishedAt": "2026-12-26T22:44:27Z",
   "notes": "v1.8.18+68:\n• ترقية شاملة للذكاء الاصطناعي الإداري (AI Agent v1.8.18+68) مع إرسال وجدولة الإشعارات والبحث اللحظي الديناميكي.\n• ربط واعتماد الأوامر الإدارية بضغطة زر واحدة (One-Click Approval) في شاشة الرفيق الشخصي."
 }
