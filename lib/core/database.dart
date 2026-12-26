@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
@@ -8,6 +9,7 @@ import 'package:sqflite/sqflite.dart';
 import 'db_init.dart';
 import 'device_names.dart';
 import 'models.dart';
+import '../data/pharmacy_db_schema.dart';
 import '../data/sync/apply_remote.dart';
 
 /// معرف Workspace الافتراضي (ثابت محلي لتجنب circular imports).
@@ -26,12 +28,724 @@ class AppDatabase {
   static Future<Database>? _opening;
   static String _activeWorkspaceId = defaultWorkspaceIdConst;
   static bool _isTestOverride = false;
-  static const int _version = 34;
+  static const int _version = 36;
 
   /// مفتاح التخزين الدائم للمنشأة النشطة في SharedPreferences
   static const String kPrefActiveWorkspaceId = 'nexora_active_workspace_id';
 
+  /// معرّف حتمي موحّد للمخزن الرئيسي لكل منشأة (FNV-1a 52-bit آمن لـ JSON/JS/SQLite).
+  /// يضمن عدم اختلاف معرف المخزن الرئيسي بين أجهزة المالك والأعضاء مهما كان ترتيب الإنشاء.
+  static int canonicalMainWarehouseIdForWorkspace(String workspaceId) {
+    final ws = workspaceId.trim().isEmpty
+        ? defaultWorkspaceIdConst
+        : workspaceId.trim();
+    var h1 = 0x811c9dc5;
+    var h2 = 0x050c5d1f;
+    for (final unit in ws.codeUnits) {
+      h1 = ((h1 ^ unit) * 0x01000193) & 0x7fffffff;
+      h2 = ((h2 ^ (unit + 31)) * 0x01000193) & 0x001fffff;
+    }
+    // حصر النتيجة ضمن 52 بت موجبة >= 1,000,000 لتفادي أي تصادم مع AUTOINCREMENT أو JS safe int.
+    final masked = ((h2 << 31) | h1) & 0x000fffffffffffff;
+    return masked < 1000000 ? masked + 1000000 : masked;
+  }
+
+  /// معرّف حتمي موحّد للصندوق الرئيسي لكل منشأة (FNV-1a 52-bit آمن لـ JSON/JS/SQLite).
+  /// معزول عن مدى المخازن الرئيسي وSnowflake لتفادي أي تصادم بين أجهزة المالك والأعضاء.
+  static int canonicalMainCashboxIdForWorkspace(String workspaceId) {
+    final ws = workspaceId.trim().isEmpty
+        ? defaultWorkspaceIdConst
+        : workspaceId.trim();
+    final key = 'cashbox:$ws';
+    var h1 = 0x517cc1b7;
+    var h2 = 0x27d4eb2f;
+    for (final unit in key.codeUnits) {
+      h1 = ((h1 ^ unit) * 0x01000193) & 0x7fffffff;
+      h2 = ((h2 ^ (unit + 47)) * 0x01000193) & 0x001fffff;
+    }
+    final masked = ((h2 << 31) | h1) & 0x000fffffffffffff;
+    final base = masked < 1000000 ? masked + 1000000 : masked;
+    // ضمان عدم التطابق العرضي مع معرف المخزن الرئيسي لنفس المنشأة.
+    return base == canonicalMainWarehouseIdForWorkspace(ws) ? base + 1 : base;
+  }
+
+  /// قراءة معرّفات المخازن الرئيسية التراثية المرحّلة للمنشأة من `sync_meta`.
+  static Future<Set<int>> legacyMainWarehouseIds(
+    DatabaseExecutor db,
+    String workspaceId,
+  ) async {
+    final ws = workspaceId.trim().isEmpty
+        ? defaultWorkspaceIdConst
+        : workspaceId.trim();
+    final out = <int>{};
+    try {
+      final rows = await db.query(
+        'sync_meta',
+        columns: const ['value'],
+        where: 'key = ?',
+        whereArgs: ['legacy_main_wh_ids:$ws'],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        for (final part in '${rows.first['value'] ?? ''}'.split(',')) {
+          final parsed = int.tryParse(part.trim());
+          if (parsed != null && parsed > 0) out.add(parsed);
+        }
+      }
+    } catch (e) {
+      debugPrint('legacyMainWarehouseIds warning: $e');
+    }
+    return out;
+  }
+
+  /// قراءة معرّفات الصناديق الرئيسية التراثية المرحّلة للمنشأة من `sync_meta`.
+  static Future<Set<int>> legacyMainCashboxIds(
+    DatabaseExecutor db,
+    String workspaceId,
+  ) async {
+    final ws = workspaceId.trim().isEmpty
+        ? defaultWorkspaceIdConst
+        : workspaceId.trim();
+    final out = <int>{};
+    try {
+      final rows = await db.query(
+        'sync_meta',
+        columns: const ['value'],
+        where: 'key = ?',
+        whereArgs: ['legacy_main_cb_ids:$ws'],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        for (final part in '${rows.first['value'] ?? ''}'.split(',')) {
+          final parsed = int.tryParse(part.trim());
+          if (parsed != null && parsed > 0) out.add(parsed);
+        }
+      }
+    } catch (e) {
+      debugPrint('legacyMainCashboxIds warning: $e');
+    }
+    return out;
+  }
+
+  static Future<void> _recordLegacyIds(
+    DatabaseExecutor db,
+    String metaKey,
+    Iterable<int> newIds,
+  ) async {
+    if (newIds.isEmpty) return;
+    final merged = <int>{...newIds};
+    try {
+      final prev = await db.query(
+        'sync_meta',
+        columns: const ['value'],
+        where: 'key = ?',
+        whereArgs: [metaKey],
+        limit: 1,
+      );
+      if (prev.isNotEmpty) {
+        for (final part in '${prev.first['value'] ?? ''}'.split(',')) {
+          final pId = int.tryParse(part.trim());
+          if (pId != null && pId > 0) merged.add(pId);
+        }
+      }
+      final sorted = merged.toList()..sort();
+      await db.insert(
+        'sync_meta',
+        {'key': metaKey, 'value': sorted.join(',')},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (e) {
+      debugPrint('_recordLegacyIds($metaKey) warning: $e');
+    }
+  }
+
+  /// دالة ترحيل حتمية موحّدة (idempotent) للمخزن الرئيسي على أجهزة المالك والأعضاء:
+  /// 1. تضمن وجود الصف الحتمي `canonicalMainWarehouseIdForWorkspace(ws)` (`code = 'MAIN'`, `is_default = 1`).
+  /// 2. تنقل كافة مراجع `warehouse_id` من أي مخزن رئيسي تراثي (`code = 'MAIN'` / `is_default = 1` / `id <= 1000` غير الفرعي)
+  ///    عبر `transactions`, `transaction_items`, `stock_moves`, `warehouse_transfers`, و`settings`.
+  /// 3. تدمج صفوف `warehouse_stocks` دون تكرار أو فقدان رصيد (مع تفضيل الأحدث زمناً أو الأقرب لرصيد الصنف).
+  /// 4. تعطل/تحذف صف المخزن القديم ناعماً وتسجل معرّفه في `sync_meta` لتطبيع أي إرسال صادر مستقبلاً.
+  static Future<int?> consolidateLegacyMainWarehouse(
+    DatabaseExecutor db, {
+    required String workspaceId,
+    bool allowCreateCanonical = true,
+  }) async {
+    final ws = workspaceId.trim().isEmpty
+        ? defaultWorkspaceIdConst
+        : workspaceId.trim();
+    final canonicalId = canonicalMainWarehouseIdForWorkspace(ws);
+    final nowIso = DateTime.now().toIso8601String();
+    final isMember = await isMemberWorkspace(db);
+
+    final allWhRows = await db.query(
+      'warehouses',
+      where: "workspace_id = ?",
+      whereArgs: [ws],
+    );
+    final hasCanonical = allWhRows.any(
+      (r) =>
+          (r['id'] as num?)?.toInt() == canonicalId &&
+          '${r['deleted_at'] ?? ''}'.trim().isEmpty,
+    );
+    final legacyWhIds = <int>{};
+    for (final r in allWhRows) {
+      final id = (r['id'] as num?)?.toInt() ?? 0;
+      if (id <= 0 || id == canonicalId) continue;
+      final code = '${r['code'] ?? ''}'.trim().toUpperCase();
+      final name = '${r['name'] ?? ''}'.trim();
+      final isDefault = ((r['is_default'] as num?)?.toInt() ?? 0) == 1;
+      final isLegacyMain = code == 'MAIN' ||
+          code == 'WH-01' ||
+          isDefault ||
+          (id <= 1000 &&
+              (name == 'المخزن الرئيسي' ||
+                  name.contains('رئيسي') ||
+                  code.isEmpty));
+      if (isLegacyMain) legacyWhIds.add(id);
+    }
+
+    // حتى لو لم يبقَ صف قديم في warehouses، نعالج أي معرّف تراثي مسجّل سابقاً في sync_meta
+    final previouslyMigrated = await legacyMainWarehouseIds(db, ws);
+    final targetIds = <int>{...legacyWhIds, ...previouslyMigrated}
+      ..remove(canonicalId);
+
+    // إذا كان هناك صف تراثي غير متطابق أو صف حتمي موجود بالفعل: نضمن وجود الصف الحتمي.
+    if (!hasCanonical &&
+        (legacyWhIds.isNotEmpty || (allowCreateCanonical && !isMember))) {
+      await db.insert(
+        'warehouses',
+        {
+          'id': canonicalId,
+          'workspace_id': ws,
+          'name': 'المخزن الرئيسي',
+          'code': 'MAIN',
+          'is_default': 1,
+          'active': 1,
+          'deleted_at': '',
+          'created_at': nowIso,
+          'updated_at': nowIso,
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      // إن كان موجوداً لكنه محذوف ناعماً، نعيد تفعيله ليكون المرجع الموحّد.
+      await db.update(
+        'warehouses',
+        {
+          'code': 'MAIN',
+          'is_default': 1,
+          'active': 1,
+          'deleted_at': '',
+          'updated_at': nowIso,
+        },
+        where: 'id = ? AND workspace_id = ?',
+        whereArgs: [canonicalId, ws],
+      );
+    } else if (hasCanonical) {
+      await db.update(
+        'warehouses',
+        {'code': 'MAIN', 'is_default': 1, 'active': 1},
+        where:
+            "id = ? AND workspace_id = ? AND (is_default != 1 OR active != 1 OR UPPER(TRIM(COALESCE(code, ''))) != 'MAIN')",
+        whereArgs: [canonicalId, ws],
+      );
+    }
+
+    // تحقق من وجود الصف الحتمي فعلياً قبل نقل المراجع.
+    final canonCheck = await db.query(
+      'warehouses',
+      columns: const ['id'],
+      where: "id = ? AND workspace_id = ? AND COALESCE(deleted_at, '') = ''",
+      whereArgs: [canonicalId, ws],
+      limit: 1,
+    );
+    if (canonCheck.isEmpty) {
+      return legacyWhIds.isNotEmpty ? legacyWhIds.first : null;
+    }
+
+    // إضافة أي معرف مخزن <= 1000 متبقٍ في جداول التوابع إن لم يكن هناك صف فرعي نشط بهذا المعرف.
+    final activeRealIds = <int>{
+      for (final r in allWhRows)
+        if ('${r['deleted_at'] ?? ''}'.trim().isEmpty &&
+            !legacyWhIds.contains((r['id'] as num?)?.toInt() ?? 0))
+          (r['id'] as num?)?.toInt() ?? 0,
+    }..remove(0);
+    for (final tbl in const ['transactions', 'transaction_items', 'stock_moves', 'warehouse_stocks']) {
+      try {
+        final orphans = await db.rawQuery(
+          'SELECT DISTINCT warehouse_id FROM $tbl WHERE workspace_id = ? AND warehouse_id IS NOT NULL AND warehouse_id > 0 AND warehouse_id <= 1000',
+          [ws],
+        );
+        for (final r in orphans) {
+          final wid = (r['warehouse_id'] as num?)?.toInt() ?? 0;
+          if (wid > 0 && wid != canonicalId && !activeRealIds.contains(wid)) {
+            targetIds.add(wid);
+          }
+        }
+      } catch (e) {
+        debugPrint('consolidateLegacyMainWarehouse scan($tbl) warning: $e');
+      }
+    }
+
+    for (final oldWhId in targetIds) {
+      // ب) نقل المراجع في الجداول المالية والمخزنية
+      for (final tbl in const ['transactions', 'transaction_items']) {
+        try {
+          await db.update(
+            tbl,
+            {'warehouse_id': canonicalId},
+            where: 'warehouse_id = ? AND workspace_id = ?',
+            whereArgs: [oldWhId, ws],
+          );
+        } catch (e) {
+          debugPrint('consolidateLegacyMainWarehouse update($tbl) warning: $e');
+        }
+      }
+      try {
+        await runWithStockMoveResetAllowed(db, () async {
+          await db.update(
+            'stock_moves',
+            {'warehouse_id': canonicalId},
+            where: 'warehouse_id = ? AND workspace_id = ?',
+            whereArgs: [oldWhId, ws],
+          );
+        });
+      } catch (e) {
+        debugPrint('consolidateLegacyMainWarehouse update(stock_moves) warning: $e');
+      }
+      try {
+        await db.update(
+          'warehouse_transfers',
+          {'from_warehouse_id': canonicalId},
+          where: 'from_warehouse_id = ? AND workspace_id = ?',
+          whereArgs: [oldWhId, ws],
+        );
+        await db.update(
+          'warehouse_transfers',
+          {'to_warehouse_id': canonicalId},
+          where: 'to_warehouse_id = ? AND workspace_id = ?',
+          whereArgs: [oldWhId, ws],
+        );
+      } catch (e) {
+        debugPrint('consolidateLegacyMainWarehouse update(warehouse_transfers) warning: $e');
+      }
+
+      // ج) دمج صفوف warehouse_stocks بأمان دون فقدان أو تكرار
+      try {
+        final oldStocks = await db.query(
+          'warehouse_stocks',
+          where: 'workspace_id = ? AND warehouse_id = ?',
+          whereArgs: [ws, oldWhId],
+        );
+        for (final os in oldStocks) {
+          final oldRowId = os['id'];
+          final itemId = os['item_id'];
+          if (itemId == null) continue;
+          final existingCanon = await db.query(
+            'warehouse_stocks',
+            where: 'workspace_id = ? AND warehouse_id = ? AND item_id = ?',
+            whereArgs: [ws, canonicalId, itemId],
+            limit: 1,
+          );
+          if (existingCanon.isEmpty) {
+            await db.update(
+              'warehouse_stocks',
+              {'warehouse_id': canonicalId, 'updated_at': nowIso},
+              where: 'id = ?',
+              whereArgs: [oldRowId],
+            );
+          } else {
+            final canonRow = existingCanon.first;
+            final oldUpd = '${os['updated_at'] ?? ''}'.trim();
+            final canonUpd = '${canonRow['updated_at'] ?? ''}'.trim();
+            final oldQty = (os['quantity'] as num?)?.toDouble() ?? 0.0;
+            final canonQty = (canonRow['quantity'] as num?)?.toDouble() ?? 0.0;
+            bool preferOld = false;
+            if (oldUpd.isNotEmpty && canonUpd.isNotEmpty) {
+              preferOld = oldUpd.compareTo(canonUpd) > 0;
+            } else if (oldUpd.isNotEmpty && canonUpd.isEmpty) {
+              preferOld = true;
+            } else if (oldQty != 0 && canonQty == 0) {
+              preferOld = true;
+            }
+            if (preferOld) {
+              // عند التساوي نتحقق منitems.quantity لحماية الرصيد الحقيقي من التصفير
+              double chosenQty = oldQty;
+              if (oldQty == 0 && canonQty != 0) {
+                try {
+                  final iRows = await db.query(
+                    'items',
+                    columns: const ['quantity'],
+                    where: 'id = ?',
+                    whereArgs: [itemId],
+                    limit: 1,
+                  );
+                  if (iRows.isNotEmpty) {
+                    final iq = (iRows.first['quantity'] as num?)?.toDouble() ?? 0.0;
+                    if (iq != 0) chosenQty = canonQty;
+                  }
+                } catch (e) {
+                  debugPrint('consolidateLegacyMainWarehouse item qty check: $e');
+                }
+              }
+              await db.update(
+                'warehouse_stocks',
+                {
+                  'quantity': chosenQty,
+                  'min_quantity': os['min_quantity'] ?? canonRow['min_quantity'] ?? 0,
+                  'updated_at': oldUpd.isNotEmpty ? oldUpd : nowIso,
+                },
+                where: 'id = ?',
+                whereArgs: [canonRow['id']],
+              );
+            }
+            await db.delete(
+              'warehouse_stocks',
+              where: 'id = ?',
+              whereArgs: [oldRowId],
+            );
+          }
+        }
+      } catch (e) {
+        debugPrint('consolidateLegacyMainWarehouse merge(warehouse_stocks) warning: $e');
+      }
+
+      // ب.2) تحديث إعدادات المخزن الافتراضي
+      for (final sk in const [
+        'accounting.defaultWarehouseId',
+        'warehouse.defaultId',
+        'default_warehouse_id',
+      ]) {
+        try {
+          await db.update(
+            'settings',
+            {'value': '$canonicalId'},
+            where: 'key = ? AND TRIM(value) = ?',
+            whereArgs: [sk, '$oldWhId'],
+          );
+        } catch (e) {
+          debugPrint('consolidateLegacyMainWarehouse settings($sk) warning: $e');
+        }
+      }
+
+      // د) تعطيل/حذف المخزن القديم ناعماً حتى لا يُختار مستقبلاً
+      if (legacyWhIds.contains(oldWhId)) {
+        await db.update(
+          'warehouses',
+          {
+            'active': 0,
+            'is_default': 0,
+            'deleted_at': nowIso,
+            'updated_at': nowIso,
+          },
+          where: 'id = ? AND workspace_id = ?',
+          whereArgs: [oldWhId, ws],
+        );
+      }
+    }
+
+    if (targetIds.isNotEmpty) {
+      await _recordLegacyIds(db, 'legacy_main_wh_ids:$ws', targetIds);
+    }
+
+    // هـ) ضمان وجود صف warehouse_stocks لكل صنف نشط على المخزن الحتمي
+    try {
+      await db.rawInsert(
+        '''
+        INSERT OR IGNORE INTO warehouse_stocks (workspace_id, warehouse_id, item_id, quantity, min_quantity, updated_at)
+        SELECT COALESCE(NULLIF(TRIM(workspace_id), ''), ?), ?, id, quantity, min_quantity, ?
+        FROM items
+        WHERE COALESCE(deleted_at, '') = ''
+          AND COALESCE(is_deleted, 0) = 0
+          AND COALESCE(NULLIF(TRIM(workspace_id), ''), ?) = ?
+          AND id NOT IN (
+            SELECT DISTINCT item_id FROM warehouse_stocks
+            WHERE workspace_id = ? AND warehouse_id = ?
+          )
+        ''',
+        [ws, canonicalId, nowIso, ws, ws, ws, canonicalId],
+      );
+    } catch (e) {
+      debugPrint('consolidateLegacyMainWarehouse backfill warning: $e');
+    }
+
+    return canonicalId;
+  }
+
+  /// دالة ترحيل حتمية موحّدة (idempotent) للصندوق الرئيسي على أجهزة المالك والأعضاء:
+  /// تعالج أي صندوق رئيسي قديم (`id IN (1,2,3)` / `is_main = 1` / `kind = 'main'`) بمعرف غير حتمي
+  /// عبر `transactions`, `vouchers`, `cashbox_moves`, `work_shifts`, `employee_ledger`, و`settings`.
+  static Future<int?> consolidateLegacyMainCashbox(
+    DatabaseExecutor db, {
+    required String workspaceId,
+    bool allowCreateCanonical = true,
+  }) async {
+    final ws = workspaceId.trim().isEmpty
+        ? defaultWorkspaceIdConst
+        : workspaceId.trim();
+    final canonicalId = canonicalMainCashboxIdForWorkspace(ws);
+    final nowIso = DateTime.now().toIso8601String();
+    final isMember = await isMemberWorkspace(db);
+
+    final allCbRows = await db.query(
+      'cashboxes',
+      where: 'workspace_id = ?',
+      whereArgs: [ws],
+    );
+    final hasCanonical = allCbRows.any(
+      (r) =>
+          (r['id'] as num?)?.toInt() == canonicalId &&
+          '${r['deleted_at'] ?? ''}'.trim().isEmpty,
+    );
+    String defCur = 'YER';
+    try {
+      final stRows = await db.query(
+        'settings',
+        columns: const ['value'],
+        where: "key = 'defaultCurrency'",
+        limit: 1,
+      );
+      if (stRows.isNotEmpty) {
+        final v = '${stRows.first['value'] ?? ''}'.trim();
+        if (v.isNotEmpty) defCur = v;
+      }
+    } catch (e) {
+      debugPrint('consolidateLegacyMainCashbox currency lookup warning: $e');
+    }
+
+    final legacyCbIds = <int>{};
+    for (final r in allCbRows) {
+      final id = (r['id'] as num?)?.toInt() ?? 0;
+      if (id <= 0 || id == canonicalId) continue;
+      final isMain = ((r['is_main'] as num?)?.toInt() ?? 0) == 1;
+      final kind = '${r['kind'] ?? ''}'.trim().toLowerCase();
+      final name = '${r['name'] ?? ''}'.trim();
+      final isLegacyMain = isMain ||
+          kind == 'main' ||
+          (id <= 1000 &&
+              (name == 'الصندوق الرئيسي' || name.contains('رئيسي')));
+      if (isLegacyMain) {
+        legacyCbIds.add(id);
+        final c = '${r['currency'] ?? ''}'.trim();
+        if (c.isNotEmpty) defCur = c;
+      }
+    }
+
+    final previouslyMigrated = await legacyMainCashboxIds(db, ws);
+    final targetIds = <int>{...legacyCbIds, ...previouslyMigrated}
+      ..remove(canonicalId);
+
+    if (!hasCanonical &&
+        (legacyCbIds.isNotEmpty || (allowCreateCanonical && !isMember))) {
+      await db.insert(
+        'cashboxes',
+        {
+          'id': canonicalId,
+          'workspace_id': ws,
+          'name': 'الصندوق الرئيسي',
+          'kind': 'main',
+          'currency': defCur,
+          'opening_balance': 0.0,
+          'is_main': 1,
+          'active': 1,
+          'deleted_at': '',
+          'created_at': nowIso,
+          'updated_at': nowIso,
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      await db.update(
+        'cashboxes',
+        {
+          'kind': 'main',
+          'is_main': 1,
+          'active': 1,
+          'deleted_at': '',
+          'updated_at': nowIso,
+        },
+        where: 'id = ? AND workspace_id = ?',
+        whereArgs: [canonicalId, ws],
+      );
+    } else if (hasCanonical) {
+      await db.update(
+        'cashboxes',
+        {'kind': 'main', 'is_main': 1, 'active': 1},
+        where: "id = ? AND workspace_id = ? AND (is_main != 1 OR active != 1 OR LOWER(TRIM(COALESCE(kind, ''))) != 'main')",
+        whereArgs: [canonicalId, ws],
+      );
+    }
+
+    final canonCheck = await db.query(
+      'cashboxes',
+      columns: const ['id'],
+      where: "id = ? AND workspace_id = ? AND COALESCE(deleted_at, '') = ''",
+      whereArgs: [canonicalId, ws],
+      limit: 1,
+    );
+    if (canonCheck.isEmpty) {
+      return legacyCbIds.isNotEmpty ? legacyCbIds.first : null;
+    }
+
+    final activeRealIds = <int>{
+      for (final r in allCbRows)
+        if ('${r['deleted_at'] ?? ''}'.trim().isEmpty &&
+            !legacyCbIds.contains((r['id'] as num?)?.toInt() ?? 0))
+          (r['id'] as num?)?.toInt() ?? 0,
+    }..remove(0);
+
+    for (final tbl in const [
+      'transactions',
+      'vouchers',
+      'cashbox_moves',
+      'work_shifts',
+      'employee_ledger',
+    ]) {
+      try {
+        final orphans = await db.rawQuery(
+          'SELECT DISTINCT cashbox_id FROM $tbl WHERE workspace_id = ? AND cashbox_id IS NOT NULL AND cashbox_id > 0 AND cashbox_id <= 1000',
+          [ws],
+        );
+        for (final r in orphans) {
+          final cid = (r['cashbox_id'] as num?)?.toInt() ?? 0;
+          if (cid > 0 && cid != canonicalId && !activeRealIds.contains(cid)) {
+            targetIds.add(cid);
+          }
+        }
+      } catch (e) {
+        debugPrint('consolidateLegacyMainCashbox scan($tbl) warning: $e');
+      }
+    }
+
+    for (final oldCbId in targetIds) {
+      for (final tbl in const [
+        'transactions',
+        'vouchers',
+        'cashbox_moves',
+        'work_shifts',
+        'employee_ledger',
+      ]) {
+        try {
+          await db.update(
+            tbl,
+            {'cashbox_id': canonicalId},
+            where: 'cashbox_id = ? AND workspace_id = ?',
+            whereArgs: [oldCbId, ws],
+          );
+        } catch (e) {
+          debugPrint('consolidateLegacyMainCashbox update($tbl) warning: $e');
+        }
+      }
+      for (final sk in const [
+        'accounting.defaultCashboxId',
+        'default_cashbox_id',
+      ]) {
+        try {
+          await db.update(
+            'settings',
+            {'value': '$canonicalId'},
+            where: 'key = ? AND TRIM(value) = ?',
+            whereArgs: [sk, '$oldCbId'],
+          );
+        } catch (e) {
+          debugPrint('consolidateLegacyMainCashbox settings($sk) warning: $e');
+        }
+      }
+      if (legacyCbIds.contains(oldCbId)) {
+        await db.update(
+          'cashboxes',
+          {
+            'active': 0,
+            'is_main': 0,
+            'deleted_at': nowIso,
+            'updated_at': nowIso,
+          },
+          where: 'id = ? AND workspace_id = ?',
+          whereArgs: [oldCbId, ws],
+        );
+      }
+    }
+
+    if (targetIds.isNotEmpty) {
+      await _recordLegacyIds(db, 'legacy_main_cb_ids:$ws', targetIds);
+    }
+
+    return canonicalId;
+  }
+
+  /// يتحقق داخل قاعدة البيانات هل يعمل الجهاز حالياً كعضو (`workspaceMode == 'member'`).
+  /// يُستخدم لمنع أجهزة الأعضاء من إنشاء أي مخزن رئيسي محلي عشوائي.
+  static Future<bool> isMemberWorkspace(DatabaseExecutor db) async {
+    try {
+      final rows = await db.query(
+        'sync_meta',
+        columns: const ['value'],
+        where: "key = 'workspaceMode'",
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        final mode = '${rows.first['value'] ?? ''}'.trim().toLowerCase();
+        return mode == 'member';
+      }
+    } catch (e) {
+      debugPrint('isMemberWorkspace lookup warning: $e');
+    }
+    return false;
+  }
+
+  /// مفتاح داخلي مؤقت في `sync_meta` يُسمح عبره حصرياً بمسح أو استعادة أو ترميم جدول `stock_moves`.
+  static const String kAllowStockMoveResetMetaKey =
+      '__allow_stock_move_system_reset';
+
+  /// تنفيذ عملية مسح/استعادة نظامية مسموح لها مؤقتاً بتجاوز قيد عدم التعديل على `stock_moves`.
+  static Future<T> runWithStockMoveResetAllowed<T>(
+    DatabaseExecutor db,
+    Future<T> Function() action,
+  ) async {
+    String? prevValue;
+    var hadSyncMeta = true;
+    try {
+      final rows = await db.query(
+        'sync_meta',
+        columns: const ['value'],
+        where: 'key = ?',
+        whereArgs: const [kAllowStockMoveResetMetaKey],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        prevValue = '${rows.first['value'] ?? ''}';
+      }
+      await db.insert(
+        'sync_meta',
+        {'key': kAllowStockMoveResetMetaKey, 'value': '1'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (_) {
+      hadSyncMeta = false;
+    }
+    try {
+      return await action();
+    } finally {
+      if (hadSyncMeta) {
+        try {
+          if (prevValue != null) {
+            await db.insert(
+              'sync_meta',
+              {'key': kAllowStockMoveResetMetaKey, 'value': prevValue},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          } else {
+            await db.delete(
+              'sync_meta',
+              where: 'key = ?',
+              whereArgs: const [kAllowStockMoveResetMetaKey],
+            );
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
   static int get schemaVersion => _version;
+  static bool get hasOpenDatabase => _db != null && _db!.isOpen;
 
   /// ضمان وجود سجل المنشأة الأب في جدول `workspaces` محلياً قبل إدراج أي سجلات
   /// فرعية مرتبطة به (مثل `devices` أو الأعضاء أو الأصناف) لمنع خطأ
@@ -442,7 +1156,18 @@ class AppDatabase {
     return openDatabase(
       targetPath,
       version: _version,
-      onConfigure: (db) async => db.execute('PRAGMA foreign_keys = ON'),
+      onConfigure: (db) async {
+        await db.execute('PRAGMA foreign_keys = ON');
+        try {
+          await db.rawQuery('PRAGMA journal_mode = WAL');
+        } catch (_) {}
+        try {
+          await db.execute('PRAGMA synchronous = NORMAL');
+        } catch (_) {}
+        try {
+          await db.rawQuery('PRAGMA busy_timeout = 5000');
+        } catch (_) {}
+      },
       onCreate: (db, v) async {
         schemaJustMigrated = true;
         await createSchema(db);
@@ -591,7 +1316,16 @@ class AppDatabase {
       final targetFile = File(targetPath);
       await targetFile.parent.create(recursive: true);
       await sourceDbFile.copy(targetPath);
-      return await database;
+      final reopened = await database;
+      // [LED-H2] تنظيف طابور المزامنة المعلق ومؤشرات السحب السحابي الموروثة من النسخة المستعادة
+      try {
+        await reopened.delete('sync_queue',
+            where: 'status IN (?, ?)', whereArgs: ['pending', 'syncing']);
+        await reopened.delete('sync_meta',
+            where:
+                "key LIKE 'last_synced_cursor%' OR key LIKE 'lastCloudTs:%' OR key LIKE 'lastRosterPush:%'");
+      } catch (_) {}
+      return reopened;
     } catch (_) {
       try {
         await database;
@@ -963,6 +1697,9 @@ class AppDatabase {
     );
     await _addColumn(db, 'users', 'email', "TEXT DEFAULT ''");
 
+    await migrateToV35(db);
+    await migrateToV36(db);
+    await PharmacyDbSchema.createPharmacyTables(db);
     await _seed(db);
   }
 
@@ -974,78 +1711,121 @@ class AppDatabase {
   static Future<void> ensureFullSchema(Database db) async {
     try {
       await _ensureCoreSyncTables(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (_ensureCoreSyncTables): $e');
+    }
     try {
       // ينشئ جداول الأعمال الناقصة (idempotent) ويتجاوز تعارض الجداول.
       await createSchema(db);
-    } catch (_) {
+    } catch (e) {
       // حتى لو فشل السكربت متعدد الجُمل، لا تنهار الباقي.
+      debugPrint('DB migration warning (createSchema): $e');
     }
     try {
       // (دفعة 57) قواعد قديمة فُتحت بلا onUpgrade (نفس الرقم) لكن ناقصة
       // أعمدة v21 — الهجرة idempotent فتصلح أي نقص عند كل فتح.
       await migrateToV21(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV21): $e');
+    }
     try {
       // (دفعة 58) اجتثاث بقايا LAN عند كل فتح — idempotent بالكامل.
       await migrateToV22(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV22): $e');
+    }
     try {
       // (2026-09-22) عمود الأب لشجرة الفئات — idempotent: قواعد قديمة
       // أُنشئ جدولها قبل إضافة parent_id تُرقّى عند كل فتح.
       await migrateToV23(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV23): $e');
+    }
     try {
       // (2026-09-22) عمود القسم — مُرقّى هنا أيضاً احتياطاً بعد إصلاح
       // سلسلة onUpgrade أعلاه (قاعدة فُتحت بلا هجرة تبقى عاملة).
       await migrateToV24(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV24): $e');
+    }
     try {
       // (2026-09-24) ترميم ذاتي صريح: إن تعذّرت الهجرتان لأي سبب (قاعدة
       // مستوردة، هجرة فاشلة سابقاً، PRAGMA غير متاح) نضيف العمودين بـ ALTER
       // مباشر داخل try/catch — لا انهيار عند الفتح، ولا استثناء في الواجهة.
       await ensureItemCategoryColumns(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureItemCategoryColumns): $e');
+    }
     try {
       // (2026-09-24) أعمدة هوية الأقسام — نفس المنطق: ترميم مباشر إن
       // تعذّرت الهجرة لأي سبب.
       await ensureSectionColumns(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureSectionColumns): $e');
+    }
     try {
       // (2026-09-24) عمود الترقيم السريع (PLU): ترميم ذاتي عند كل فتح —
       // قاعدة مستوردة أو هجرة فاشلة تبقى عاملة، ويُرقّم ما بلا رقم فقط.
       await migrateToV26(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV26): $e');
+    }
     try {
       // (R3) ترحيل الأرصدة القديمة: ترقية فواتير البيع الآجل أو الجزئي المسجلة
       // تاريخياً بنوع revenue ولديها account_id إلى نوع debit.
       await migrateToV27(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV27): $e');
+    }
     try {
       // (M3 - v29) عمود original_tx_id المفهرس لربط مرتجعات المبيعات بالفاتورة الأصلية.
       await migrateToV29(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV29): $e');
+    }
     try {
       // (3.98.39 / D1-D2) عمود exclude_from_shortages + فهرس الأصناف
       // + فهرس الفئات المركّب — idempotent تماماً.
       await migrateToV30(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV30): $e');
+    }
     try {
       // (3.98.63 / v31) تعليق الآجل + الصلاحية + المشتريات + تكلفة الفواتير + التذكيرات.
       await migrateToV31(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV31): $e');
+    }
     try {
       // (v32) فهارس مركّبة لجدول stock_moves لتسريع سجل حركات الصنف.
       await migrateToV32(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV32): $e');
+    }
     try {
       // (v33) الوحدات المتعددة ومعامل التحويل: units_json + unit_factor.
       await migrateToV33(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV33): $e');
+    }
     try {
       // (v34) تعدد المستخدمين لكل جهاز + الورديات + إشعارات الدوام.
       await migrateToV34(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV34): $e');
+    }
+    try {
+      // (v35) عزل إجمالي الجهاز + الصناديق + المصروفات + تعدد المخازن + الموظفين.
+      await migrateToV35(db);
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV35): $e');
+    }
+    try {
+      // (v36 / المرحلة 2) دفتر أستاذ المخزون غير القابل للتعديل + طبقة WAC المنفصلة.
+      await migrateToV36(db);
+    } catch (e) {
+      debugPrint('DB migration warning (migrateToV36): $e');
+    }
     try {
       // (2026-09-26) أعمدة حالة الحذف والنشاط للأصناف (is_deleted, is_active)
       await _addColumn(db, 'items', 'is_deleted', 'INTEGER NOT NULL DEFAULT 0');
@@ -1068,7 +1848,9 @@ class AppDatabase {
         await db.execute(
           'UPDATE operations SET is_synced = synced WHERE is_synced = 0 AND synced = 1',
         );
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('DB migration warning (operations.is_synced backfill): $e');
+      }
       await _tryCreateIndex(
         db,
         'idx_ops_is_synced',
@@ -1097,7 +1879,9 @@ class AppDatabase {
             WHERE deleted_at IS NULL OR deleted_at = ''
           )
       ''');
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureFullSchema tail): $e');
+    }
   }
 
   /// ══ (2026-09-28) ترميم سيادي لرتبة واسم مدير النظام للمالك ══
@@ -1399,6 +2183,7 @@ class AppDatabase {
         is_pre_snapshot INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_ops_entity    ON operations(entity_type, entity_id);
+      CREATE INDEX IF NOT EXISTS idx_ops_entity_ver ON operations(entity_type, entity_id, version);
       CREATE INDEX IF NOT EXISTS idx_ops_time      ON operations(timestamp);
       CREATE INDEX IF NOT EXISTS idx_ops_sync      ON operations(synced, timestamp);
       CREATE INDEX IF NOT EXISTS idx_ops_is_synced ON operations(is_synced, timestamp);
@@ -1533,19 +2318,40 @@ class AppDatabase {
 
   static const createStockSql = '''
       CREATE TABLE IF NOT EXISTS stock_moves (
-        id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        workspace_id TEXT NOT NULL DEFAULT 'default',
-        item_id     INTEGER NOT NULL,
-        kind        TEXT NOT NULL,
-        quantity    REAL NOT NULL DEFAULT 0,
-        unit_price  REAL NOT NULL DEFAULT 0,
-        account_id  INTEGER,
-        notes       TEXT DEFAULT '',
-        date        TEXT NOT NULL,
-        deleted_at  TEXT DEFAULT '',
-        deleted_by  INTEGER,
-        restore_op_id TEXT DEFAULT '',
-        created_at  TEXT NOT NULL,
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id     TEXT NOT NULL DEFAULT 'default',
+        item_id          INTEGER NOT NULL,
+        kind             TEXT NOT NULL,
+        quantity         REAL NOT NULL DEFAULT 0,
+        unit_price       REAL NOT NULL DEFAULT 0,
+        account_id       INTEGER,
+        warehouse_id     INTEGER,
+        reverses_move_id INTEGER,
+        unit_cost        REAL NOT NULL DEFAULT 0,
+        wac_after        REAL NOT NULL DEFAULT 0,
+        qty_after        REAL,
+        move_uid         TEXT DEFAULT '',
+        notes            TEXT DEFAULT '',
+        date             TEXT NOT NULL,
+        deleted_at       TEXT DEFAULT '',
+        deleted_by       INTEGER,
+        restore_op_id    TEXT DEFAULT '',
+        created_at       TEXT NOT NULL,
+        FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE
+      )''';
+
+  static const createItemValuationsSql = '''
+      CREATE TABLE IF NOT EXISTS item_valuations (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id  TEXT NOT NULL DEFAULT 'default',
+        item_id       INTEGER NOT NULL,
+        currency      TEXT NOT NULL DEFAULT 'YER',
+        wac_cost      REAL NOT NULL DEFAULT 0,
+        valuation_qty REAL NOT NULL DEFAULT 0,
+        total_value   REAL NOT NULL DEFAULT 0,
+        last_move_id  INTEGER,
+        updated_at    TEXT NOT NULL,
+        UNIQUE(workspace_id, item_id),
         FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE
       )''';
 
@@ -1610,6 +2416,176 @@ class AppDatabase {
         updated_at            TEXT NOT NULL
       )''';
 
+  static const createCashboxesSql = '''
+      CREATE TABLE IF NOT EXISTS cashboxes (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id    TEXT NOT NULL DEFAULT 'default',
+        name            TEXT NOT NULL,
+        kind            TEXT NOT NULL DEFAULT 'drawer',
+        currency        TEXT NOT NULL DEFAULT 'YER',
+        opening_balance REAL NOT NULL DEFAULT 0,
+        owner_user_id   INTEGER,
+        device_id       TEXT DEFAULT '',
+        is_main         INTEGER NOT NULL DEFAULT 0,
+        active          INTEGER NOT NULL DEFAULT 1,
+        notes           TEXT DEFAULT '',
+        deleted_at      TEXT DEFAULT '',
+        deleted_by      INTEGER,
+        restore_op_id   TEXT DEFAULT '',
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+      )''';
+
+  static const createCashboxMovesSql = '''
+      CREATE TABLE IF NOT EXISTS cashbox_moves (
+        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id       TEXT NOT NULL DEFAULT 'default',
+        cashbox_id         INTEGER NOT NULL,
+        direction          TEXT NOT NULL,
+        amount             REAL NOT NULL CHECK (amount > 0),
+        currency           TEXT NOT NULL DEFAULT 'YER',
+        tx_id              INTEGER,
+        voucher_id         INTEGER,
+        shift_id           INTEGER,
+        ref_kind           TEXT DEFAULT '',
+        description        TEXT DEFAULT '',
+        device_id          TEXT DEFAULT '',
+        created_by_user_id INTEGER,
+        date               TEXT NOT NULL,
+        deleted_at         TEXT DEFAULT '',
+        deleted_by         INTEGER,
+        restore_op_id      TEXT DEFAULT '',
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        FOREIGN KEY (cashbox_id) REFERENCES cashboxes (id) ON DELETE CASCADE
+      )''';
+
+  static const createExpenseCategoriesSql = '''
+      CREATE TABLE IF NOT EXISTS expense_categories (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id   TEXT NOT NULL DEFAULT 'default',
+        name           TEXT NOT NULL,
+        icon           TEXT DEFAULT 'receipt_long',
+        monthly_budget REAL NOT NULL DEFAULT 0,
+        active         INTEGER NOT NULL DEFAULT 1,
+        deleted_at     TEXT DEFAULT '',
+        deleted_by     INTEGER,
+        restore_op_id  TEXT DEFAULT '',
+        created_at     TEXT NOT NULL,
+        updated_at     TEXT NOT NULL
+      )''';
+
+  static const createWarehousesSql = '''
+      CREATE TABLE IF NOT EXISTS warehouses (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id  TEXT NOT NULL DEFAULT 'default',
+        name          TEXT NOT NULL,
+        code          TEXT DEFAULT '',
+        location      TEXT DEFAULT '',
+        manager_name  TEXT DEFAULT '',
+        is_default    INTEGER NOT NULL DEFAULT 0,
+        active        INTEGER NOT NULL DEFAULT 1,
+        notes         TEXT DEFAULT '',
+        deleted_at    TEXT DEFAULT '',
+        deleted_by    INTEGER,
+        restore_op_id TEXT DEFAULT '',
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+      )''';
+
+  static const createWarehouseStocksSql = '''
+      CREATE TABLE IF NOT EXISTS warehouse_stocks (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        warehouse_id INTEGER NOT NULL,
+        item_id      INTEGER NOT NULL,
+        quantity     REAL NOT NULL DEFAULT 0,
+        min_quantity REAL NOT NULL DEFAULT 0,
+        updated_at   TEXT NOT NULL,
+        UNIQUE(warehouse_id, item_id),
+        FOREIGN KEY (warehouse_id) REFERENCES warehouses (id) ON DELETE CASCADE,
+        FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE
+      )''';
+
+  static const createWarehouseTransfersSql = '''
+      CREATE TABLE IF NOT EXISTS warehouse_transfers (
+        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id       TEXT NOT NULL DEFAULT 'default',
+        number             TEXT NOT NULL,
+        from_warehouse_id  INTEGER NOT NULL,
+        to_warehouse_id    INTEGER NOT NULL,
+        status             TEXT NOT NULL DEFAULT 'completed',
+        notes              TEXT DEFAULT '',
+        created_by_user_id INTEGER,
+        device_id          TEXT DEFAULT '',
+        date               TEXT NOT NULL,
+        deleted_at         TEXT DEFAULT '',
+        deleted_by         INTEGER,
+        restore_op_id      TEXT DEFAULT '',
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        FOREIGN KEY (from_warehouse_id) REFERENCES warehouses (id) ON DELETE CASCADE,
+        FOREIGN KEY (to_warehouse_id) REFERENCES warehouses (id) ON DELETE CASCADE
+      )''';
+
+  static const createWarehouseTransferItemsSql = '''
+      CREATE TABLE IF NOT EXISTS warehouse_transfer_items (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        transfer_id INTEGER NOT NULL,
+        item_id     INTEGER NOT NULL,
+        item_name   TEXT NOT NULL DEFAULT '',
+        qty         REAL NOT NULL CHECK (qty > 0),
+        unit        TEXT DEFAULT 'حبة',
+        unit_factor REAL NOT NULL DEFAULT 1,
+        FOREIGN KEY (transfer_id) REFERENCES warehouse_transfers (id) ON DELETE CASCADE,
+        FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE
+      )''';
+
+  static const createEmployeesSql = '''
+      CREATE TABLE IF NOT EXISTS employees (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id  TEXT NOT NULL DEFAULT 'default',
+        name          TEXT NOT NULL,
+        phone         TEXT DEFAULT '',
+        job_title     TEXT DEFAULT '',
+        department    TEXT DEFAULT '',
+        base_salary   REAL NOT NULL DEFAULT 0,
+        currency      TEXT NOT NULL DEFAULT 'YER',
+        hire_date     TEXT DEFAULT '',
+        user_id       INTEGER,
+        account_id    INTEGER,
+        active        INTEGER NOT NULL DEFAULT 1,
+        notes         TEXT DEFAULT '',
+        deleted_at    TEXT DEFAULT '',
+        deleted_by    INTEGER,
+        restore_op_id TEXT DEFAULT '',
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+      )''';
+
+  static const createEmployeeLedgerSql = '''
+      CREATE TABLE IF NOT EXISTS employee_ledger (
+        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+        workspace_id       TEXT NOT NULL DEFAULT 'default',
+        employee_id        INTEGER NOT NULL,
+        kind               TEXT NOT NULL,
+        amount             REAL NOT NULL CHECK (amount > 0),
+        currency           TEXT NOT NULL DEFAULT 'YER',
+        period_month       TEXT DEFAULT '',
+        cashbox_id         INTEGER,
+        tx_id              INTEGER,
+        notes              TEXT DEFAULT '',
+        created_by_user_id INTEGER,
+        device_id          TEXT DEFAULT '',
+        date               TEXT NOT NULL,
+        deleted_at         TEXT DEFAULT '',
+        deleted_by         INTEGER,
+        restore_op_id      TEXT DEFAULT '',
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        FOREIGN KEY (employee_id) REFERENCES employees (id) ON DELETE CASCADE
+      )''';
+
   /// ترقية المخطط مع الحفاظ على كل البيانات القائمة.
   /// ينشئ جداول المزامنة المفقودة بأمان (للدفاع ضد قواعد قديمة ناقصة).
   static Future<void> _ensureCoreSyncTables(Database db) async {
@@ -1653,6 +2629,11 @@ class AppDatabase {
       'operations',
       'is_pre_snapshot',
       'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_ops_entity_ver',
+      'CREATE INDEX IF NOT EXISTS idx_ops_entity_ver ON operations(entity_type, entity_id, version)',
     );
     await _tryCreateTable(db, 'sync_queue', '''
         CREATE TABLE IF NOT EXISTS sync_queue (
@@ -2151,6 +3132,14 @@ class AppDatabase {
     // ====== v34: تعدد المستخدمين لكل جهاز + الورديات + إشعارات الدوام ======
     if (from < 34) {
       await migrateToV34(db);
+    }
+    // ====== v35: عزل إجمالي الجهاز + الصناديق + المصروفات + المخازن + الموظفون ======
+    if (from < 35) {
+      await migrateToV35(db);
+    }
+    // ====== v36: دفتر أستاذ المخزون غير القابل للتعديل + طبقة WAC المنفصلة ======
+    if (from < 36) {
+      await migrateToV36(db);
     }
     // ====== v17: ضمان المخطط الكامل عند كل فتح (إصلاح قواعد ويندوز الناقصة) ======
     // أي جدول ناقص من بناء سابق يُنشأ، والبذرة idempotent. هذا يغلق نهائيًا
@@ -2692,12 +3681,407 @@ class AppDatabase {
       'CREATE INDEX IF NOT EXISTS idx_work_shifts_user_open ON work_shifts(user_id, opened_at)',
     );
     try {
-      await db.insert(
+      await insert(
+        db,
         'sync_meta',
         {'key': 'schema_ensured_v', 'value': '34'},
-        conflictAlgorithm: ConflictAlgorithm.replace,
       );
     } catch (_) {}
+  }
+
+  static Future<void> insert(
+    Database db,
+    String table,
+    Map<String, Object?> values,
+  ) =>
+      db.insert(table, values, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  /// (v35) المنظومة المحاسبية المتكاملة + عزل إجمالي الوارد والمبيعات للجهاز:
+  ///  - transactions.device_id, cashbox_id, warehouse_id, expense_category_id
+  ///  - vouchers.cashbox_id, stock_moves.warehouse_id, transaction_items.warehouse_id
+  ///  - work_shifts cash custody columns
+  ///  - cashboxes, cashbox_moves, expense_categories
+  ///  - warehouses, warehouse_stocks, warehouse_transfers, warehouse_transfer_items
+  ///  - employees, employee_ledger
+  /// idempotent بالكامل.
+  static Future<void> migrateToV35(
+    DatabaseExecutor db, {
+    String? workspaceId,
+    bool allowCreateMainWarehouse = true,
+  }) async {
+    await _addColumn(db, 'transactions', 'device_id', "TEXT DEFAULT ''");
+    await _addColumn(db, 'transactions', 'cashbox_id', 'INTEGER');
+    await _addColumn(db, 'transactions', 'warehouse_id', 'INTEGER');
+    await _addColumn(db, 'transactions', 'expense_category_id', 'INTEGER');
+    await _addColumn(db, 'vouchers', 'cashbox_id', 'INTEGER');
+    await _addColumn(db, 'stock_moves', 'warehouse_id', 'INTEGER');
+    await _addColumn(db, 'transaction_items', 'warehouse_id', 'INTEGER');
+    await _addColumn(db, 'work_shifts', 'cashbox_id', 'INTEGER');
+    await _addColumn(db, 'work_shifts', 'opening_cash', 'REAL NOT NULL DEFAULT 0');
+    await _addColumn(
+        db, 'work_shifts', 'closing_cash_expected', 'REAL NOT NULL DEFAULT 0');
+    await _addColumn(
+        db, 'work_shifts', 'closing_cash_actual', 'REAL NOT NULL DEFAULT 0');
+    await _addColumn(db, 'work_shifts', 'cash_variance', 'REAL NOT NULL DEFAULT 0');
+
+    await db.execute(createCashboxesSql);
+    await db.execute(createCashboxMovesSql);
+    await db.execute(createExpenseCategoriesSql);
+    await db.execute(createWarehousesSql);
+    await db.execute(createWarehouseStocksSql);
+    await db.execute(createWarehouseTransfersSql);
+    await db.execute(createWarehouseTransferItemsSql);
+    await db.execute(createEmployeesSql);
+    await db.execute(createEmployeeLedgerSql);
+
+    await _tryCreateIndex(
+      db,
+      'idx_tx_device_id',
+      'CREATE INDEX IF NOT EXISTS idx_tx_device_id ON transactions(device_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_tx_cashbox_id',
+      'CREATE INDEX IF NOT EXISTS idx_tx_cashbox_id ON transactions(cashbox_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_tx_warehouse_id',
+      'CREATE INDEX IF NOT EXISTS idx_tx_warehouse_id ON transactions(warehouse_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_cashbox_moves_cb',
+      'CREATE INDEX IF NOT EXISTS idx_cashbox_moves_cb ON cashbox_moves(cashbox_id, date)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_wh_stocks_item',
+      'CREATE INDEX IF NOT EXISTS idx_wh_stocks_item ON warehouse_stocks(item_id, warehouse_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_emp_ledger_emp',
+      'CREATE INDEX IF NOT EXISTS idx_emp_ledger_emp ON employee_ledger(employee_id, date)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_ops_type_op_entity',
+      'CREATE INDEX IF NOT EXISTS idx_ops_type_op_entity ON operations(entity_type, op_type, entity_id)',
+    );
+    // [PRF-C1] فهارس الأداء الحرجة لمنع Full Table Scan عند 10,000+ عملية وصنف
+    await _tryCreateIndex(
+      db,
+      'idx_cashbox_moves_tx',
+      'CREATE INDEX IF NOT EXISTS idx_cashbox_moves_tx ON cashbox_moves(tx_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_cashbox_moves_voucher',
+      'CREATE INDEX IF NOT EXISTS idx_cashbox_moves_voucher ON cashbox_moves(voucher_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_tx_items_item',
+      'CREATE INDEX IF NOT EXISTS idx_tx_items_item ON transaction_items(item_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_stock_moves_wh_date',
+      'CREATE INDEX IF NOT EXISTS idx_stock_moves_wh_date ON stock_moves(warehouse_id, date)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_stock_moves_acc',
+      'CREATE INDEX IF NOT EXISTS idx_stock_moves_acc ON stock_moves(account_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_tx_ws_del_date',
+      'CREATE INDEX IF NOT EXISTS idx_tx_ws_del_date ON transactions(workspace_id, deleted_at, date)',
+    );
+
+    // Seed idempotent defaults (Main Cashbox, Expense Categories, Main Warehouse + Stock Backfill)
+    final now = DateTime.now().toIso8601String();
+    final explicitWs = (workspaceId ?? '').trim();
+    final ws = explicitWs.isNotEmpty
+        ? explicitWs
+        : (_activeWorkspaceId.trim().isEmpty
+            ? defaultWorkspaceIdConst
+            : _activeWorkspaceId.trim());
+
+    try {
+      final isMember = await isMemberWorkspace(db);
+      final cbRows = await db.query(
+        'cashboxes',
+        columns: ['id'],
+        where: "workspace_id = ? AND COALESCE(deleted_at, '') = ''",
+        whereArgs: [ws],
+        limit: 1,
+      );
+      if (cbRows.isEmpty) {
+        // يُمنع على أجهزة الأعضاء إنشاء صندوق رئيسي محلي بـ AUTOINCREMENT عشوائي (1/2/3).
+        if (allowCreateMainWarehouse && !isMember) {
+          var defCur = 'YER';
+          try {
+            final stRows = await db.query(
+              'settings',
+              columns: ['value'],
+              where: "key = 'defaultCurrency'",
+              limit: 1,
+            );
+            if (stRows.isNotEmpty) {
+              final v = '${stRows.first['value'] ?? ''}'.trim();
+              if (v.isNotEmpty) defCur = v;
+            }
+          } catch (e) {
+            debugPrint('migrateToV35 defaultCurrency warning: $e');
+          }
+          final canonicalCbId = canonicalMainCashboxIdForWorkspace(ws);
+          await db.insert(
+            'cashboxes',
+            {
+              'id': canonicalCbId,
+              'workspace_id': ws,
+              'name': 'الصندوق الرئيسي',
+              'kind': 'main',
+              'currency': defCur,
+              'opening_balance': 0.0,
+              'is_main': 1,
+              'active': 1,
+              'deleted_at': '',
+              'created_at': now,
+              'updated_at': now,
+            },
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+        }
+      }
+      await consolidateLegacyMainCashbox(
+        db,
+        workspaceId: ws,
+        allowCreateCanonical: allowCreateMainWarehouse && !isMember,
+      );
+    } catch (e) {
+      debugPrint('DB migration warning (cashboxes canonicalize): $e');
+    }
+
+    try {
+      final expRows = await db.query(
+        'expense_categories',
+        columns: ['id'],
+        where: "workspace_id = ? AND COALESCE(deleted_at, '') = ''",
+        whereArgs: [ws],
+        limit: 1,
+      );
+      if (expRows.isEmpty) {
+        const defaults = [
+          ('إيجار', 'home_work'),
+          ('كهرباء ومياه', 'bolt'),
+          ('رواتب وأجور', 'badge'),
+          ('نقل وشحن', 'local_shipping'),
+          ('صيانة ومستلزمات', 'build'),
+          ('اتصالات وإنترنت', 'wifi'),
+          ('مصروفات متنوعة', 'receipt_long'),
+        ];
+        for (final d in defaults) {
+          await db.insert('expense_categories', {
+            'workspace_id': ws,
+            'name': d.$1,
+            'icon': d.$2,
+            'monthly_budget': 0.0,
+            'active': 1,
+            'created_at': now,
+            'updated_at': now,
+          });
+        }
+      }
+    } catch (_) {}
+
+    try {
+      int? defWhId;
+      final whRows = await db.query(
+        'warehouses',
+        columns: ['id', 'is_default'],
+        where: "workspace_id = ? AND COALESCE(deleted_at, '') = ''",
+        whereArgs: [ws],
+        orderBy: 'is_default DESC, id ASC',
+        limit: 1,
+      );
+      if (whRows.isEmpty) {
+        // [Phase 3] ممنوع على أجهزة الأعضاء إنشاء مخزن رئيسي محلي عشوائي.
+        final isMember = await isMemberWorkspace(db);
+        if (allowCreateMainWarehouse && !isMember) {
+          final canonicalId = canonicalMainWarehouseIdForWorkspace(ws);
+          await db.insert(
+            'warehouses',
+            {
+              'id': canonicalId,
+              'workspace_id': ws,
+              'name': 'المخزن الرئيسي',
+              'code': 'MAIN',
+              'is_default': 1,
+              'active': 1,
+              'deleted_at': '',
+              'created_at': now,
+              'updated_at': now,
+            },
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
+          final checkRows = await db.query(
+            'warehouses',
+            columns: const ['id'],
+            where: "workspace_id = ? AND COALESCE(deleted_at, '') = ''",
+            whereArgs: [ws],
+            orderBy: 'is_default DESC, id ASC',
+            limit: 1,
+          );
+          defWhId = checkRows.isNotEmpty
+              ? (checkRows.first['id'] as num?)?.toInt()
+              : canonicalId;
+        }
+      } else {
+        defWhId = (whRows.first['id'] as num?)?.toInt();
+      }
+      final consolidatedWhId = await consolidateLegacyMainWarehouse(
+        db,
+        workspaceId: ws,
+        allowCreateCanonical: allowCreateMainWarehouse,
+      );
+      if (consolidatedWhId != null) defWhId = consolidatedWhId;
+      if (defWhId != null) {
+        // ترحيل أرصدة الأصناف الحالية في هذه المنشأة إلى المخزن الرئيسي إن لم تكن مُسجّلة بعد في warehouse_stocks.
+        await db.rawInsert(
+          '''
+          INSERT OR IGNORE INTO warehouse_stocks (workspace_id, warehouse_id, item_id, quantity, min_quantity, updated_at)
+          SELECT COALESCE(NULLIF(TRIM(workspace_id), ''), ?), ?, id, quantity, min_quantity, ?
+          FROM items
+          WHERE COALESCE(deleted_at, '') = ''
+            AND COALESCE(NULLIF(TRIM(workspace_id), ''), ?) = ?
+            AND id NOT IN (
+              SELECT DISTINCT item_id FROM warehouse_stocks
+              WHERE COALESCE(NULLIF(TRIM(workspace_id), ''), ?) = ?
+            )
+          ''',
+          [ws, defWhId, now, ws, ws, ws, ws],
+        );
+      }
+    } catch (_) {}
+
+    try {
+      await db.insert(
+        'sync_meta',
+        {'key': 'schema_ensured_v', 'value': '35'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (e) {
+      debugPrint('DB migration warning (schema_ensured_v=35): $e');
+    }
+  }
+
+  /// (v36 — المرحلة 2) دفتر أستاذ المخزون الموحد غير القابل للتعديل + طبقة WAC المنفصلة:
+  ///  - أعمدة `stock_moves` الاختيارية المتوافقة عكسياً:
+  ///    `reverses_move_id`, `unit_cost`, `wac_after`, `qty_after`, `move_uid`
+  ///  - جدول `item_valuations` لعزل متوسط التكلفة المرجح (WAC) عن الكمية الفعلية
+  ///  - قيود triggers على مستوى SQLite تمنع `UPDATE`/`DELETE` على `stock_moves`
+  ///    باستثناء عمليات النظام المحمية عبر [runWithStockMoveResetAllowed]
+  /// idempotent بالكامل.
+  static Future<void> migrateToV36(
+    DatabaseExecutor db, {
+    String? workspaceId,
+  }) async {
+    await _addColumn(db, 'stock_moves', 'warehouse_id', 'INTEGER');
+    await _addColumn(db, 'stock_moves', 'reverses_move_id', 'INTEGER');
+    await _addColumn(db, 'stock_moves', 'unit_cost', 'REAL NOT NULL DEFAULT 0');
+    await _addColumn(db, 'stock_moves', 'wac_after', 'REAL NOT NULL DEFAULT 0');
+    await _addColumn(db, 'stock_moves', 'qty_after', 'REAL');
+    await _addColumn(db, 'stock_moves', 'move_uid', "TEXT DEFAULT ''");
+
+    await db.execute(createItemValuationsSql);
+    await _tryCreateIndex(
+      db,
+      'idx_item_valuations_ws_item',
+      'CREATE INDEX IF NOT EXISTS idx_item_valuations_ws_item ON item_valuations(workspace_id, item_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_stock_moves_item_wh_date',
+      'CREATE INDEX IF NOT EXISTS idx_stock_moves_item_wh_date ON stock_moves(item_id, warehouse_id, date, created_at, id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_stock_moves_reverses',
+      'CREATE INDEX IF NOT EXISTS idx_stock_moves_reverses ON stock_moves(reverses_move_id)',
+    );
+    await _tryCreateIndex(
+      db,
+      'idx_stock_moves_uid',
+      'CREATE INDEX IF NOT EXISTS idx_stock_moves_uid ON stock_moves(move_uid)',
+    );
+
+    final now = DateTime.now().toIso8601String();
+    final explicitWs = (workspaceId ?? '').trim();
+    final ws = explicitWs.isNotEmpty
+        ? explicitWs
+        : (_activeWorkspaceId.trim().isEmpty
+            ? defaultWorkspaceIdConst
+            : _activeWorkspaceId.trim());
+
+    try {
+      await db.rawInsert(
+        '''
+        INSERT OR IGNORE INTO item_valuations
+          (workspace_id, item_id, currency, wac_cost, valuation_qty, total_value, updated_at)
+        SELECT
+          COALESCE(NULLIF(TRIM(workspace_id), ''), ?),
+          id,
+          COALESCE(NULLIF(TRIM(UPPER(currency)), ''), 'YER'),
+          CASE WHEN buy_price > 0 THEN ROUND(buy_price, 6) ELSE 0.0 END,
+          CASE WHEN quantity > 0 THEN ROUND(quantity, 6) ELSE 0.0 END,
+          CASE WHEN quantity > 0 AND buy_price > 0 THEN ROUND(quantity * buy_price, 6) ELSE 0.0 END,
+          ?
+        FROM items
+        WHERE COALESCE(deleted_at, '') = ''
+          AND COALESCE(is_deleted, 0) = 0
+        ''',
+        [ws, now],
+      );
+    } catch (_) {}
+
+    try {
+      await db.execute('''
+        CREATE TRIGGER IF NOT EXISTS trg_stock_moves_no_update
+        BEFORE UPDATE ON stock_moves
+        WHEN COALESCE((SELECT value FROM sync_meta WHERE key = '$kAllowStockMoveResetMetaKey' LIMIT 1), '0') != '1'
+        BEGIN
+          SELECT RAISE(ABORT, 'STOCK_MOVES_IMMUTABLE_UPDATE_FORBIDDEN');
+        END
+      ''');
+    } catch (e) {
+      debugPrint('DB migration warning (trg_stock_moves_no_update): $e');
+    }
+    try {
+      await db.execute('''
+        CREATE TRIGGER IF NOT EXISTS trg_stock_moves_no_delete
+        BEFORE DELETE ON stock_moves
+        WHEN COALESCE((SELECT value FROM sync_meta WHERE key = '$kAllowStockMoveResetMetaKey' LIMIT 1), '0') != '1'
+        BEGIN
+          SELECT RAISE(ABORT, 'STOCK_MOVES_IMMUTABLE_DELETE_FORBIDDEN');
+        END
+      ''');
+    } catch (e) {
+      debugPrint('DB migration warning (trg_stock_moves_no_delete): $e');
+    }
+
+    try {
+      await db.insert(
+        'sync_meta',
+        {'key': 'schema_ensured_v', 'value': '36'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    } catch (e) {
+      debugPrint('DB migration warning (schema_ensured_v=36): $e');
+    }
   }
 
   /// (3.98.39) شبكة أمان دائمة تُستدعى عند **كل فتح** خارج بوابة
@@ -2706,29 +4090,61 @@ class AppDatabase {
   static Future<void> ensureLatestColumns(Database db) async {
     try {
       await migrateToV30(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/v30): $e');
+    }
     try {
       await migrateToV31(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/v31): $e');
+    }
     try {
       await migrateToV32(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/v32): $e');
+    }
     try {
       await migrateToV33(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/v33): $e');
+    }
     try {
       await migrateToV34(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/v34): $e');
+    }
+    try {
+      await migrateToV35(db);
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/v35): $e');
+    }
+    try {
+      await migrateToV36(db);
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/v36): $e');
+    }
+    try {
+      await PharmacyDbSchema.createPharmacyTables(db);
+    } catch (e) {
+      debugPrint('DB migration warning (ensureLatestColumns/pharmacy): $e');
+    }
     await _addColumn(
       db,
       'operations',
       'is_pre_snapshot',
       'INTEGER NOT NULL DEFAULT 0',
     );
+    await _tryCreateIndex(
+      db,
+      'idx_ops_entity_ver',
+      'CREATE INDEX IF NOT EXISTS idx_ops_entity_ver ON operations(entity_type, entity_id, version)',
+    );
     await _healCatalogDates(db);
     try {
       await ApplyRemoteOp.healCorruptedItemCatalog(db);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('DB migration warning (healCorruptedItemCatalog): $e');
+    }
   }
 
   /// ترميم أي قيم `created_at` أو `updated_at` فارغة أو غير صالحة في جدولي
@@ -2983,7 +4399,7 @@ class AppDatabase {
   }
 
   static Future<void> _tryCreateIndex(
-    Database db,
+    DatabaseExecutor db,
     String name,
     String sql,
   ) async {
@@ -2996,7 +4412,7 @@ class AppDatabase {
 
   /// إضافة عمود إن لم يكن موجودًا — آمنة للتكرار.
   static Future<void> _addColumn(
-    Database db,
+    DatabaseExecutor db,
     String table,
     String column,
     String type,

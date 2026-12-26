@@ -9,14 +9,18 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/accounting.dart';
+import '../core/accounting_settings.dart';
 import '../core/business_activity.dart';
 import '../core/category_tree.dart';
 import '../core/desktop.dart';
+import '../core/diagnostic_logger.dart';
 import '../core/format.dart';
 import '../core/item_search.dart';
 import '../core/icon_catalog.dart';
 import '../core/l10n.dart';
+import '../core/currency_math.dart';
 import '../core/models.dart';
+import '../core/restaurant_ops.dart';
 import '../core/sales_return_math.dart';
 import '../core/thermal_invoice_doc.dart';
 import '../core/shell_nav.dart';
@@ -24,7 +28,7 @@ import '../core/sfx.dart';
 import '../core/theme.dart';
 import '../data/pos_cart.dart';
 import '../data/providers.dart';
-import '../data/repository.dart' show AccountCreditSuspendedException;
+import '../data/repository.dart';
 import '../data/sync/subscription_guard.dart' show Feature;
 import 'barcode_scanner.dart';
 import 'pos_gate.dart';
@@ -36,6 +40,7 @@ import 'trial_ui.dart' show featureNeedsStamp;
 import 'tx_share.dart';
 import 'users_screen.dart';
 import 'widgets.dart';
+import 'widgets/restaurant_shift_close_sheet.dart';
 import '../core/data_change.dart';
 
 enum _PosPayment {
@@ -112,7 +117,15 @@ class _PosScreenState extends ConsumerState<PosScreen>
   _PosPayment get _payment => _PosPayment.fromCode(_draft.payment);
   double get _subtotal => _draft.subtotal;
   double get _discount => _draft.discountValue;
-  double get _netTotal => _draft.netTotal;
+  double get _effectiveDeliveryFee =>
+      _isRestaurantActivity ? _draft.deliveryFeeValue : 0.0;
+  double _effectiveNetTotalOf(PosDraft draft) => _isRestaurantActivity
+      ? draft.netTotal
+      : Fmt.roundMoney(
+          (draft.subtotal - draft.discountValue).clamp(0.0, double.infinity),
+          draft.currencyDecimals,
+        );
+  double get _netTotal => _effectiveNetTotalOf(_draft);
   int get _itemCount => _draft.itemCount;
   // حقول نصية تُستعاد من المسودة عند إعادة بناء الشاشة (تُهيأ في
   // initState — التهيئة الكسولة تنفجر لو أول وصول كان في dispose).
@@ -120,11 +133,18 @@ class _PosScreenState extends ConsumerState<PosScreen>
   late final TextEditingController _discountCtrl;
   late final TextEditingController _notesCtrl;
   late final TextEditingController _cashCustomerNameCtrl;
+  late final TextEditingController _deliveryFeeCtrl;
+  late final TextEditingController _deliveryInfoCtrl;
 
   /// (3.70) صلاحية الخصم المحلية — تُحجب عن الكاشير فوراً (بلا شبكة).
   bool _canDiscount = true;
   /// اعتماد المشرف لتخطي حجب الخصم في الفاتورة الحالية فقط (Supervisor Override)
   bool _supervisorOverride = false;
+  List<Warehouse> _warehouses = const [];
+  List<Cashbox> _cashboxes = const [];
+  int? _selectedWarehouseId;
+  int? _selectedCashboxId;
+  Future<void>? _posSelectorsFuture;
 
   bool get _hasDiscountPermission {
     if (_supervisorOverride) return true;
@@ -135,6 +155,79 @@ class _PosScreenState extends ConsumerState<PosScreen>
           user.can('can_discount');
     }
     return _canDiscount;
+  }
+
+  CurrencyDef _resolveDefaultCurrency(List<CurrencyDef> currencies) {
+    if (currencies.isEmpty) return kDefaultCurrencies.first;
+    final settings = ref.read(settingsProvider).valueOrNull ?? const {};
+    final defCode = (settings['defaultCurrency'] ?? '').trim().toUpperCase();
+    if (defCode.isNotEmpty) {
+      final hit = currencies
+          .where((c) => c.code.trim().toUpperCase() == defCode)
+          .firstOrNull;
+      if (hit != null) return hit;
+    }
+    return currencies.first;
+  }
+
+  void _syncCurrencyDecimals(CurrencyDef cur) {
+    if (_draft.currencyDecimals == cur.decimal) return;
+    Future.microtask(() {
+      if (mounted) _cartCtl.setCurrencyDecimals(cur.decimal);
+    });
+  }
+
+  double _availableQtyForItem(Item item) {
+    if (_warehouses.length > 1 &&
+        _selectedWarehouseId != null &&
+        item.id != null) {
+      final allWhStocks = ref.read(warehouseStocksProvider(null)).valueOrNull;
+      if (allWhStocks != null) {
+        final itemRows =
+            allWhStocks.where((s) => s.itemId == item.id!).toList();
+        if (itemRows.isNotEmpty) {
+          final whRow = itemRows
+              .where((s) => s.warehouseId == _selectedWarehouseId)
+              .firstOrNull;
+          return whRow?.quantity ?? 0.0;
+        }
+        final selWh =
+            _warehouses.where((w) => w.id == _selectedWarehouseId).firstOrNull;
+        if (selWh != null && !selWh.isDefault) {
+          return 0.0;
+        }
+      }
+    }
+    return item.quantity;
+  }
+
+  Map<int, double>? _buildStockByItemId(
+    List<Item> items,
+    List<WarehouseStock>? allWhStocks,
+  ) {
+    if (_warehouses.length <= 1 ||
+        _selectedWarehouseId == null ||
+        allWhStocks == null) {
+      return null;
+    }
+    final selWh =
+        _warehouses.where((w) => w.id == _selectedWarehouseId).firstOrNull;
+    final isDefaultWh = selWh?.isDefault ?? true;
+    final itemsWithWhRows = <int>{};
+    final selectedWhMap = <int, double>{};
+    for (final s in allWhStocks) {
+      itemsWithWhRows.add(s.itemId);
+      if (s.warehouseId == _selectedWarehouseId) {
+        selectedWhMap[s.itemId] = s.quantity;
+      }
+    }
+    return {
+      for (final it in items)
+        if (it.id != null)
+          it.id!: itemsWithWhRows.contains(it.id!)
+              ? (selectedWhMap[it.id!] ?? 0.0)
+              : (isDefaultWh ? it.quantity : 0.0),
+    };
   }
 
   Future<void> _promptSupervisorOverride(StateSetter setSheetState) async {
@@ -214,6 +307,8 @@ class _PosScreenState extends ConsumerState<PosScreen>
           ? 'عميل نقدي'
           : d.cashCustomerName,
     );
+    _deliveryFeeCtrl = TextEditingController(text: d.deliveryFeeText);
+    _deliveryInfoCtrl = TextEditingController(text: d.deliveryInfoText);
     _tabController = TabController(length: 2, vsync: this);
     _tabController.addListener(() {
       if (mounted) setState(() {});
@@ -227,6 +322,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
         setState(() => _canDiscount = p.canDiscount);
       }
     });
+    _posSelectorsFuture = Future.microtask(_loadPosErpSelectors);
     // ربط الزر المركزي الموحد: على شاشة POS يفتح درج الدفع مباشرة.
     PosScreen.openCheckoutBridge = () {
       if (!mounted) return;
@@ -312,6 +408,8 @@ class _PosScreenState extends ConsumerState<PosScreen>
     _discountCtrl.dispose();
     _notesCtrl.dispose();
     _cashCustomerNameCtrl.dispose();
+    _deliveryFeeCtrl.dispose();
+    _deliveryInfoCtrl.dispose();
     _shortcutFocus.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -327,10 +425,18 @@ class _PosScreenState extends ConsumerState<PosScreen>
   }) {
     final allowNeg = _canSellUnrestricted;
     final factor = (unitFactor.isFinite && unitFactor > 0) ? unitFactor : 1.0;
-    if (!allowNeg && item.quantity <= 0) {
+    final availQty = _availableQtyForItem(item);
+    if (!allowNeg && availQty <= 0) {
       Sfx.reject();
-      showSnack(context, 'الصنف «${item.name}» نفد من المخزون', error: true);
+      showSnack(context, 'الصنف «${item.name}» نفد من المخزن المحدد', error: true);
       return;
+    }
+    if (overrideUnitPrice == null && item.sellPrice <= 0) {
+      showSnack(
+        context,
+        '⚠️ تنبيه: الصنف «${item.name}» مسجّل بسعر بيع 0 — راجع السعر قبل الحفظ',
+        silent: true,
+      );
     }
     final ok = _cartCtl.addItem(
       item,
@@ -339,18 +445,19 @@ class _PosScreenState extends ConsumerState<PosScreen>
       unitName: unitName,
       unitFactor: factor,
       overrideUnitPrice: overrideUnitPrice,
+      availableQuantity: availQty,
     );
     if (!ok) {
       Sfx.reject();
       showSnack(
         context,
-        'الكمية المتاحة من «${item.name}»: ${Fmt.qty(item.quantity)} ${item.unit} فقط',
+        'الكمية المتاحة من «${item.name}»: ${Fmt.qty(availQty)} ${item.unit} فقط',
         error: true,
       );
       return;
     }
     if (!_isRestaurantActivity && item.id != null) {
-      if (allowNeg && item.quantity - _draft.baseQuantityForItem(item.id!) < 0) {
+      if (allowNeg && availQty - _draft.baseQuantityForItem(item.id!) < 0) {
         showSnack(context,
             '⚠️ «${item.name}»: البيع تجاوز الرصيد الدفتري (رصيد سالب)',
             error: true, silent: true);
@@ -375,26 +482,28 @@ class _PosScreenState extends ConsumerState<PosScreen>
   /// إدخال كمية مباشر: نقرة على رقم الكمية تفتح لوحة إدخال سريعة بدل
   /// تكرار «+» للأعداد الكبيرة.
   Future<void> _editQuantity(int entryIndex, CartEntry entry) async {
+    final availQty = _availableQtyForItem(entry.item);
     final qty = await showQuickAmountPad(
       context,
       title: 'كمية «${entry.item.name}» (${entry.resolvedUnitName})',
       initial: entry.quantity,
       hint: _isRestaurantActivity
           ? 'أدخل الكمية المطلوبة'
-          : 'المتاح: ${Fmt.qty(entry.item.quantity)} ${entry.item.unit}',
+          : 'المتاح: ${Fmt.qty(availQty)} ${entry.item.unit}',
     );
     if (qty == null) return;
     final ok = _cartCtl.setEntryQuantity(
       entryIndex,
       qty,
       allowNegative: _canSellUnrestricted,
+      availableQuantity: availQty,
     );
     if (!ok) {
       Sfx.reject();
       if (mounted) {
         showSnack(
           context,
-          'الكمية المتاحة: ${Fmt.qty(entry.item.quantity)} ${entry.item.unit} فقط',
+          'الكمية المتاحة: ${Fmt.qty(availQty)} ${entry.item.unit} فقط',
           error: true,
         );
       }
@@ -470,18 +579,20 @@ class _PosScreenState extends ConsumerState<PosScreen>
                   onTap: selected
                       ? null
                       : () {
+                          final availQty = _availableQtyForItem(entry.item);
                           final ok = _cartCtl.setEntryUnit(
                             entryIndex,
                             unitName: opt.name,
                             unitFactor: opt.factor,
                             unitPrice: opt.price,
                             allowNegative: _canSellUnrestricted,
+                            availableQuantity: availQty,
                           );
                           if (!ok) {
                             Sfx.reject();
                             showSnack(
                               context,
-                              'الكمية المتاحة (${Fmt.qty(entry.item.quantity)} ${entry.item.unit}) لا تكفي لوحدة «${opt.name}»',
+                              'الكمية المتاحة (${Fmt.qty(availQty)} ${entry.item.unit}) لا تكفي لوحدة «${opt.name}»',
                               error: true,
                             );
                             return;
@@ -531,6 +642,8 @@ class _PosScreenState extends ConsumerState<PosScreen>
     _discountCtrl.clear();
     _notesCtrl.clear();
     _cashCustomerNameCtrl.text = 'عميل نقدي';
+    _deliveryFeeCtrl.clear();
+    _deliveryInfoCtrl.clear();
     _supervisorOverride = false;
     setState(() {});
   }
@@ -756,6 +869,8 @@ class _PosScreenState extends ConsumerState<PosScreen>
     _discountCtrl.clear();
     _notesCtrl.clear();
     _cashCustomerNameCtrl.text = 'عميل نقدي';
+    _deliveryFeeCtrl.clear();
+    _deliveryInfoCtrl.clear();
     _supervisorOverride = false;
     setState(() {});
     Sfx.pop();
@@ -824,6 +939,9 @@ class _PosScreenState extends ConsumerState<PosScreen>
     _discountCtrl.clear();
     _notesCtrl.clear();
     _cashCustomerNameCtrl.text = 'عميل نقدي';
+    _deliveryFeeCtrl.clear();
+    _deliveryInfoCtrl.clear();
+    _supervisorOverride = false;
     setState(() {});
     Sfx.pop();
     showSnack(context, 'تم تعليق الفاتورة ⏸️');
@@ -840,15 +958,35 @@ class _PosScreenState extends ConsumerState<PosScreen>
     }
     final d = _cartCtl.resumeDraft(index);
     if (d != null) {
+      _supervisorOverride = false;
+      final liveItems = ref.read(itemsProvider).valueOrNull;
+      final syncRes = (liveItems != null && liveItems.isNotEmpty)
+          ? _cartCtl.syncItemsMetadata(liveItems)
+          : (removedNames: const <String>[], priceChangedNames: const <String>[]);
       _paidCtrl.text = d.paidText;
       _discountCtrl.text = d.discountText;
       _notesCtrl.text = d.notesText;
       _cashCustomerNameCtrl.text = d.cashCustomerName.trim().isEmpty
           ? 'عميل نقدي'
           : d.cashCustomerName;
+      _deliveryFeeCtrl.text = d.deliveryFeeText;
+      _deliveryInfoCtrl.text = d.deliveryInfoText;
       setState(() {});
       Sfx.pop();
-      showSnack(context, 'تم استئناف الفاتورة ▶️');
+      if (syncRes.removedNames.isNotEmpty) {
+        showSnack(
+          context,
+          '⚠️ استُعيدت الفاتورة مع حذف أصناف مؤرشفة/محذوفة: ${syncRes.removedNames.join('، ')}',
+          error: true,
+        );
+      } else if (syncRes.priceChangedNames.isNotEmpty) {
+        showSnack(
+          context,
+          'تم استئناف الفاتورة وتحديث أسعار: ${syncRes.priceChangedNames.join('، ')}',
+        );
+      } else {
+        showSnack(context, 'تم استئناف الفاتورة ▶️');
+      }
     }
   }
 
@@ -916,7 +1054,8 @@ class _PosScreenState extends ConsumerState<PosScreen>
   Widget _buildDesktopPos() {
     final currencies =
         ref.watch(currenciesProvider).valueOrNull ?? kDefaultCurrencies;
-    final cur = currencies.first;
+    final cur = _resolveDefaultCurrency(currencies);
+    _syncCurrencyDecimals(cur);
     final held = ref.watch(heldInvoicesProvider);
     final isRestaurant = ref.watch(isRestaurantActivityProvider);
     final sections =
@@ -937,9 +1076,9 @@ class _PosScreenState extends ConsumerState<PosScreen>
     });
 
     return Scaffold(
-      backgroundColor: dark ? null : Colors.white,
+      backgroundColor: Colors.transparent,
       body: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+        padding: const EdgeInsets.fromLTRB(4, 2, 4, 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -958,16 +1097,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
                 children: [
                   Expanded(
                     child: Container(
-                      decoration: BoxDecoration(
-                        color:
-                            dark ? AppColors.surfaceOf(context) : Colors.white,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: dark
-                              ? AppColors.borderOf(context)
-                              : const Color(0xFFE2E8F0),
-                        ),
-                      ),
+                      decoration: desktopPanelDecoration(context, radius: 14),
                       clipBehavior: Clip.antiAlias,
                       child: _buildPosSaleTab(hideTopSectionsStrip: true),
                     ),
@@ -982,16 +1112,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
                   SizedBox(
                     width: cartPaneWidth,
                     child: Container(
-                      decoration: BoxDecoration(
-                        color:
-                            dark ? AppColors.surfaceOf(context) : Colors.white,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: dark
-                              ? AppColors.borderOf(context)
-                              : const Color(0xFFE2E8F0),
-                        ),
-                      ),
+                      decoration: desktopPanelDecoration(context, radius: 14),
                       clipBehavior: Clip.antiAlias,
                       child: _buildDesktopInvoicePane(
                         cur,
@@ -1329,6 +1450,19 @@ class _PosScreenState extends ConsumerState<PosScreen>
               color: const Color(0xFF7C3AED),
               onTap: _openPosSortSheet,
             ),
+            if (isRestaurant) ...[
+              const SizedBox(height: 8),
+              toolRect(
+                btnKey: const ValueKey('pos_shift_close_btn'),
+                icon: Icons.event_available_rounded,
+                label: 'إقفال\nاليومية',
+                color: const Color(0xFF0F766E),
+                onTap: () {
+                  Sfx.tap();
+                  showRestaurantShiftCloseSheet(context);
+                },
+              ),
+            ],
           ],
         ),
       ),
@@ -1347,7 +1481,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
             final held = ref.watch(heldInvoicesProvider);
             final currencies =
                 ref.watch(currenciesProvider).valueOrNull ?? kDefaultCurrencies;
-            final cur = currencies.first;
+            final cur = _resolveDefaultCurrency(currencies);
 
             final allAccounts =
                 ref.watch(allAccountsProvider).valueOrNull ?? const <Account>[];
@@ -1504,7 +1638,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                             crossAxisAlignment: WrapCrossAlignment.center,
                                             children: [
                                               Text(
-                                                '${d.itemCount} أصناف • ${Fmt.money(d.netTotal)} ${cur.symbol}',
+                                                '${d.itemCount} أصناف • ${Fmt.money(_effectiveNetTotalOf(d))} ${cur.symbol}',
                                                 style: TextStyle(
                                                   fontSize: 12.5,
                                                   fontWeight: FontWeight.w700,
@@ -1756,6 +1890,20 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                       fontSize: 12.5,
                                     ),
                                   ),
+                                  if (isRestaurant && e.note.trim().isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 1),
+                                      child: Text(
+                                        'ملاحظة: ${e.note.trim()}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: AppColors.primaryOf(context),
+                                        ),
+                                      ),
+                                    ),
                                   const SizedBox(height: 1),
                                   InkWell(
                                     onTap: () async {
@@ -1798,6 +1946,23 @@ class _PosScreenState extends ConsumerState<PosScreen>
                               ),
                             ),
                           ),
+                          if (isRestaurant)
+                            IconButton(
+                              key: ValueKey('pos_line_note_btn_$i'),
+                              tooltip: 'ملاحظة المطبخ',
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                  minWidth: 26, minHeight: 26),
+                              iconSize: 17,
+                              icon: Icon(
+                                Icons.edit_note_rounded,
+                                color: e.note.trim().isNotEmpty
+                                    ? AppColors.primaryOf(context)
+                                    : AppColors.text2Of(context),
+                              ),
+                              onPressed: () => _editCartLineNote(i, e),
+                            ),
                           IconButton(
                             tooltip: 'إنقاص',
                             visualDensity: VisualDensity.compact,
@@ -1873,12 +2038,40 @@ class _PosScreenState extends ConsumerState<PosScreen>
             children: [
               if (isRestaurant) ...[
                 _buildOrderTypeSelector(compact: true),
+                if (_draft.orderType == 'delivery') ...[
+                  const SizedBox(height: 6),
+                  _buildDeliveryMetaRow(compact: true),
+                ],
                 const SizedBox(height: 6),
               ],
               _buildCompactPaymentSelector(compact: true),
               const SizedBox(height: 6),
               _summaryRow('الإجمالي', _subtotal, cur),
               if (_discount > 0) _summaryRow('الخصم', -_discount, cur),
+              if (_effectiveDeliveryFee > 0)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 1),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'شامل رسوم توصيل:',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.text2Of(context),
+                        ),
+                      ),
+                      Text(
+                        '${Fmt.money(_effectiveDeliveryFee, cur.decimal)} ${cur.symbol}',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.text2Of(context),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               const SizedBox(height: 2),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2017,7 +2210,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
             child: Container(
               padding: EdgeInsets.symmetric(
                 vertical: compact ? 5 : 7,
-                horizontal: 8,
+                horizontal: compact ? 4 : 6,
               ),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(8),
@@ -2037,13 +2230,17 @@ class _PosScreenState extends ConsumerState<PosScreen>
                     size: compact ? 14 : 16,
                     color: selected ? onPrimary : AppColors.text2Of(context),
                   ),
-                  const SizedBox(width: 5),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: compact ? 11.5 : 12.5,
-                      fontWeight: FontWeight.w800,
-                      color: selected ? onPrimary : AppColors.textOf(context),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: compact ? 11 : 12,
+                        fontWeight: FontWeight.w800,
+                        color: selected ? onPrimary : AppColors.textOf(context),
+                      ),
                     ),
                   ),
                 ],
@@ -2057,10 +2254,191 @@ class _PosScreenState extends ConsumerState<PosScreen>
     return Row(
       children: [
         chip('dine_in', 'محلي', Icons.restaurant_rounded),
-        const SizedBox(width: 6),
+        const SizedBox(width: 5),
         chip('takeaway', 'سفري', Icons.takeout_dining_rounded),
+        const SizedBox(width: 5),
+        chip('delivery', 'توصيل', Icons.delivery_dining_rounded),
       ],
     );
+  }
+
+  /// حقول التوصيل الاختيارية (تظهر فقط عند اختيار نوع الطلب «توصيل»).
+  Widget _buildDeliveryMetaRow({bool compact = false}) {
+    final borderRadius = BorderRadius.circular(8);
+    final pad = EdgeInsets.symmetric(
+      horizontal: 8,
+      vertical: compact ? 6 : 8,
+    );
+    final fontSize = compact ? 11.5 : 12.5;
+    return Row(
+      children: [
+        SizedBox(
+          width: compact ? 105 : 125,
+          child: TextField(
+            key: const ValueKey('pos_delivery_fee_field'),
+            controller: _deliveryFeeCtrl,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: TextStyle(fontSize: fontSize, fontWeight: FontWeight.w700),
+            decoration: InputDecoration(
+              isDense: true,
+              contentPadding: pad,
+              labelText: 'رسوم التوصيل',
+              hintText: '0',
+              border: OutlineInputBorder(borderRadius: borderRadius),
+            ),
+            onChanged: _cartCtl.setDeliveryFee,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: TextField(
+            key: const ValueKey('pos_delivery_info_field'),
+            controller: _deliveryInfoCtrl,
+            style: TextStyle(fontSize: fontSize),
+            decoration: InputDecoration(
+              isDense: true,
+              contentPadding: pad,
+              labelText: 'السائق / العنوان / الهاتف',
+              border: OutlineInputBorder(borderRadius: borderRadius),
+            ),
+            onChanged: _cartCtl.setDeliveryInfo,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// نافذة سريعة لإضافة ملاحظة مطبخ على مستوى السطر (شرائح جاهزة + نص حر).
+  Future<void> _editCartLineNote(
+    int index,
+    CartEntry entry, {
+    VoidCallback? onUpdated,
+  }) async {
+    final ctrl = TextEditingController(text: entry.note);
+    try {
+      final result = await showDialog<String>(
+        context: context,
+        builder: (dlgCtx) {
+          return StatefulBuilder(
+            builder: (ctx, setDlgState) {
+              final currentTokens = ctrl.text
+                  .split('،')
+                  .map((s) => s.trim())
+                  .where((s) => s.isNotEmpty)
+                  .toList();
+              return AlertDialog(
+                key: const ValueKey('pos_kitchen_note_dialog'),
+                title: Row(
+                  children: [
+                    Icon(Icons.edit_note_rounded,
+                        color: AppColors.primaryOf(ctx)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'ملاحظة التحضير — ${entry.item.name}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                content: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final preset in kQuickKitchenNotesAr)
+                            FilterChip(
+                              label: Text(
+                                preset,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              selected: currentTokens.contains(preset),
+                              onSelected: (selected) {
+                                final next = List<String>.from(currentTokens);
+                                if (selected) {
+                                  if (!next.contains(preset)) next.add(preset);
+                                } else {
+                                  next.remove(preset);
+                                }
+                                ctrl.text = next.join('، ');
+                                ctrl.selection = TextSelection.collapsed(
+                                  offset: ctrl.text.length,
+                                );
+                                setDlgState(() {});
+                              },
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        key: const ValueKey('pos_kitchen_note_input'),
+                        controller: ctrl,
+                        maxLines: 2,
+                        decoration: const InputDecoration(
+                          labelText: 'ملاحظة خاصة للمطبخ أو الباريستا',
+                          hintText: 'مثال: بدون ثوم، تسوية جيدة...',
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (_) => setDlgState(() {}),
+                      ),
+                    ],
+                  ),
+                ),
+                actions: [
+                  if (ctrl.text.trim().isNotEmpty)
+                    TextButton(
+                      onPressed: () => Navigator.of(dlgCtx).pop(''),
+                      child: const Text('مسح'),
+                    ),
+                  TextButton(
+                    onPressed: () => Navigator.of(dlgCtx).pop(),
+                    child: const Text('إلغاء'),
+                  ),
+                  FilledButton(
+                    key: const ValueKey('pos_kitchen_note_save_btn'),
+                    onPressed: () => Navigator.of(dlgCtx).pop(ctrl.text),
+                    child: const Text('حفظ'),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
+      if (result == null || !mounted) return;
+      _cartCtl.setEntryNote(index, result);
+      Sfx.click();
+      setState(() {});
+      onUpdated?.call();
+    } finally {
+      ctrl.dispose();
+    }
+  }
+
+  Future<void> _loadPosErpSelectors() async {
+    try {
+      final repo = ref.read(repoProvider);
+      final whs = await repo.warehouses();
+      final cbs = await repo.cashboxes();
+      final defWhId = await repo.defaultWarehouseId();
+      if (!mounted) return;
+      setState(() {
+        _warehouses = whs;
+        _cashboxes = cbs;
+        _selectedWarehouseId ??= whs.any((w) => w.id == defWhId)
+            ? defWhId
+            : (whs.isNotEmpty ? whs.first.id : null);
+      });
+    } catch (_) {}
   }
 
   /// محدد طرق الدفع المدمج مع قنوات «الدفع الإلكتروني» الخمس المعتمدة.
@@ -2194,6 +2572,112 @@ class _PosScreenState extends ConsumerState<PosScreen>
             ),
           ),
         ],
+        if (_warehouses.length > 1 ||
+            (_cashboxes.length > 1 && current != _PosPayment.credit)) ...[
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              if (_warehouses.length > 1)
+                Expanded(
+                  child: DropdownButtonFormField<int?>(
+                    key: ValueKey(
+                        'pos_wh_${_selectedWarehouseId ?? 0}_${_warehouses.length}'),
+                    initialValue:
+                        _warehouses.any((w) => w.id == _selectedWarehouseId)
+                            ? _selectedWarehouseId
+                            : null,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'المخزن',
+                      isDense: true,
+                      contentPadding:
+                          EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    ),
+                    items: [
+                      for (final w in _warehouses)
+                        DropdownMenuItem<int?>(
+                          value: w.id,
+                          child: Text(
+                            w.isDefault ? '${w.name} (رئيسي)' : w.name,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      setState(() => _selectedWarehouseId = v);
+                      if (!_canSellUnrestricted && _draft.isNotEmpty) {
+                        final overNames = <String>[];
+                        for (final e in _draft.allEntries) {
+                          final avail = _availableQtyForItem(e.item);
+                          if (e.item.id != null &&
+                              _draft.baseQuantityForItem(e.item.id!) >
+                                  avail + 1e-6) {
+                            overNames.add(e.item.name);
+                          }
+                        }
+                        if (overNames.isNotEmpty) {
+                          showSnack(
+                            context,
+                            '⚠️ كمية السلة تتجاوز رصيد المخزن المحدد للأصناف: ${overNames.join('، ')}',
+                            error: true,
+                          );
+                        }
+                      }
+                      onChanged?.call();
+                    },
+                  ),
+                ),
+              if (_warehouses.length > 1 &&
+                  _cashboxes.length > 1 &&
+                  current != _PosPayment.credit)
+                const SizedBox(width: 6),
+              if (_cashboxes.length > 1 && current != _PosPayment.credit)
+                Expanded(
+                  child: DropdownButtonFormField<int?>(
+                    key: ValueKey(
+                        'pos_cb_${_selectedCashboxId ?? 0}_${_cashboxes.length}_${current.code}'),
+                    initialValue:
+                        _cashboxes.any((c) => c.id == _selectedCashboxId)
+                            ? _selectedCashboxId
+                            : null,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'الصندوق / الحساب',
+                      isDense: true,
+                      contentPadding:
+                          EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    ),
+                    items: [
+                      DropdownMenuItem<int?>(
+                        value: null,
+                        child: Text(
+                          current == _PosPayment.electronic
+                              ? 'تلقائي (قناة الدفع)'
+                              : 'تلقائي (الدرج الافتراضي)',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                      for (final c in _cashboxes)
+                        DropdownMenuItem<int?>(
+                          value: c.id,
+                          child: Text(
+                            '${c.name} (${c.currency})',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      setState(() => _selectedCashboxId = v);
+                      onChanged?.call();
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -2308,7 +2792,12 @@ class _PosScreenState extends ConsumerState<PosScreen>
         ref.watch(itemCategoryTreeProvider).valueOrNull ?? const <ItemCategory>[];
     final currencies =
         ref.watch(currenciesProvider).valueOrNull ?? kDefaultCurrencies;
-    final cur = currencies.first;
+    final cur = _resolveDefaultCurrency(currencies);
+    _syncCurrencyDecimals(cur);
+    final allWhStocks = _warehouses.length > 1
+        ? ref.watch(warehouseStocksProvider(null)).valueOrNull
+        : null;
+    final stockByItemId = _buildStockByItemId(allItems, allWhStocks);
     final isRestaurant = ref.watch(isRestaurantActivityProvider);
     final isDesktop = isDesktopLayout(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -2752,9 +3241,14 @@ class _PosScreenState extends ConsumerState<PosScreen>
                         child: PosItemsGrid(
                           items: filteredItems,
                           symbol: cur.symbol,
+                          stockByItemId: stockByItemId,
                           quantityInCart: (it) => _cart[it.id]?.quantity ?? 0,
-                          canAdd: (it) =>
-                              it.quantity > 0 || _canSellUnrestricted,
+                          canAdd: (it) {
+                            final q = it.id != null && stockByItemId != null
+                                ? (stockByItemId[it.id!] ?? 0.0)
+                                : it.quantity;
+                            return q > 0 || _canSellUnrestricted;
+                          },
                           onAdd: (it) => _addItem(it),
                           canLongPress: PosItemTile.hasDisplayableImage,
                           onLongPress: (it) {
@@ -2888,6 +3382,20 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                   fontSize: 13.5,
                                 ),
                               ),
+                              if (isRestaurant && e.note.trim().isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: Text(
+                                    'ملاحظة: ${e.note.trim()}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.primaryOf(context),
+                                    ),
+                                  ),
+                                ),
                               const SizedBox(height: 2),
                               InkWell(
                                 onTap: () async {
@@ -2912,6 +3420,23 @@ class _PosScreenState extends ConsumerState<PosScreen>
                             ],
                           ),
                         ),
+                        if (isRestaurant)
+                          IconButton(
+                            key: ValueKey('pos_mobile_line_note_btn_$i'),
+                            tooltip: 'ملاحظة المطبخ',
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                                minWidth: 28, minHeight: 28),
+                            icon: Icon(
+                              Icons.edit_note_rounded,
+                              size: 19,
+                              color: e.note.trim().isNotEmpty
+                                  ? AppColors.primaryOf(context)
+                                  : AppColors.text2Of(context),
+                            ),
+                            onPressed: () => _editCartLineNote(i, e),
+                          ),
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           padding: EdgeInsets.zero,
@@ -2983,6 +3508,10 @@ class _PosScreenState extends ConsumerState<PosScreen>
                   children: [
                     if (isRestaurant) ...[
                       _buildOrderTypeSelector(compact: true),
+                      if (_draft.orderType == 'delivery') ...[
+                        const SizedBox(height: 6),
+                        _buildDeliveryMetaRow(compact: true),
+                      ],
                       const SizedBox(height: 6),
                     ],
                     _buildCompactPaymentSelector(compact: true),
@@ -3257,6 +3786,21 @@ class _PosScreenState extends ConsumerState<PosScreen>
                   },
                 ),
 
+                if (isRestaurant)
+                  IconButton(
+                    key: const ValueKey('pos_shift_close_btn'),
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 34, minHeight: 34),
+                    tooltip: 'إقفال اليومية السريع',
+                    icon: Icon(Icons.event_available_rounded,
+                        color: onPrimary, size: 21),
+                    onPressed: () {
+                      Sfx.tap();
+                      showRestaurantShiftCloseSheet(context);
+                    },
+                  ),
                 // 5) أقصى اليسار: قائمة الثلاث نقاط (⋮) بخيارات ثانوية غير مكررة
                 Consumer(
                   builder: (ctx, rref, _) {
@@ -3324,7 +3868,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
                             effectiveRole == UserRole.agent);
                     final allowTrash = canPerm('delete_tx');
                     final allowActivity = isAdmin;
-                    final allowSettings = isAdmin;
+                    const allowSettings = true;
                     final hasSystemMenu = allowGroup ||
                         allowBackup ||
                         allowTrash ||
@@ -4181,7 +4725,8 @@ class _PosScreenState extends ConsumerState<PosScreen>
   Widget _buildCartBottomBar() {
     final currencies =
         ref.watch(currenciesProvider).valueOrNull ?? kDefaultCurrencies;
-    final cur = currencies.first;
+    final cur = _resolveDefaultCurrency(currencies);
+    _syncCurrencyDecimals(cur);
     final dark = Theme.of(context).brightness == Brightness.dark;
 
     return Container(
@@ -4380,7 +4925,8 @@ class _PosScreenState extends ConsumerState<PosScreen>
                   final currencies =
                       ref.watch(currenciesProvider).valueOrNull ??
                           kDefaultCurrencies;
-                  final cur = currencies.first;
+                  final cur = _resolveDefaultCurrency(currencies);
+                  _syncCurrencyDecimals(cur);
                   final customers = accounts
                       .where(
                         (a) =>
@@ -4414,10 +4960,13 @@ class _PosScreenState extends ConsumerState<PosScreen>
                           : 0.0);
                   final remainingNow =
                       (_netTotal - paidNow).clamp(0.0, double.infinity);
+                  final minStep = cur.decimal <= 0
+                      ? 1.0
+                      : (1.0 / math.pow(10, cur.decimal));
                   final partialInvalid = _payment == _PosPayment.partial &&
-                      (_netTotal <= Fmt.moneyEpsilon ||
-                          paidNow < Fmt.moneyEpsilon ||
-                          paidNow > (_netTotal - Fmt.moneyEpsilon) ||
+                      (_netTotal <= minStep ||
+                          paidNow < minStep ||
+                          paidNow > (_netTotal - minStep) ||
                           paidNow >= _netTotal);
 
                   final heldCount = ref.watch(heldInvoicesProvider).length;
@@ -4541,6 +5090,21 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                                         fontWeight: FontWeight.w600,
                                                       ),
                                                     ),
+                                                    if (_isRestaurantActivity &&
+                                                        entry.note.trim().isNotEmpty)
+                                                      Padding(
+                                                        padding: const EdgeInsets.only(top: 1),
+                                                        child: Text(
+                                                          'ملاحظة: ${entry.note.trim()}',
+                                                          maxLines: 2,
+                                                          overflow: TextOverflow.ellipsis,
+                                                          style: TextStyle(
+                                                            fontSize: 11.5,
+                                                            fontWeight: FontWeight.w700,
+                                                            color: AppColors.primaryOf(context),
+                                                          ),
+                                                        ),
+                                                      ),
                                                     if (_isRestaurantActivity)
                                                       Text(
                                                         'الكمية الحالية: ${Fmt.money(entry.quantity)}',
@@ -4591,6 +5155,28 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                                 ),
                                               ),
                                             ),
+                                            if (_isRestaurantActivity)
+                                              IconButton(
+                                                tooltip: 'ملاحظة المطبخ',
+                                                visualDensity: VisualDensity.compact,
+                                                padding: EdgeInsets.zero,
+                                                constraints: const BoxConstraints(
+                                                  minWidth: 28,
+                                                  minHeight: 28,
+                                                ),
+                                                icon: Icon(
+                                                  Icons.edit_note_rounded,
+                                                  size: 19,
+                                                  color: entry.note.trim().isNotEmpty
+                                                      ? AppColors.primaryOf(context)
+                                                      : AppColors.text2Of(context),
+                                                ),
+                                                onPressed: () => _editCartLineNote(
+                                                  i,
+                                                  entry,
+                                                  onUpdated: () => setSheetState(() {}),
+                                                ),
+                                              ),
                                             Row(
                                               mainAxisSize: MainAxisSize.min,
                                               children: [
@@ -4638,14 +5224,18 @@ class _PosScreenState extends ConsumerState<PosScreen>
                                                     size: 20,
                                                   ),
                                                   onPressed: () {
+                                                    final availQty =
+                                                        _availableQtyForItem(
+                                                            entry.item);
                                                     final ok = _cartCtl.setEntryQuantity(
                                                         i, entry.quantity + 1,
-                                                        allowNegative: _canSellUnrestricted);
+                                                        allowNegative: _canSellUnrestricted,
+                                                        availableQuantity: availQty);
                                                     if (!ok) {
                                                       Sfx.reject();
                                                       showSnack(
                                                         context,
-                                                        'الكمية المتاحة: ${Fmt.qty(entry.item.quantity)} ${entry.item.unit} فقط',
+                                                        'الكمية المتاحة: ${Fmt.qty(availQty)} ${entry.item.unit} فقط',
                                                         error: true,
                                                       );
                                                       return;
@@ -4682,6 +5272,10 @@ class _PosScreenState extends ConsumerState<PosScreen>
                       _buildOrderTypeSelector(
                         onChanged: () => setSheetState(() {}),
                       ),
+                      if (_draft.orderType == 'delivery') ...[
+                        const SizedBox(height: 8),
+                        _buildDeliveryMetaRow(),
+                      ],
                       const SizedBox(height: 10),
                     ],
                     // طريقة الدفع أولاً — تحدد هل نحتاج حساب عميل أو قناة دفع إلكتروني.
@@ -4997,17 +5591,19 @@ class _PosScreenState extends ConsumerState<PosScreen>
                         validator: (val) {
                           final raw = ThousandsFormatter.strip(val ?? '').trim();
                           final p = Fmt.parseAmount(raw);
+                          final minLabel = Fmt.money(minStep, cur.decimal);
+                          final maxVal = (_netTotal - minStep).clamp(minStep, double.infinity);
                           if (p == null || !p.isFinite) {
-                            return 'أدخل المبلغ المدفوع مقدماً (من 0.01 إلى ${Fmt.money((_netTotal - 0.01).clamp(0.01, double.infinity), 2)})';
+                            return 'أدخل المبلغ المدفوع مقدماً (من $minLabel إلى ${Fmt.money(maxVal, cur.decimal)})';
                           }
                           if (p < 0) {
                             return 'لا يُسمح بإدخال مبلغ مدفوع بالسالب';
                           }
-                          if (p < Fmt.moneyEpsilon) {
-                            return 'المبلغ المدفوع يجب أن يكون 0.01 على الأقل (أو اختر آجل كامل)';
+                          if (p < minStep) {
+                            return 'المبلغ المدفوع يجب أن يكون $minLabel على الأقل (أو اختر آجل كامل)';
                           }
-                          if (p > (_netTotal - Fmt.moneyEpsilon) || p >= _netTotal) {
-                            return 'المبلغ المدفوع يجب أن يكون أقل من الصافي (${Fmt.money((_netTotal - Fmt.moneyEpsilon).clamp(Fmt.moneyEpsilon, double.infinity), 2)}) — أو اختر نقداً';
+                          if (p > (_netTotal - minStep) || p >= _netTotal) {
+                            return 'المبلغ المدفوع يجب أن يكون أقل من الصافي (${Fmt.money(maxVal, cur.decimal)}) — أو اختر نقداً';
                           }
                           return null;
                         },
@@ -5176,6 +5772,29 @@ class _PosScreenState extends ConsumerState<PosScreen>
                       ],
                     ),
                   ],
+                  if (_effectiveDeliveryFee > 0) ...[
+                    const SizedBox(height: 2),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'شامل رسوم توصيل:',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: AppColors.text2Of(context),
+                          ),
+                        ),
+                        Text(
+                          '${Fmt.money(_effectiveDeliveryFee, cur.decimal)} ${cur.symbol}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.text2Of(context),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                   const Divider(height: 8),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -5316,15 +5935,37 @@ class _PosScreenState extends ConsumerState<PosScreen>
       if (acc == null || acc.creditLimit == null || acc.creditLimit! <= 0) {
         return null;
       }
+      final curs = await repo.currencies();
+      final posCur = _resolveDefaultCurrency(curs);
+      final baseRates = <String, double>{
+        for (final c in kDefaultCurrencies)
+          c.code.trim().toUpperCase():
+              (c.rate.isFinite && c.rate > 0) ? c.rate : 1.0,
+        for (final c in curs)
+          c.code.trim().toUpperCase():
+              (c.rate.isFinite && c.rate > 0) ? c.rate : 1.0,
+      };
       final balance = await repo.balanceOf(acc);
-      // الرصيد الموجب = دين على العميل. الجزئي يضيف المتبقي فقط.
+      // الرصيد الموجب = دين على العميل. الجزئي يضيف المتبقي فقط، مع توحيد العملة.
       final debt = balance > 0 ? balance : 0.0;
-      var added = _netTotal;
+      var addedInPosCur = _netTotal;
       if (_payment == _PosPayment.partial) {
         final paid =
             Fmt.parseAmount(ThousandsFormatter.strip(_paidCtrl.text)) ?? 0.0;
-        added = (_netTotal - paid).clamp(0.0, double.infinity);
+        addedInPosCur = (_netTotal - paid).clamp(0.0, double.infinity);
       }
+      final accCurCode = acc.currency.trim().toUpperCase();
+      final posCurCode = posCur.code.trim().toUpperCase();
+      final added = (accCurCode.isNotEmpty &&
+              posCurCode.isNotEmpty &&
+              accCurCode != posCurCode)
+          ? CurrencyMath.convertWithBaseRate(
+              addedInPosCur,
+              fromCurrency: posCurCode,
+              toCurrency: accCurCode,
+              baseRates: baseRates,
+            )
+          : addedInPosCur;
       final limit = acc.creditLimit!;
       return _CreditCheck(
         limit: limit,
@@ -5343,15 +5984,80 @@ class _PosScreenState extends ConsumerState<PosScreen>
     if (_draft.isEmpty || _saving) return;
 
     final repo = ref.read(repoProvider);
-    if (_payment == _PosPayment.credit || _payment == _PosPayment.partial) {
-      if (_selectedCustomerId == null) {
-        Sfx.reject();
+    await (_posSelectorsFuture ??= _loadPosErpSelectors());
+    _selectedWarehouseId ??= await repo.defaultWarehouseId();
+    if (_discount > 0 && !_hasDiscountPermission) {
+      _cartCtl.setDiscount('');
+      _discountCtrl.clear();
+      Sfx.reject();
+      if (mounted) {
         showSnack(
           context,
-          'يجب اختيار أو تسجيل حساب عميل لتسجيل المديونية/المتبقي الآجل',
+          'ليس لديك صلاحية تطبيق خصم — أُلغي الخصم غير المصرح به',
           error: true,
           silent: true,
         );
+      }
+      return;
+    }
+
+    final currenciesList = await repo.currencies();
+    final stNow = await repo.settings();
+    // (PR-D) فرض سقف خصم الكاشير بدون رمز مشرف عند تفعيل pos.master_pin أو تحديد السقف.
+    if (_discount > 0 && !_supervisorOverride) {
+      final curUser = ref.read(currentUserProvider).valueOrNull;
+      final isManager = curUser == null ||
+          curUser.role == UserRole.admin ||
+          curUser.role == UserRole.agent;
+      final maxPct = parseMaxCashierDiscountPct(
+        stNow[kSettingPosMaxCashierDiscountPct],
+      );
+      if (!isManager &&
+          exceedsCashierDiscountCap(
+            discountPct: _draft.discountPercentOfSubtotal,
+            maxCapPct: maxPct,
+          )) {
+        final hasPin = (stNow[kSettingPosMasterPin] ?? '').trim().isNotEmpty;
+        if (hasPin && mounted) {
+          await _promptSupervisorOverride((_) {});
+        }
+        if (!_supervisorOverride) {
+          Sfx.reject();
+          if (mounted) {
+            showSnack(
+              context,
+              hasPin
+                  ? 'تجاوز الخصم السقف المسموح (${maxPct.toStringAsFixed(maxPct % 1 == 0 ? 0 : 1)}%) — يلزم رمز مشرف نقطة البيع'
+                  : 'تجاوز الخصم السقف المسموح للكاشير (${maxPct.toStringAsFixed(maxPct % 1 == 0 ? 0 : 1)}%)',
+              error: true,
+              silent: true,
+            );
+          }
+          return;
+        }
+      }
+    }
+    final defCodeNow = (stNow['defaultCurrency'] ?? 'YER').trim().toUpperCase();
+    final cur = currenciesList
+            .where((c) => c.code.trim().toUpperCase() == defCodeNow)
+            .firstOrNull ??
+        (currenciesList.isNotEmpty
+            ? currenciesList.first
+            : kDefaultCurrencies.first);
+    final minStep =
+        cur.decimal <= 0 ? 1.0 : (1.0 / math.pow(10, cur.decimal));
+
+    if (_payment == _PosPayment.credit || _payment == _PosPayment.partial) {
+      if (_selectedCustomerId == null) {
+        Sfx.reject();
+        if (mounted) {
+          showSnack(
+            context,
+            'يجب اختيار أو تسجيل حساب عميل لتسجيل المديونية/المتبقي الآجل',
+            error: true,
+            silent: true,
+          );
+        }
         return;
       }
       final acc = await repo.account(_selectedCustomerId!);
@@ -5362,6 +6068,23 @@ class _PosScreenState extends ConsumerState<PosScreen>
         showSnack(
           context,
           'يجب اختيار أو تسجيل حساب عميل لتسجيل المديونية/المتبقي الآجل',
+          error: true,
+          silent: true,
+        );
+        return;
+      }
+      // [R3-C08] منع ترحيل فاتورة آجلة أو جزئية بعملة تخالف عملة حساب العميل.
+      final accCurCode = acc.currency.trim().toUpperCase();
+      final posCurCode = cur.code.trim().toUpperCase();
+      if (accCurCode.isNotEmpty &&
+          posCurCode.isNotEmpty &&
+          accCurCode != posCurCode) {
+        Sfx.reject();
+        if (!mounted) return;
+        showSnack(
+          context,
+          'عملة نقطة البيع ($posCurCode) لا تطابق عملة حساب العميل «${acc.name}» ($accCurCode). '
+          'لا يمكن ترحيل فاتورة آجلة بعملة مختلفة.',
           error: true,
           silent: true,
         );
@@ -5400,9 +6123,9 @@ class _PosScreenState extends ConsumerState<PosScreen>
           if (!mounted) return;
           showSnack(
             context,
-            '🚨 تجاوز حد الائتمان للعميل «${acc.name}»: الحد ${Fmt.money(creditLimit)} — '
-            'الدين الحالي ${Fmt.money(debtNow)} — المتاح من الحد '
-            '${Fmt.money((creditLimit - debtNow).clamp(0.0, double.infinity))}. '
+            '🚨 تجاوز حد الائتمان للعميل «${acc.name}»: الحد ${Fmt.money(creditLimit, cur.decimal)} — '
+            'الدين الحالي ${Fmt.money(debtNow, cur.decimal)} — المتاح من الحد '
+            '${Fmt.money((creditLimit - debtNow).clamp(0.0, double.infinity), cur.decimal)}. '
             'عدّل حد الائتمان أو اختر الدفع النقدي.',
             error: true,
             silent: true,
@@ -5424,18 +6147,18 @@ class _PosScreenState extends ConsumerState<PosScreen>
           );
           return;
         }
-        if (paidRaw < Fmt.moneyEpsilon) {
+        if (paidRaw < minStep) {
           Sfx.reject();
           if (!mounted) return;
           showSnack(
             context,
-            'في الدفع الجزئي يجب أن يكون المبلغ المدفوع 0.01 على الأقل (أو اختر البيع الآجل الكامل)',
+            'في الدفع الجزئي يجب أن يكون المبلغ المدفوع ${Fmt.money(minStep, cur.decimal)} على الأقل (أو اختر البيع الآجل الكامل)',
             error: true,
             silent: true,
           );
           return;
         }
-        if (paidRaw > (_netTotal - Fmt.moneyEpsilon) || paidRaw >= _netTotal) {
+        if (paidRaw > (_netTotal - minStep) || paidRaw >= _netTotal) {
           Sfx.reject();
           if (!mounted) return;
           showSnack(
@@ -5449,19 +6172,26 @@ class _PosScreenState extends ConsumerState<PosScreen>
       }
     }
 
+    if (!mounted) return;
     setState(() => _saving = true);
 
+    ({int number, String dateKey})? allocatedDailyOrder;
+    var txSaved = false;
     try {
-      final currencies = await repo.currencies();
-      final cur = currencies.first;
       // رقم فاتورة تسلسلي رقمي بحت (بدون أحرف)
       final refNum = await repo.nextTxNumber();
 
-      // 1. تجهيز أسطر الفاتورة
+      // 1. تجهيز أسطر الفاتورة (تُلحق ملاحظات المطبخ داخل اسم السطر في المطاعم فقط)
+      allocatedDailyOrder = _isRestaurantActivity
+          ? await repo.nextDailyRestaurantOrderNumber(now: DateTime.now())
+          : null;
+      final int? dailyOrderNo = allocatedDailyOrder?.number;
       final lines = _draft.allEntries.map((e) {
         return InvoiceLine(
           itemId: e.item.id,
-          name: e.item.name,
+          name: _isRestaurantActivity
+              ? formatItemKitchenNote(e.item.name, e.note)
+              : e.item.name,
           unit: e.resolvedUnitName,
           unitFactor: e.effectiveUnitFactor,
           quantity: e.quantity,
@@ -5479,7 +6209,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
       final int? creatorId = user?.id;
       final cashierName = user?.name.trim().isNotEmpty == true ? user!.name : 'الكاشير';
       final discountNote = _discount > 0
-          ? '\nالخصم: ${Fmt.money(_discount)} ${cur.symbol}'
+          ? '\nالخصم: ${Fmt.money(_discount, cur.decimal)} ${cur.symbol}'
           : '';
       final supNote = _supervisorOverride
           ? '\n[تم اعتماد الخصم بواسطة المشرف]'
@@ -5491,6 +6221,26 @@ class _PosScreenState extends ConsumerState<PosScreen>
       final orderTypeLine = _isRestaurantActivity
           ? 'نوع الطلب: ${_draft.orderTypeLabel}\n'
           : '';
+      final double effectiveDeliveryFee = _effectiveDeliveryFee;
+      final double? parsedDeliveryFee =
+          _isRestaurantActivity && effectiveDeliveryFee > 0
+              ? effectiveDeliveryFee
+              : null;
+      final String deliveryInfoText = _isRestaurantActivity &&
+              _draft.orderType == 'delivery'
+          ? _deliveryInfoCtrl.text.trim()
+          : '';
+      String buildTxNotes(String rawNotes) {
+        if (!_isRestaurantActivity) return rawNotes;
+        return appendRestaurantOrderMeta(
+          rawNotes,
+          dailyOrderNo: dailyOrderNo,
+          orderTypeCode: _draft.orderType,
+          deliveryFee: parsedDeliveryFee,
+          deliveryInfo: deliveryInfoText,
+        );
+      }
+      final zeroStr = Fmt.money(0, cur.decimal);
 
       if (_payment == _PosPayment.cash) {
         // مبيعات نقدية: إيراد بصفر أثر على مديونية العميل (فاتورة نقدية مدفوعة)
@@ -5506,10 +6256,13 @@ class _PosScreenState extends ConsumerState<PosScreen>
           date: now,
           description: 'فاتورة نقدية مدفوعة رقم #$refNum',
           reference: refNum,
-          notes:
-              '$orderTypeLineاسم العميل: $cashCustomerName\nطريقة الدفع: مدفوع نقداً\nالمبلغ المدفوع: ${Fmt.money(_netTotal)} ${cur.symbol}\nالمتبقي: 0.00 ${cur.symbol}$discountNote$supNote',
+          notes: buildTxNotes(
+              '$orderTypeLineاسم العميل: $cashCustomerName\nطريقة الدفع: مدفوع نقداً\nالمبلغ المدفوع: ${Fmt.money(_netTotal, cur.decimal)} ${cur.symbol}\nالمتبقي: $zeroStr ${cur.symbol}$discountNote$supNote',
+          ),
           createdByUserId: creatorId,
           cashierName: cashierName,
+          warehouseId: _selectedWarehouseId,
+          cashboxId: _selectedCashboxId,
           createdAt: now,
           updatedAt: now,
         );
@@ -5529,10 +6282,13 @@ class _PosScreenState extends ConsumerState<PosScreen>
           date: now,
           description: 'فاتورة إلكترونية ($provider) رقم #$refNum',
           reference: refNum,
-          notes:
-              '$orderTypeLineاسم العميل: $cashCustomerName\nطريقة الدفع: الدفع الإلكتروني ($provider)\n[PAY_CHANNEL:$provider]\nالمبلغ المدفوع: ${Fmt.money(_netTotal)} ${cur.symbol}\nالمتبقي: 0.00 ${cur.symbol}$discountNote$supNote',
+          notes: buildTxNotes(
+              '$orderTypeLineاسم العميل: $cashCustomerName\nطريقة الدفع: الدفع الإلكتروني ($provider)\n[PAY_CHANNEL:$provider]\nالمبلغ المدفوع: ${Fmt.money(_netTotal, cur.decimal)} ${cur.symbol}\nالمتبقي: $zeroStr ${cur.symbol}$discountNote$supNote',
+          ),
           createdByUserId: creatorId,
           cashierName: cashierName,
+          warehouseId: _selectedWarehouseId,
+          cashboxId: _selectedCashboxId,
           createdAt: now,
           updatedAt: now,
         );
@@ -5548,10 +6304,12 @@ class _PosScreenState extends ConsumerState<PosScreen>
           date: now,
           description: 'فاتورة مبيعات آجلة',
           reference: refNum,
-          notes:
-              '$orderTypeLineطريقة الدفع: آجل (على الحساب)\nالمبلغ المدفوع: 0.00 ${cur.symbol}\nالمبلغ المتبقي: ${Fmt.money(_netTotal)} ${cur.symbol}$discountNote$supNote',
+          notes: buildTxNotes(
+              '$orderTypeLineطريقة الدفع: آجل (على الحساب)\nالمبلغ المدفوع: $zeroStr ${cur.symbol}\nالمبلغ المتبقي: ${Fmt.money(_netTotal, cur.decimal)} ${cur.symbol}$discountNote$supNote',
+          ),
           createdByUserId: creatorId,
           cashierName: cashierName,
+          warehouseId: _selectedWarehouseId,
           createdAt: now,
           updatedAt: now,
         );
@@ -5570,12 +6328,14 @@ class _PosScreenState extends ConsumerState<PosScreen>
           type: OpType.debit,
           date: now,
           description:
-              'فاتورة مبيعات جزئية (إجمالي ${Fmt.money(_netTotal)} ${cur.symbol} — مدفوع ${Fmt.money(paid)} ${cur.symbol} — متبقي ${Fmt.money(remainder)} ${cur.symbol})',
+              'فاتورة مبيعات جزئية (إجمالي ${Fmt.money(_netTotal, cur.decimal)} ${cur.symbol} — مدفوع ${Fmt.money(paid, cur.decimal)} ${cur.symbol} — متبقي ${Fmt.money(remainder, cur.decimal)} ${cur.symbol})',
           reference: refNum,
-          notes:
-              '$orderTypeLineطريقة الدفع: جزئي (مقدم + آجل)\nالمبلغ المدفوع: ${Fmt.money(paid)} ${cur.symbol}\nالمبلغ المتبقي: ${Fmt.money(remainder)} ${cur.symbol}$discountNote$supNote',
+          notes: buildTxNotes(
+              '$orderTypeLineطريقة الدفع: جزئي (مقدم + آجل)\nالمبلغ المدفوع: ${Fmt.money(paid, cur.decimal)} ${cur.symbol}\nالمبلغ المتبقي: ${Fmt.money(remainder, cur.decimal)} ${cur.symbol}$discountNote$supNote',
+          ),
           createdByUserId: creatorId,
           cashierName: cashierName,
+          warehouseId: _selectedWarehouseId,
           createdAt: now,
           updatedAt: now,
         );
@@ -5588,9 +6348,10 @@ class _PosScreenState extends ConsumerState<PosScreen>
           type: OpType.inflow,
           date: now,
           description:
-              'دفعة مقدمة من فاتورة مبيعات (المتبقي: ${Fmt.money(remainder)} ${cur.symbol})',
+              'دفعة مقدمة من فاتورة مبيعات (المتبقي: ${Fmt.money(remainder, cur.decimal)} ${cur.symbol})',
           reference: '',
           docKind: 'sale_payment',
+          cashboxId: _selectedCashboxId,
           createdByUserId: creatorId,
           cashierName: cashierName,
           createdAt: now,
@@ -5604,6 +6365,7 @@ class _PosScreenState extends ConsumerState<PosScreen>
           companionTx: payTx,
         );
       }
+      txSaved = true;
 
       // تحديث البيانات
       bump(ref);
@@ -5635,7 +6397,10 @@ class _PosScreenState extends ConsumerState<PosScreen>
         final isPartialSale = _payment == _PosPayment.partial;
         final paidAmt = isPartialSale
             ? (Fmt.parseAmount(ThousandsFormatter.strip(_paidCtrl.text)) ?? 0.0)
-            : (_payment == _PosPayment.cash ? _netTotal : 0.0);
+            : ((_payment == _PosPayment.cash ||
+                    _payment == _PosPayment.electronic)
+                ? _netTotal
+                : 0.0);
         final remAmt = (_netTotal - paidAmt).clamp(0.0, double.infinity);
         final totAmt = _netTotal;
         final sym = cur.symbol;
@@ -5677,6 +6442,20 @@ class _PosScreenState extends ConsumerState<PosScreen>
         }
       }
     } catch (e) {
+      if (!txSaved && _isRestaurantActivity && allocatedDailyOrder != null) {
+        try {
+          await repo.rollbackDailyRestaurantOrderNumber(
+            allocatedNumber: allocatedDailyOrder.number,
+            dateKey: allocatedDailyOrder.dateKey,
+          );
+        } catch (rbErr, rbSt) {
+          DiagnosticLogger.instance.recordError(
+            'pos.rollbackDailyOrderNumber',
+            rbErr,
+            stackTrace: rbSt,
+          );
+        }
+      }
       if (mounted) {
         Sfx.error();
         final msg = e is AccountCreditSuspendedException
@@ -6213,14 +6992,34 @@ class _PosHistoryTabState extends ConsumerState<_PosHistoryTab> {
                 );
               }
 
+              final totalsScope =
+                  ref.watch(totalsScopeContextProvider).valueOrNull;
+              final scopedTxs = (totalsScope == null || totalsScope.isManagerScope)
+                  ? posTxs
+                  : posTxs
+                      .where(
+                        (t) => Repo.txBelongsToTotalsScope(
+                          t,
+                          isManagerScope: false,
+                          deviceId: totalsScope.deviceId,
+                          userId: totalsScope.userId,
+                          opDeviceByTxId: totalsScope.opDeviceByTxId,
+                        ),
+                      )
+                      .toList();
+              final isDeviceScoped =
+                  totalsScope != null && !totalsScope.isManagerScope;
+
               // (دفعة الواجهات) الفواتير المعروضة قد تحمل عملات مختلفة، وكان
               // الجمع يخلطها ثم يسمّي الناتج بعملة أحدث فاتورة — رقم لا معنى له.
               // الآن: العمود الرئيسي بعملة أحدث فاتورة، وبقية العملات مفصّلة.
-              final primaryCur = posTxs.first.currency;
+              final primaryCur = (scopedTxs.isNotEmpty
+                      ? scopedTxs.first.currency
+                      : posTxs.first.currency);
               final salesByCur = <String, double>{};
               final cashByCur = <String, double>{};
               final creditByCur = <String, double>{};
-              for (final t in posTxs) {
+              for (final t in scopedTxs) {
                 salesByCur[t.currency] =
                     (salesByCur[t.currency] ?? 0) + t.amount;
                 if (t.type == OpType.revenue) {
@@ -6275,7 +7074,9 @@ class _PosHistoryTabState extends ConsumerState<_PosHistoryTab> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'إجمالي المبيعات (${posTxs.length} فاتورة)',
+                                  isDeviceScoped
+                                      ? 'مبيعات هذا الجهاز (${scopedTxs.length} فاتورة)'
+                                      : 'إجمالي المبيعات (${scopedTxs.length} فاتورة)',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w800,
@@ -6662,6 +7463,7 @@ class _SalesReturnSheetState extends ConsumerState<_SalesReturnSheet> {
   double _discountRatio = 1.0;
   double _origGrossTotal = 0.0;
   double _prevReturnedAmount = 0.0;
+  double _refundableCashCap = 0.0;
   int _curDecimals = 0;
 
   @override
@@ -6685,6 +7487,7 @@ class _SalesReturnSheetState extends ConsumerState<_SalesReturnSheet> {
       final items = await repo.transactionItems(id);
       final prevMap = await repo.returnedQuantitiesForInvoice(id);
       final prevAmount = await repo.returnedAmountForInvoice(id);
+      final cashCap = await repo.refundableCashRemainingForInvoice(id);
       final curs = await repo.currencies();
       final curDec = curs
           .firstWhere(
@@ -6703,6 +7506,12 @@ class _SalesReturnSheetState extends ConsumerState<_SalesReturnSheet> {
         _origGrossTotal = grossTotal;
         _discountRatio = ratio;
         _prevReturnedAmount = prevAmount;
+        _refundableCashCap = cashCap;
+        if (widget.tx.accountId != null &&
+            widget.tx.type != OpType.revenue &&
+            cashCap <= 1e-6) {
+          _refundCash = false;
+        }
         _curDecimals = curDec;
         _lines.clear();
         if (items.isEmpty) {
@@ -7154,25 +7963,59 @@ class _SalesReturnSheetState extends ConsumerState<_SalesReturnSheet> {
 
             const SizedBox(height: 8),
             // خيار طريقة التسوية المالية إذا كانت الفاتورة مرتبطة بحساب عميل
-            if (widget.tx.accountId != null)
+            if (widget.tx.accountId != null && widget.tx.type != OpType.revenue)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
-                child: SegmentedButton<bool>(
-                  segments: const [
-                    ButtonSegment<bool>(
-                      value: false,
-                      icon: Icon(Icons.account_balance_wallet_outlined, size: 17),
-                      label: Text('خصم من حساب العميل (له)'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SegmentedButton<bool>(
+                      segments: [
+                        const ButtonSegment<bool>(
+                          value: false,
+                          icon: Icon(Icons.account_balance_wallet_outlined, size: 17),
+                          label: Text('خصم من حساب العميل (له)'),
+                        ),
+                        ButtonSegment<bool>(
+                          value: true,
+                          enabled: _refundableCashCap > 1e-6,
+                          icon: const Icon(Icons.payments_outlined, size: 17),
+                          label: const Text('استرداد نقدي'),
+                        ),
+                      ],
+                      selected: <bool>{
+                        _refundableCashCap > 1e-6 ? _refundCash : false,
+                      },
+                      onSelectionChanged: (s) => setState(() {
+                        _refundCash =
+                            s.first && _refundableCashCap > 1e-6;
+                      }),
                     ),
-                    ButtonSegment<bool>(
-                      value: true,
-                      icon: Icon(Icons.payments_outlined, size: 17),
-                      label: Text('استرداد نقدي'),
-                    ),
+                    if (_refundableCashCap <= 1e-6)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          'فاتورة آجلة بدون دفعة نقدية — يُخصم المرتجع من حساب العميل.',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: AppColors.text2Of(context),
+                          ),
+                        ),
+                      )
+                    else if (_refundCash &&
+                        _totalReturnAmount > _refundableCashCap + 1e-6)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          'الحد الأقصى للاسترداد النقدي ${Fmt.money(_refundableCashCap, _curDecimals)} ${widget.tx.currency}، والمتبقي (${Fmt.money(_totalReturnAmount - _refundableCashCap, _curDecimals)}) سيُخصم تلقائياً من ذمة العميل.',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFD97706),
+                          ),
+                        ),
+                      ),
                   ],
-                  selected: <bool>{_refundCash},
-                  onSelectionChanged: (s) =>
-                      setState(() => _refundCash = s.first),
                 ),
               ),
 

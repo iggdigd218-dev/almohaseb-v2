@@ -20,12 +20,17 @@ import 'package:sqflite/sqflite.dart';
 
 import '../../core/database.dart';
 import '../../core/desktop_net.dart';
+import '../../core/diagnostic_logger.dart';
 import '../../core/item_conflict.dart';
 import '../../core/media_paths.dart';
+import '../../core/models.dart';
+import '../../core/rbac.dart';
 import '../repository.dart';
+import '../services/sync_orchestration_service.dart';
 import 'apply_remote.dart';
 import 'cloud_join.dart';
 import 'conflict_resolver.dart';
+import 'ledger_protocol_sync.dart';
 import 'device_id.dart';
 import 'firebase_auth_service.dart';
 import 'chat_hooks.dart';
@@ -116,7 +121,8 @@ class CloudFirebaseTransport implements SyncTransport {
       if (m is! Map) return 0;
       final exp = (m['exp'] as num?)?.toInt() ?? 0;
       return exp * 1000;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_transport.L124', e, stackTrace: st);
       return 0;
     }
   }
@@ -175,7 +181,9 @@ class CloudFirebaseTransport implements SyncTransport {
             (DateTime.tryParse(raw)?.millisecondsSinceEpoch ?? 0);
         if (parsed > best) best = parsed;
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L183', e, stackTrace: st);
+    }
     return best;
   }
 
@@ -193,7 +201,9 @@ class CloudFirebaseTransport implements SyncTransport {
       if (rows.isNotEmpty) {
         return '${rows.first['value'] ?? ''}'.trim();
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L201', e, stackTrace: st);
+    }
     return '';
   }
 
@@ -202,24 +212,36 @@ class CloudFirebaseTransport implements SyncTransport {
   /// حتى عند استدعاء `resetCursor: true` أو `forceFullSync: true`.
   Future<int> getAtomicSyncBarrier() async {
     final db = await _db;
+    final maxPlausibleMs = DateTime.now().millisecondsSinceEpoch + 86400000;
     var best = 0;
     try {
-      final rows = await db.query(
+      final scopedRows = await db.query(
         'sync_meta',
         columns: ['value'],
-        where: 'key IN (?, ?)',
-        whereArgs: [
-          'atomic_sync_barrier:$workspaceId',
-          'atomic_sync_barrier',
-        ],
+        where: 'key = ?',
+        whereArgs: ['atomic_sync_barrier:$workspaceId'],
+        limit: 1,
       );
+      final rows = scopedRows.isNotEmpty
+          ? scopedRows
+          : await db.query(
+              'sync_meta',
+              columns: ['value'],
+              where: 'key = ?',
+              whereArgs: ['atomic_sync_barrier'],
+              limit: 1,
+            );
       for (final r in rows) {
         final raw = '${r['value'] ?? ''}'.trim();
         final parsed = int.tryParse(raw) ??
             (DateTime.tryParse(raw)?.millisecondsSinceEpoch ?? 0);
-        if (parsed > best) best = parsed;
+        if (parsed > 0 && parsed <= maxPlausibleMs && parsed > best) {
+          best = parsed;
+        }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L227', e, stackTrace: st);
+    }
     return best;
   }
 
@@ -268,7 +290,9 @@ class CloudFirebaseTransport implements SyncTransport {
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L276', e, stackTrace: st);
+    }
   }
 
   /// يبني معاملات استعلام الاستئناف بالمؤشر المركب `(server_time, operation_key)`:
@@ -286,7 +310,7 @@ class CloudFirebaseTransport implements SyncTransport {
       'orderBy': jsonEncode(indexField),
       'startAt': '$startAtCursor',
       if (forRealtimeStream)
-        'limitToLast': '1'
+        'limitToLast': '5'
       else
         'limitToFirst': '$limit',
     };
@@ -320,10 +344,14 @@ class CloudFirebaseTransport implements SyncTransport {
             where: 'id = ?',
             whereArgs: [op.id],
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L328', e, stackTrace: st);
+        }
         return; // عملية تاريخية سابقة لحاجز اللقطة الذرية — يُحظر إعادة دفعها للسحابة.
       }
-    } on DatabaseException catch (_) {}
+    } on DatabaseException catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L331', e, stackTrace: st);
+    }
 
     final uri = Uri.parse(_opPath(op.id));
     // 2. التحقق من صلاحية مزامنة صور الأصناف والوسائط على السحابة (مغلقة افتراضياً false إلا بتفعيل الأدمن).
@@ -331,9 +359,33 @@ class CloudFirebaseTransport implements SyncTransport {
     final allowMediaSync =
         (await repo.getSetting('allow_cloud_media_sync')) == '1' ||
             SubscriptionGuard.lastState.features.allowCloudMediaSync;
+    final rawCloudPayload = Map<String, Object?>.from(op.payload);
+    final wsForPush = workspaceId.trim();
+    if (wsForPush.isNotEmpty && wsForPush != 'default') {
+      final pWs = '${rawCloudPayload['workspace_id'] ?? ''}'.trim();
+      if (pWs.isEmpty || pWs == 'default') {
+        rawCloudPayload['workspace_id'] = wsForPush;
+      }
+    }
+    final legWhPush = await AppDatabase.legacyMainWarehouseIds(db, wsForPush);
+    if (legWhPush.isNotEmpty) {
+      final canonWh = AppDatabase.canonicalMainWarehouseIdForWorkspace(wsForPush);
+      for (final k in const ['warehouse_id', 'from_warehouse_id', 'to_warehouse_id']) {
+        final v = rawCloudPayload[k];
+        final vi = v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+        if (vi != null && legWhPush.contains(vi)) rawCloudPayload[k] = canonWh;
+      }
+    }
+    final legCbPush = await AppDatabase.legacyMainCashboxIds(db, wsForPush);
+    if (legCbPush.isNotEmpty) {
+      final canonCb = AppDatabase.canonicalMainCashboxIdForWorkspace(wsForPush);
+      final v = rawCloudPayload['cashbox_id'];
+      final vi = v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+      if (vi != null && legCbPush.contains(vi)) rawCloudPayload['cashbox_id'] = canonCb;
+    }
     final cloudPayload = Map<String, Object?>.from(
       sanitizeOperationPayload(
-        op.payload,
+        rawCloudPayload,
         entityType: op.entityType,
         entityId: op.entityId,
         preserveChatAttachment: allowMediaSync,
@@ -365,15 +417,23 @@ class CloudFirebaseTransport implements SyncTransport {
           if (b64.isNotEmpty) {
             cloudPayload['thumb_b64'] = b64;
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L373', e, stackTrace: st);
+        }
       }
     }
-    final localSanitizedPayload = sanitizeOperationPayload(
-      op.payload,
-      entityType: op.entityType,
-      entityId: op.entityId,
-      preserveChatAttachment: false,
+    final localSanitizedPayload = Map<String, Object?>.from(
+      sanitizeOperationPayload(
+        op.payload,
+        entityType: op.entityType,
+        entityId: op.entityId,
+        preserveChatAttachment: false,
+      ),
     );
+    if (localSanitizedPayload.containsKey('thumb_b64')) {
+      localSanitizedPayload.remove('thumb_b64');
+      localSanitizedPayload['thumb_pruned'] = 1;
+    }
     final rawMap = Map<String, Object?>.from(jsonDecode(op.toJson()) as Map)
       ..['payload'] = jsonEncode(cloudPayload)
       ..['server_time'] = kServerValueTimestamp
@@ -423,7 +483,9 @@ class CloudFirebaseTransport implements SyncTransport {
           resolvedServerTime = '${st.toInt()}';
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L437', e, stackTrace: st);
+    }
 
     // 3. بمجرد استلام رد التأكيد بالنجاح، يتم تحديث السجل محلياً إلى `is_synced = 1`
     // ومنع إعادة إرساله في أي دورة مزامنة لاحقة.
@@ -439,7 +501,8 @@ class CloudFirebaseTransport implements SyncTransport {
         where: 'id = ?',
         whereArgs: [op.id],
       );
-    } on DatabaseException catch (_) {
+    } on DatabaseException catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_transport.L469', e, stackTrace: st);
       await db.update(
         'operations',
         {
@@ -484,8 +547,320 @@ class CloudFirebaseTransport implements SyncTransport {
         await http
             .put(targetTombUri, body: tombBody, headers: _authHeaders)
             .timeout(const Duration(seconds: 5));
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_firebase_transport.L498', e, stackTrace: st);
+      }
     }
+  }
+
+  /// دفع دفعي متعدد المسارات (multi-path PATCH) حتى 20 عملية في الطلب الواحد لتقليص ترويسات HTTP والكمون.
+  /// يحافظ على التوافق الخلفي للحقول (`server_time`, `server_ts`, `is_synced`, `synced`, `payload`).
+  /// عند أي خطأ غير متوقع على مستوى الدفعة، يتراجع تلقائياً إلى `push()` الفردية كي لا تعطل عملية واحدة بقية الدفعة.
+  Future<List<({SyncOperation op, Object? error})>> pushBatch(
+    List<SyncOperation> ops, {
+    int maxChunkSize = 20,
+  }) async {
+    final results = <({SyncOperation op, Object? error})>[];
+    if (ops.isEmpty) return results;
+    if (ops.length == 1) {
+      try {
+        await push(ops.first);
+        results.add((op: ops.first, error: null));
+      } catch (e) {
+        results.add((op: ops.first, error: e));
+      }
+      return results;
+    }
+
+    final db = await _db;
+    final barrierMs = await getAtomicSyncBarrier();
+    final allowMediaSync =
+        (await repo.getSetting('allow_cloud_media_sync')) == '1' ||
+            SubscriptionGuard.lastState.features.allowCloudMediaSync;
+    final token = await _idToken();
+    final auth =
+        token == null ? null : 'auth=${Uri.encodeQueryComponent(token)}';
+
+    for (var start = 0; start < ops.length; start += maxChunkSize) {
+      final chunk = ops.sublist(
+        start,
+        math.min(start + maxChunkSize, ops.length),
+      );
+      final prepared = <({
+        SyncOperation op,
+        Map<String, Object?> rawMap,
+        Map<String, Object?> localSanitizedPayload,
+      })>[];
+
+      for (final op in chunk) {
+        try {
+          final existingRows = await db.query(
+            'operations',
+            columns: ['is_synced', 'synced'],
+            where: 'id = ?',
+            whereArgs: [op.id],
+            limit: 1,
+          );
+          if (existingRows.isNotEmpty) {
+            final isSynced = (existingRows.first['is_synced'] as int?) ?? 0;
+            final synced = (existingRows.first['synced'] as int?) ?? 0;
+            if (isSynced == 1 || synced == 1) {
+              results.add((op: op, error: null));
+              continue;
+            }
+          }
+          if (barrierMs > 0 &&
+              op.serverTimeMs > 0 &&
+              op.serverTimeMs <= barrierMs) {
+            try {
+              await db.update(
+                'operations',
+                {'synced': 1, 'is_synced': 1},
+                where: 'id = ?',
+                whereArgs: [op.id],
+              );
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('cloud_firebase_transport.L568', e, stackTrace: st);
+            }
+            results.add((op: op, error: null));
+            continue;
+          }
+        } on DatabaseException catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L572', e, stackTrace: st);
+        }
+
+        final rawCloudPayload = Map<String, Object?>.from(op.payload);
+        final wsForBatch = workspaceId.trim();
+        if (wsForBatch.isNotEmpty && wsForBatch != 'default') {
+          final pWs = '${rawCloudPayload['workspace_id'] ?? ''}'.trim();
+          if (pWs.isEmpty || pWs == 'default') {
+            rawCloudPayload['workspace_id'] = wsForBatch;
+          }
+        }
+        final legWhBatch = await AppDatabase.legacyMainWarehouseIds(db, wsForBatch);
+        if (legWhBatch.isNotEmpty) {
+          final canonWh = AppDatabase.canonicalMainWarehouseIdForWorkspace(wsForBatch);
+          for (final k in const ['warehouse_id', 'from_warehouse_id', 'to_warehouse_id']) {
+            final v = rawCloudPayload[k];
+            final vi = v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+            if (vi != null && legWhBatch.contains(vi)) rawCloudPayload[k] = canonWh;
+          }
+        }
+        final legCbBatch = await AppDatabase.legacyMainCashboxIds(db, wsForBatch);
+        if (legCbBatch.isNotEmpty) {
+          final canonCb = AppDatabase.canonicalMainCashboxIdForWorkspace(wsForBatch);
+          final v = rawCloudPayload['cashbox_id'];
+          final vi = v is num ? v.toInt() : int.tryParse('${v ?? ''}');
+          if (vi != null && legCbBatch.contains(vi)) {
+            rawCloudPayload['cashbox_id'] = canonCb;
+          }
+        }
+        final cloudPayload = Map<String, Object?>.from(
+          sanitizeOperationPayload(
+            rawCloudPayload,
+            entityType: op.entityType,
+            entityId: op.entityId,
+            preserveChatAttachment: allowMediaSync,
+          ),
+        );
+        if (op.entityType == EntityKind.setting &&
+            (op.entityId == 'org.icon.b64' || op.entityId == 'org_icon_b64')) {
+          final rawLogo = '${op.payload['value'] ?? ''}'.trim();
+          if (rawLogo.isNotEmpty) {
+            final compactLogo =
+                await MediaPaths.compactOrgLogoBase64String(rawLogo);
+            if (compactLogo.isNotEmpty) {
+              cloudPayload['value'] = compactLogo;
+            }
+          }
+        }
+        if (!allowMediaSync) {
+          final tb = cloudPayload['thumb_b64'];
+          if (tb is String && tb.trim().isNotEmpty) {
+            cloudPayload.remove('thumb_b64');
+          }
+        } else if (op.entityType == EntityKind.item &&
+            op.opType != OpKind.delete_ &&
+            cloudPayload['image_cleared'] != 1 &&
+            '${cloudPayload['thumb_b64'] ?? ''}'.trim().isEmpty) {
+          final imgPath = '${op.payload['image'] ?? ''}'.trim();
+          if (imgPath.isNotEmpty) {
+            try {
+              final b64 = await MediaPaths.encodeRawItemImageBase64(imgPath);
+              if (b64.isNotEmpty) {
+                cloudPayload['thumb_b64'] = b64;
+              }
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('cloud_firebase_transport.L609', e, stackTrace: st);
+            }
+          }
+        }
+        final localSanitizedPayload = Map<String, Object?>.from(
+          sanitizeOperationPayload(
+            op.payload,
+            entityType: op.entityType,
+            entityId: op.entityId,
+            preserveChatAttachment: false,
+          ),
+        );
+        if (localSanitizedPayload.containsKey('thumb_b64')) {
+          localSanitizedPayload.remove('thumb_b64');
+          localSanitizedPayload['thumb_pruned'] = 1;
+        }
+        final rawMap = Map<String, Object?>.from(jsonDecode(op.toJson()) as Map)
+          ..['payload'] = jsonEncode(cloudPayload)
+          ..['server_time'] = kServerValueTimestamp
+          ..['server_ts'] = kServerValueTimestamp
+          ..['is_synced'] = 1
+          ..['synced'] = 1;
+        prepared.add((
+          op: op,
+          rawMap: rawMap,
+          localSanitizedPayload: localSanitizedPayload,
+        ));
+      }
+
+      if (prepared.isEmpty) continue;
+      final patchBodyMap = <String, Object?>{
+        for (final p in prepared) p.op.id: p.rawMap,
+      };
+      final body = jsonEncode(patchBodyMap);
+      final uri = Uri.parse('$_root/operations.json');
+      final targetUri = auth == null ? uri : uri.replace(query: auth);
+      final patchTimeout = Duration(seconds: body.length > 200000 ? 45 : 20);
+      var batchOk = false;
+      String? respBody;
+      try {
+        var res = await http
+            .patch(targetUri, body: body, headers: _authHeaders)
+            .timeout(patchTimeout);
+        if ((res.statusCode == 401 || res.statusCode == 403) && token != null) {
+          final fresh = await FirebaseAuthRest.forceRefreshToken();
+          if (fresh != null && fresh != token) {
+            res = await http
+                .patch(
+                  uri.replace(query: 'auth=${Uri.encodeComponent(fresh)}'),
+                  body: body,
+                  headers: _authHeaders,
+                )
+                .timeout(patchTimeout);
+          }
+        }
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          batchOk = true;
+          respBody = res.body;
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_transport.L691', e, stackTrace: st);
+        batchOk = false;
+      }
+
+      if (!batchOk) {
+        // تراجع آمن: عملية معيبة واحدة لا يجوز أن توقف بقية العمليات المحاسبية السليمة.
+        for (final p in prepared) {
+          try {
+            await push(p.op);
+            results.add((op: p.op, error: null));
+          } catch (e) {
+            results.add((op: p.op, error: e));
+          }
+        }
+        continue;
+      }
+
+      Map<String, dynamic>? decodedResp;
+      try {
+        final d = jsonDecode(respBody ?? '{}');
+        if (d is Map) decodedResp = Map<String, dynamic>.from(d);
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_firebase_transport.L688', e, stackTrace: st);
+      }
+
+      final nowMsFallback = DateTime.now().millisecondsSinceEpoch;
+      final tombPatch = <String, Object?>{};
+      for (final p in prepared) {
+        String resolvedServerTime = '$nowMsFallback';
+        final child = decodedResp?[p.op.id];
+        if (child is Map) {
+          final st = child['server_time'] ?? child['server_ts'];
+          if (st is int && st > 0) {
+            resolvedServerTime = '$st';
+          } else if (st is num && st > 0) {
+            resolvedServerTime = '${st.toInt()}';
+          }
+        }
+        try {
+          await db.update(
+            'operations',
+            {
+              'server_time': resolvedServerTime,
+              'synced': 1,
+              'is_synced': 1,
+              'payload': jsonEncode(p.localSanitizedPayload),
+            },
+            where: 'id = ?',
+            whereArgs: [p.op.id],
+          );
+        } on DatabaseException catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_transport.L741', e, stackTrace: st);
+          await db.update(
+            'operations',
+            {
+              'server_time': resolvedServerTime,
+              'synced': 1,
+              'payload': jsonEncode(p.localSanitizedPayload),
+            },
+            where: 'id = ?',
+            whereArgs: [p.op.id],
+          );
+        }
+        final resolvedSyncMs =
+            int.tryParse(resolvedServerTime) ?? nowMsFallback;
+        final resolvedSyncIso =
+            DateTime.fromMillisecondsSinceEpoch(resolvedSyncMs)
+                .toIso8601String();
+        await db.update(
+          'devices',
+          {
+            'last_sync_at': resolvedSyncIso,
+            'last_seen_at': resolvedSyncIso,
+          },
+          where: 'id = ?',
+          whereArgs: [p.op.deviceId],
+        );
+        if (p.op.entityType == EntityKind.item &&
+            p.op.opType == OpKind.delete_) {
+          tombPatch[p.op.entityId] = {
+            'id': p.op.entityId,
+            'is_deleted': 1,
+            'deleted_at': p.op.deviceTime.isNotEmpty
+                ? p.op.deviceTime
+                : DateTime.now().toIso8601String(),
+            'server_time': kServerValueTimestamp,
+            'server_ts': kServerValueTimestamp,
+          };
+        }
+        results.add((op: p.op, error: null));
+      }
+
+      if (tombPatch.isNotEmpty) {
+        try {
+          final tombUri = Uri.parse('$_root/deleted_items.json');
+          final targetTombUri =
+              auth == null ? tombUri : tombUri.replace(query: auth);
+          await http
+              .patch(
+                targetTombUri,
+                body: jsonEncode(tombPatch),
+                headers: _authHeaders,
+              )
+              .timeout(const Duration(seconds: 6));
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L768', e, stackTrace: st);
+        }
+      }
+    }
+    return results;
   }
 
   // ==================== المصافحة النشطة للسجل (دفعة 53) ====================
@@ -493,15 +868,6 @@ class CloudFirebaseTransport implements SyncTransport {
   // لو حُذفت عقدته نهائياً (وليس فقط عند وسمها revoked/expelled).
 
   /// يُستدعى عند اكتشاف أن هذا الجهاز طُرد/حُذف من سجل المجموعة.
-  /// تبديل فحص المفاتيح الأجنبية (خارج المعاملات فقط — PRAGMA داخل
-  /// معاملة لا أثر له في SQLite).
-  Future<void> _setForeignKeys(bool enabled) async {
-    try {
-      await (await _db)
-          .execute('PRAGMA foreign_keys = ${enabled ? 'ON' : 'OFF'}');
-    } catch (_) {}
-  }
-
   Future<int> pull({
     ConflictResolver? resolver,
     bool forceFullSync = false,
@@ -512,8 +878,21 @@ class CloudFirebaseTransport implements SyncTransport {
     // قبل تطبيق أي عمليات مزامنة أو تحديث سجلات الأجهزة والأعضاء والأصناف.
     await AppDatabase.ensureWorkspaceRow(db, workspaceId);
     try {
+      await SyncOrchestrationService.syncWorkspaceProtocol(
+        repo,
+        db: db,
+        backendUrl: backendUrl,
+        workspaceId: workspaceId,
+        idTokenProvider: _idTokenProvider,
+      );
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L796', e, stackTrace: st);
+    }
+    try {
       await ApplyRemoteOp.healCorruptedItemCatalog(db);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L799', e, stackTrace: st);
+    }
     // استهلاك السحب بالمؤشر الزمني مع احترام حاجز المزامنة الذري الصارم:
     // إذا وُجد `atomic_sync_barrier:$workspaceId` فلا يُسمح لأي استدعاء
     // (حتى مع resetCursor: true أو forceFullSync: true) بالعودة لما قبل اللقطة.
@@ -534,9 +913,16 @@ class CloudFirebaseTransport implements SyncTransport {
     final chatOps = <SyncOperation>[];
     final roleOps = <SyncOperation>[];
     final ownershipOps = <SyncOperation>[];
+    _lastPullHadPermissionOrRoleChange = false;
+    _lastPullSovereignQuarantined = 0;
+    _lastPullQuarantineDetails = '';
+    _lastPullMissingParentQuarantined = 0;
+    _lastPullMissingParentDetails = '';
+    _lastPullAppliedWarehouseOp = false;
 
     bool hasMore = true;
     int currentCursorMs = lastCursorMs;
+    String currentCursorKey = lastCursorKey;
     int currentPageLimit = kPullPageSize;
     String indexField = 'server_time';
     try {
@@ -623,16 +1009,13 @@ class CloudFirebaseTransport implements SyncTransport {
       // حاجز عدم التكرار `idempotentQ` عبر `operations.id`، فلا تسقط أي حركة متزامنة
       // تشترك في نفس الملي ثانية على الخادم.
       final int fetchedCount = entries.length;
-      if (barrierMs > 0) {
-        entries = entries.where((e) {
-          final ms = entryMs(e.value);
-          return ms == 0 || ms > barrierMs;
-        }).toList();
-      }
-      if (currentCursorMs > 0) {
-        entries =
-            entries.where((e) => entryMs(e.value) >= currentCursorMs).toList();
-      }
+      entries = filterEntriesByExactCursor(
+        entries,
+        cursorMs: currentCursorMs,
+        cursorKey: currentCursorKey,
+        barrierMs: barrierMs,
+        entryTimeMs: entryMs,
+      );
       if (entries.isEmpty) {
         if (fetchedCount >= currentPageLimit) {
           var rawPageMaxTs = 0;
@@ -642,6 +1025,7 @@ class CloudFirebaseTransport implements SyncTransport {
           }
           if (rawPageMaxTs > currentCursorMs) {
             currentCursorMs = rawPageMaxTs;
+            currentCursorKey = '';
             currentPageLimit = kPullPageSize;
             hasMore = true;
             continue;
@@ -652,6 +1036,7 @@ class CloudFirebaseTransport implements SyncTransport {
             continue;
           } else if (rawPageMaxTs >= currentCursorMs) {
             currentCursorMs = rawPageMaxTs + 1;
+            currentCursorKey = '';
             currentPageLimit = kPullPageSize;
             hasMore = true;
             continue;
@@ -695,7 +1080,9 @@ class CloudFirebaseTransport implements SyncTransport {
             final cIso = '${devRow.first['created_at'] ?? ''}'.trim();
             deviceCreatedAtMs = DateTime.tryParse(cIso)?.millisecondsSinceEpoch ?? 0;
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L982', e, stackTrace: st);
+        }
       }
 
       int opTimeMs(SyncOperation op, [Map<dynamic, dynamic>? rawMap]) {
@@ -744,8 +1131,7 @@ class CloudFirebaseTransport implements SyncTransport {
       final preverifiedTakeoverIdentities =
           await _preverifyTakeoverIdentities(entries);
 
-      await _setForeignKeys(false);
-      try {
+      {
         const microBatchSize = 40;
         for (var i = 0; i < entries.length; i += microBatchSize) {
           final end = (i + microBatchSize < entries.length)
@@ -798,14 +1184,42 @@ class CloudFirebaseTransport implements SyncTransport {
                   prevOwnerBeforeOp = '${curOwnQ.first['id'] ?? ''}';
                 }
               }
-              final ok = await repo.applyRemoteOperation(txn, op, r,
-                  preverifiedTakeoverIdentities:
-                      preverifiedTakeoverIdentities);
-              if (ok) applied++;
+              final ok = await repo.applyRemoteOperation(
+                txn,
+                op,
+                r,
+                preverifiedTakeoverIdentities: preverifiedTakeoverIdentities,
+                onQuarantined: (reason, details) {
+                  if (reason == SyncQuarantineStore.kReasonSovereignViolation) {
+                    _lastPullSovereignQuarantined++;
+                    if (_lastPullQuarantineDetails.isEmpty) {
+                      _lastPullQuarantineDetails = details;
+                    }
+                  } else if (reason ==
+                      SyncQuarantineStore.kReasonMissingParentFk) {
+                    _lastPullMissingParentQuarantined++;
+                    if (_lastPullMissingParentDetails.isEmpty) {
+                      _lastPullMissingParentDetails = details;
+                    }
+                  }
+                },
+              );
+              if (ok) {
+                applied++;
+                if (op.entityType == EntityKind.warehouse) {
+                  _lastPullAppliedWarehouseOp = true;
+                }
+              }
               if (ok &&
                   op.entityType == EntityKind.message &&
                   op.deviceId != ourId) {
                 chatOps.add(op);
+              }
+              if (ok &&
+                  (op.entityType == EntityKind.user ||
+                      op.entityType == EntityKind.userPermission ||
+                      op.entityType == EntityKind.setting)) {
+                _lastPullHadPermissionOrRoleChange = true;
               }
               if (ok &&
                   op.entityType == EntityKind.user &&
@@ -850,7 +1264,8 @@ class CloudFirebaseTransport implements SyncTransport {
             });
             ItemConflictHooks.commitTransactionScope();
             ChatHooks.commitRemoteNoticeScope();
-          } catch (_) {
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_transport.L1176', e, stackTrace: st);
             ItemConflictHooks.discardTransactionScope();
             ChatHooks.discardRemoteNoticeScope();
             rethrow;
@@ -859,8 +1274,6 @@ class CloudFirebaseTransport implements SyncTransport {
             await Future<void>.delayed(Duration.zero);
           }
         }
-      } finally {
-        await _setForeignKeys(true);
       }
 
       if (pendingSelfRevokeOps.isNotEmpty) {
@@ -926,7 +1339,9 @@ class CloudFirebaseTransport implements SyncTransport {
           if (body.isNotEmpty) {
             ChatHooks.onChatMessage?.call(senderName, body);
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1216', e, stackTrace: st);
+        }
       }
       chatOps.clear();
 
@@ -938,16 +1353,24 @@ class CloudFirebaseTransport implements SyncTransport {
               whereArgs: [ourId],
               limit: 1);
           final myUid = own.isNotEmpty ? own.first['user_id'] : null;
-          final targetDevId = '${op.payload['expelled_device_id'] ?? op.payload['revoked_device_id'] ?? ''}'.trim();
-          final isOurUser =
+          final targetDevId =
+              '${op.payload['expelled_device_id'] ?? op.payload['revoked_device_id'] ?? ''}'
+                  .trim();
+          final payloadDevId = '${op.payload['device_id'] ?? ''}'.trim();
+          final isOurUserForRevoke =
               (myUid != null && op.entityId == '$myUid') || targetDevId == ourId;
-          if (!isOurUser) continue;
+          final isOurUserForRole =
+              (myUid != null && op.entityId == '$myUid') ||
+                  (myUid == null &&
+                      payloadDevId.isNotEmpty &&
+                      payloadDevId == ourId);
+          if (!isOurUserForRevoke && !isOurUserForRole) continue;
 
           final isRevokedOrDeleted = op.opType == OpKind.delete_ ||
               op.payload['active'] == 0 ||
               '${op.payload['deleted_at'] ?? ''}'.trim().isNotEmpty ||
               targetDevId == ourId;
-          if (isRevokedOrDeleted) {
+          if (isOurUserForRevoke && isRevokedOrDeleted) {
             final opMs = opTimeMs(op);
             final isBeforeJoin = joinedAtMs > 0
                 ? (opMs == 0 || opMs <= joinedAtMs + 10000)
@@ -1027,17 +1450,80 @@ class CloudFirebaseTransport implements SyncTransport {
             final assignedUid = devRows.isNotEmpty
                 ? (devRows.first['user_id'] as num?)?.toInt()
                 : null;
-            if (assignedUid == null || assignedUid == opUid) {
+            if ((assignedUid == null && isOurUserForRole) ||
+                assignedUid == opUid) {
+              final roleObj = UserRole.values.firstWhere(
+                (x) => x.code == roleCode,
+                orElse: () => UserRole.cashier,
+              );
+              final rawPerms = '${op.payload['permissions'] ?? ''}'.trim();
+              final permStr = rawPerms.isNotEmpty
+                  ? rawPerms
+                  : defaultPerms(roleObj)
+                      .entries
+                      .where((e) => e.value)
+                      .map((e) => e.key)
+                      .join(',');
+              final updStr = '${op.payload['updated_at'] ?? op.timestamp}'.trim();
+              final updMs = op.serverTimeMs > 0
+                  ? op.serverTimeMs
+                  : (DateTime.tryParse(updStr)?.millisecondsSinceEpoch ??
+                      DateTime.now().millisecondsSinceEpoch);
               await db.update('users', {'is_me': 0});
               await db.update('users', {
                 'is_me': 1,
                 'role': roleCode,
+                'permissions': permStr,
+                if (updStr.isNotEmpty) 'updated_at': updStr,
                 'active': 1,
               }, where: 'id = ?', whereArgs: [opUid]);
+              final uRows = await db.query(
+                'users',
+                columns: const ['email'],
+                where: 'id = ?',
+                whereArgs: [opUid],
+                limit: 1,
+              );
+              final uEmail = uRows.isNotEmpty
+                  ? '${uRows.first['email'] ?? ''}'.trim().toLowerCase()
+                  : '';
+              final effEmail = uEmail.isNotEmpty ? uEmail : 'user_$opUid@local';
+              final eff = deriveFromRolePerms(effEmail, roleCode, permStr);
+              await db.delete(
+                'user_permissions',
+                where: 'user_id = ? AND user_email != ?',
+                whereArgs: [opUid, effEmail],
+              );
+              await db.insert(
+                'user_permissions',
+                {
+                  'user_email': effEmail,
+                  'store_id': op.workspaceId,
+                  'role': eff.role,
+                  'user_id': opUid,
+                  'can_discount': (eff.canDiscount || permStr.contains('edit_tx')) ? 1 : 0,
+                  'can_delete_tx': eff.canDeleteTx ? 1 : 0,
+                  'can_view_reports': eff.canViewReports ? 1 : 0,
+                  'can_manage_items': (eff.canManageItems || permStr.contains('items') || permStr.contains('edit_tx')) ? 1 : 0,
+                  'is_active': 1,
+                  'updated_at': updMs,
+                },
+                conflictAlgorithm: ConflictAlgorithm.replace,
+              );
+              if (assignedUid == null) {
+                await db.update(
+                  'devices',
+                  {'user_id': opUid},
+                  where: 'id = ? AND user_id IS NULL',
+                  whereArgs: [ourId],
+                );
+              }
             }
           }
           // الإخطار يتم حصراً عبر SyncEngine._checkMemberPermissions لتوحيد الإشعار ومنع التكرار.
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1396', e, stackTrace: st);
+        }
       }
       roleOps.clear();
 
@@ -1074,7 +1560,9 @@ class CloudFirebaseTransport implements SyncTransport {
               'انتقلت إدارة الأجهزة إلى «$name».',
             );
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1433', e, stackTrace: st);
+        }
       }
       ownershipOps.clear();
 
@@ -1101,12 +1589,17 @@ class CloudFirebaseTransport implements SyncTransport {
       if (fetchedCount >= currentPageLimit && pageMaxTs >= currentCursorMs) {
         if (pageMaxTs > currentCursorMs) {
           currentCursorMs = pageMaxTs;
+          currentCursorKey = pageMaxKey;
           currentPageLimit = kPullPageSize;
         } else if (currentPageLimit < 10000) {
           // أكثر من حجم الصفحة بنفس المللي ثانية: نوسّع نافذة الجلب بدلاً من تخطي المللي ثانية
+          currentCursorKey = pageMaxKey.compareTo(currentCursorKey) > 0
+              ? pageMaxKey
+              : currentCursorKey;
           currentPageLimit = math.min(currentPageLimit * 2, 10000);
         } else {
           currentCursorMs = pageMaxTs + 1;
+          currentCursorKey = '';
           currentPageLimit = kPullPageSize;
         }
         hasMore = true;
@@ -1118,7 +1611,9 @@ class CloudFirebaseTransport implements SyncTransport {
         try {
           await repo.setSetting('sync.droppedOtherWs', '$droppedOtherWs');
           await repo.setSetting('sync.droppedOtherWsSample', droppedSample);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1482', e, stackTrace: st);
+        }
       }
       }
     } finally {
@@ -1146,7 +1641,9 @@ class CloudFirebaseTransport implements SyncTransport {
           where: 'id = ?',
           whereArgs: [ourId],
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1510', e, stackTrace: st);
+      }
       // تحديث خفيف (PATCH) لعقدة الجهاز في الروستر السحابي لتسجيل آخر مؤشر مزامنة
       // دون استهلاك باندويث أو طلبات قراءة إضافية.
       try {
@@ -1186,17 +1683,50 @@ class CloudFirebaseTransport implements SyncTransport {
               )
               .timeout(const Duration(seconds: 5));
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1550', e, stackTrace: st);
+      }
     }
 
     var replayedFromQuarantine = 0;
     try {
-      replayedFromQuarantine = await SyncQuarantineStore.autoReplayResolvedQuarantine(
+      final healResult =
+          await SyncQuarantineStore.healAndReplayMissingParentOps(
         repo,
         workspaceId: workspaceId,
+        ensureCanonicalWarehouse: _lastPullAppliedWarehouseOp ||
+            _lastPullMissingParentQuarantined > 0 ||
+            forceFullSync ||
+            resetCursor ||
+            lastCursorMs == 0,
       );
+      replayedFromQuarantine = healResult.healedWarehouses +
+          healResult.healedCashboxes +
+          healResult.replayedOps;
       applied += replayedFromQuarantine;
-    } catch (_) {}
+      if (replayedFromQuarantine > 0 && await repo.isWorkspaceOwner()) {
+        // إعادة فحص تكميلية سريعة بعد فك حجر مخزن/صندوق/عملية لالتقاط السلاسل التابعة.
+        final secondPass = await SyncQuarantineStore.autoReplayResolvedQuarantine(
+          repo,
+          workspaceId: workspaceId,
+        );
+        if (secondPass > 0) {
+          replayedFromQuarantine += secondPass;
+          applied += secondPass;
+        }
+      }
+      // نُطابق عداد الحجر المتبقي مع الواقع الفعلي في الجدول:
+      // إذا عولجت كل العمليات ذاتياً في نفس الجولة يصبح 0، وإلا يُعرض بوضوح في التشخيص.
+      _lastPullMissingParentQuarantined = healResult.remainingMissingParent;
+      if (healResult.remainingMissingParent > 0 &&
+          healResult.remainingDetails.isNotEmpty) {
+        _lastPullMissingParentDetails = healResult.remainingDetails;
+      } else if (healResult.remainingMissingParent == 0) {
+        _lastPullMissingParentDetails = '';
+      }
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1560', e, stackTrace: st);
+    }
 
     if (applied > 0 ||
         replayedFromQuarantine > 0 ||
@@ -1205,7 +1735,9 @@ class CloudFirebaseTransport implements SyncTransport {
         lastCursorMs == 0) {
       try {
         await ApplyRemoteOp.healCorruptedItemCatalog(db);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1569', e, stackTrace: st);
+      }
     }
 
     await repo.setSetting('lastCloudSync', DateTime.now().toLocal().toString());
@@ -1216,12 +1748,39 @@ class CloudFirebaseTransport implements SyncTransport {
 
   HttpClient? _sseClient;
   bool _listening = false;
+  bool _sseConnected = false;
+  bool _lastPullHadPermissionOrRoleChange = false;
+  int _lastPullSovereignQuarantined = 0;
+  String _lastPullQuarantineDetails = '';
+  int _lastPullMissingParentQuarantined = 0;
+  String _lastPullMissingParentDetails = '';
+  bool _lastPullAppliedWarehouseOp = false;
   int _sseRetrySeconds = 2;
+
+  /// يشير إن كانت آخر دورة pull() قد طبّقت عمليات مستخدم/صلاحيات/إعدادات أو دوراً.
+  bool get lastPullHadPermissionOrRoleChange =>
+      _lastPullHadPermissionOrRoleChange;
+
+  /// عدد العمليات السيادية التي حُجرت في آخر دورة pull() لمنع المزامنة الخضراء الكاذبة.
+  int get lastPullSovereignQuarantined => _lastPullSovereignQuarantined;
+
+  /// تفاصيل أول عملية سيادية محجورة في آخر دورة pull().
+  String get lastPullQuarantineDetails => _lastPullQuarantineDetails;
+
+  /// عدد العمليات المتبقية المعزولة بسبب غياب سجل أب (`missing_parent_fk`).
+  int get lastPullMissingParentQuarantined => _lastPullMissingParentQuarantined;
+
+  /// تفاصيل أول مرجع ناقص معلّق في الحجر الصحي.
+  String get lastPullMissingParentDetails => _lastPullMissingParentDetails;
+
+  /// يشير إن كانت آخر دورة pull() قد طبّقت عملية مخزن (`EntityKind.warehouse`).
+  bool get lastPullAppliedWarehouseOp => _lastPullAppliedWarehouseOp;
 
   /// يُستدعى عند وصول إشعار بتغيير في السحابة — يشغّل pull فوراً.
   void Function()? onCloudChanged;
 
   bool get isListening => _listening;
+  bool get isSseHealthy => _listening && _sseConnected;
 
   /// يفتح قناة SSE على مسار العمليات مع حصر الاستعلام بالمؤشر الزمني `last_synced_cursor`
   /// `.orderByChild('server_time').startAfter(last_synced_cursor)`.
@@ -1231,7 +1790,9 @@ class CloudFirebaseTransport implements SyncTransport {
     _sseRetrySeconds = 2;
     try {
       DesktopNet.trustedHost = Uri.parse(backendUrl).host;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1602', e, stackTrace: st);
+    }
     unawaited(_sseLoop());
   }
 
@@ -1239,7 +1800,9 @@ class CloudFirebaseTransport implements SyncTransport {
     _listening = false;
     try {
       _sseClient?.close(force: true);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1610', e, stackTrace: st);
+    }
     _sseClient = null;
   }
 
@@ -1271,15 +1834,19 @@ class CloudFirebaseTransport implements SyncTransport {
             continue;
           }
           result[op.id] = await lookupFirebaseIdentity(claim);
-        } catch (_) {
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_transport.L1696', e, stackTrace: st);
           result[op.id] = null;
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1646', e, stackTrace: st);
+    }
     return result;
   }
 
   Future<void> _sseLoop() async {
+    var needsReconnectPull = false;
     while (_listening) {
       try {
         final host = Uri.parse(backendUrl).host;
@@ -1317,11 +1884,26 @@ class CloudFirebaseTransport implements SyncTransport {
           req.headers.set('Cache-Control', 'no-cache');
           resp = await req.close().timeout(const Duration(seconds: 20));
         }
-        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        if (resp.statusCode == 401 || resp.statusCode == 403) {
+          await FirebaseAuthRest.forceRefreshToken();
+          needsReconnectPull = true;
           throw StateError('sse-http-${resp.statusCode}');
         }
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+          needsReconnectPull = true;
+          throw StateError('sse-http-${resp.statusCode}');
+        }
+        _sseConnected = true;
         _sseRetrySeconds = 2; // الاتصال نجح — صفّر التراجع.
         DesktopNet.clearError(); // الشبكة سليمة — امسح أي خطأ معروض.
+        if (needsReconnectPull) {
+          needsReconnectPull = false;
+          try {
+            onCloudChanged?.call();
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1705', e, stackTrace: st);
+          }
+        }
         String? eventName;
         var skippedInitial = false;
         await for (final line in resp
@@ -1342,27 +1924,37 @@ class CloudFirebaseTransport implements SyncTransport {
                 if (_ssePutHasPayload(line.substring(5).trim())) {
                   try {
                     onCloudChanged?.call();
-                  } catch (_) {}
+                  } catch (e, st) {
+                    DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1727', e, stackTrace: st);
+                  }
                 }
               } else {
                 try {
                   onCloudChanged?.call();
-                } catch (_) {}
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1732', e, stackTrace: st);
+                }
               }
             } else if (eventName == 'auth_revoked') {
+              needsReconnectPull = true;
+              await FirebaseAuthRest.forceRefreshToken();
               break; // أعد الاتصال بتوكن جديد.
             }
           }
         }
       } catch (e) {
+        needsReconnectPull = true;
         // انقطاع شبكة/خادم — سنعيد المحاولة بعد المهلة، مع تسجيل
         // الخطأ الدقيق (SocketException/HandshakeException/مهلة...)
         // ليُعرض في واجهة المزامنة بدل الفشل الصامت.
         DesktopNet.recordError(e);
       } finally {
+        _sseConnected = false;
         try {
           _sseClient?.close(force: true);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('cloud_firebase_transport.L1751', e, stackTrace: st);
+        }
         _sseClient = null;
       }
       if (!_listening) break;
@@ -1383,7 +1975,8 @@ class CloudFirebaseTransport implements SyncTransport {
         return decoded['data'] != null;
       }
       return decoded != null;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('cloud_transport.L1836', e, stackTrace: st);
       // حمولة غير قابلة للتفكيك — نتحفظ بها كتغيير محتمل.
       return true;
     }

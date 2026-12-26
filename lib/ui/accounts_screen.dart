@@ -1,10 +1,9 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/accounting.dart';
 import '../core/business_activity.dart';
+import '../core/desktop.dart';
 import '../core/format.dart';
 import '../core/l10n.dart';
 import '../core/models.dart';
@@ -13,7 +12,9 @@ import '../core/theme.dart';
 import '../data/providers.dart';
 import 'account_detail.dart';
 import 'account_form.dart';
+import 'desktop_widgets.dart';
 import 'widgets.dart';
+import 'widgets/first_visit_tip.dart';
 
 enum _BalanceFilter { all, debt, credit, settled }
 
@@ -46,6 +47,64 @@ class AccountsScreen extends ConsumerStatefulWidget {
 
 class _AccountsScreenState extends ConsumerState<AccountsScreen> {
   bool _searchExpanded = false;
+  bool _desktopGridMode = false;
+  final TextEditingController _desktopSearchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _desktopSearchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _promptAddCategoryDesktop() async {
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('إضافة تصنيف جديد للحسابات'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 32,
+          decoration: const InputDecoration(
+            labelText: 'اسم التصنيف',
+            hintText: 'مثال: كبار العملاء، موزعو الجملة…',
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('حفظ التصنيف'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    final trimmed = (name ?? '').trim();
+    if (trimmed.isEmpty) return;
+
+    final repo = ref.read(repoProvider);
+    try {
+      final added = await repo.addAccountCategory(trimmed);
+      bump(ref);
+      if (mounted) {
+        showSnack(
+          context,
+          added
+              ? 'تمت إضافة التصنيف «$trimmed»'
+              : 'التصنيف «$trimmed» موجود مسبقاً.',
+          error: !added,
+        );
+      }
+    } catch (e) {
+      if (mounted) showSnack(context, '$e', error: true);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -64,26 +123,52 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
         ref.watch(accountLatestTxDatesProvider).valueOrNull ?? const {};
     final customCategories =
         ref.watch(customAccountCategoriesProvider);
+    final isDesktop = isDesktopLayout(context);
+
+    if (isDesktop && _desktopSearchCtrl.text != filter.query) {
+      _desktopSearchCtrl.value = TextEditingValue(
+        text: filter.query,
+        selection: TextSelection.collapsed(offset: filter.query.length),
+      );
+    }
 
     return Column(
       children: [
-        _AccountsHeaderControls(
-          filter: filter,
-          currencies: curs,
-          balanceFilter: balanceFilter,
-          selectedCustomCat: selectedCustomCat,
-          customCategories: customCategories,
-          sortMode: sortMode,
-          compactView: compactView,
-          suppliersOnly: widget.suppliersOnly,
-          searchExpanded: _searchExpanded || filter.query.isNotEmpty,
-          onOpenSearch: () => setState(() => _searchExpanded = true),
-          onCloseSearch: () {
-            ref.read(accountFilterProvider.notifier).state =
-                filter.copyWith(query: '');
-            setState(() => _searchExpanded = false);
-          },
+        if (isDesktop)
+          _buildDesktopHeaderAndToolbar(
+            context,
+            filter: filter,
+            currencies: curs,
+            balanceFilter: balanceFilter,
+            selectedCustomCat: selectedCustomCat,
+            customCategories: customCategories,
+            sortMode: sortMode,
+            count: list.valueOrNull?.length,
+          )
+        else
+          _AccountsHeaderControls(
+            filter: filter,
+            currencies: curs,
+            balanceFilter: balanceFilter,
+            selectedCustomCat: selectedCustomCat,
+            customCategories: customCategories,
+            sortMode: sortMode,
+            compactView: compactView,
+            suppliersOnly: widget.suppliersOnly,
+            searchExpanded: _searchExpanded || filter.query.isNotEmpty,
+            onOpenSearch: () => setState(() => _searchExpanded = true),
+            onCloseSearch: () {
+              ref.read(accountFilterProvider.notifier).state =
+                  filter.copyWith(query: '');
+              setState(() => _searchExpanded = false);
+            },
+          ),
+        const FirstVisitTip(
+          tipId: 'accounts',
+          message: 'أضف عملاءك ومورديك لتتابع أرصدتهم بسهولة في مكان واحد.',
         ),
+        const DebitCreditFirstUseNote(),
+        if (isDesktop) const SizedBox(height: 10),
         Expanded(
           child: list.when(
             skipLoadingOnReload: true,
@@ -194,9 +279,9 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
                           ? context.tr('لا توجد حسابات بعد')
                           : context.tr('لا نتائج مطابقة')),
                   message: widget.suppliersOnly
-                      ? context.tr('أضف أول مورد أو تاجر جملة لربطه بالمشتريات')
+                      ? context.tr('ابدأ بإضافة أول مورد لتنظيم مشترياتك ومدفوعاتك بسهولة.')
                       : (noActiveFilters
-                          ? context.tr('أضف أول حساب لعميل أو مورد')
+                          ? context.tr('خطوتك الأولى بسيطة: أضف عميلاً أو مورداً لمتابعة رصيده تلقائياً.')
                           : context.tr('جرّب تغيير كلمة البحث أو التصنيف')),
                   action: FilledButton.icon(
                     onPressed: () => openAccountForm(
@@ -216,12 +301,64 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
                 );
               }
 
+              if (isDesktop) {
+                return RefreshIndicator(
+                  onRefresh: () async => bump(ref),
+                  child: ListView(
+                    padding: const EdgeInsets.only(bottom: 24),
+                    children: [
+                      _DesktopAccountsSummaryStrip(
+                        items: items,
+                        currencies: curs,
+                        hidden: hidden,
+                      ),
+                      const SizedBox(height: 12),
+                      if (_desktopGridMode)
+                        LayoutBuilder(
+                          builder: (ctx, box) {
+                            final cols = box.maxWidth >= 1060
+                                ? 3
+                                : (box.maxWidth >= 680 ? 2 : 1);
+                            return GridView.builder(
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              itemCount: items.length,
+                              gridDelegate:
+                                  SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: cols,
+                                mainAxisSpacing: 10,
+                                crossAxisSpacing: 10,
+                                mainAxisExtent: 106,
+                              ),
+                              itemBuilder: (_, i) => _AccountCard(
+                                index: i,
+                                item: items[i],
+                                currencies: curs,
+                                hidden: hidden,
+                                compact: false,
+                                txCount: txCounts[items[i].account.id] ?? 0,
+                              ),
+                            );
+                          },
+                        )
+                      else
+                        _DesktopAccountsTable(
+                          items: items,
+                          currencies: curs,
+                          hidden: hidden,
+                          txCounts: txCounts,
+                        ),
+                    ],
+                  ),
+                );
+              }
+
               return RefreshIndicator(
                 onRefresh: () async => bump(ref),
                 child: ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 90),
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 90),
                   itemCount: items.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  separatorBuilder: (_, __) => const SizedBox(height: 6),
                   itemBuilder: (_, i) => _AccountCard(
                     index: i,
                     item: items[i],
@@ -235,6 +372,551 @@ class _AccountsScreenState extends ConsumerState<AccountsScreen> {
             },
           ),
         ),
+      ],
+    );
+  }
+
+  Widget _buildDesktopHeaderAndToolbar(
+    BuildContext context, {
+    required AccountFilter filter,
+    required List<CurrencyDef> currencies,
+    required _BalanceFilter balanceFilter,
+    required String? selectedCustomCat,
+    required List<String> customCategories,
+    required _AccountSort sortMode,
+    int? count,
+  }) {
+    final primary = AppColors.primaryOf(context);
+    final fNotifier = ref.read(accountFilterProvider.notifier);
+    final bNotifier = ref.read(_balanceFilterProvider.notifier);
+    final catNotifier = ref.read(_selectedCustomCategoryProvider.notifier);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        DesktopPageHeader(
+          icon: widget.suppliersOnly
+              ? Icons.store_mall_directory_rounded
+              : Icons.groups_rounded,
+          title: widget.suppliersOnly ? 'الموردون والتجار' : 'دليل الحسابات والعملاء',
+          subtitle: widget.suppliersOnly
+              ? 'متابعة أرصدة الموردين وفواتير التوريد والسداد'
+              : 'إدارة حسابات العملاء والموردين والأرصدة وكشوف الحساب',
+          countLabel: count != null ? '$count حساب' : null,
+          actions: [
+            OutlinedButton.icon(
+              onPressed: () => _openManageAccountCategoriesDialog(context, ref),
+              icon: const Icon(Icons.folder_outlined, size: 17),
+              label: Text(context.tr('إدارة التصنيفات')),
+            ),
+            OutlinedButton.icon(
+              onPressed: _promptAddCategoryDesktop,
+              icon: const Icon(Icons.create_new_folder_outlined, size: 17),
+              label: Text(context.tr('تصنيف جديد')),
+            ),
+            FilledButton.icon(
+              onPressed: () => openAccountForm(
+                context,
+                ref,
+                presetKind: widget.suppliersOnly ? AccountKind.supplier : null,
+              ),
+              icon: const Icon(Icons.person_add_alt_1_rounded, size: 17),
+              label: Text(
+                widget.suppliersOnly
+                    ? context.tr('مورد جديد')
+                    : context.tr('حساب جديد'),
+              ),
+            ),
+          ],
+        ),
+        DesktopToolbar(
+          searchField: TextField(
+            key: const ValueKey('accounts_search_field'),
+            controller: _desktopSearchCtrl,
+            decoration: InputDecoration(
+              hintText: context.tr('بحث بالاسم أو الهاتف أو الملاحظات…'),
+              prefixIcon: const Icon(Icons.search, size: 19),
+              isDense: true,
+              suffixIcon: filter.query.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear, size: 17),
+                      onPressed: () {
+                        _desktopSearchCtrl.clear();
+                        fNotifier.state = filter.copyWith(query: '');
+                      },
+                    )
+                  : null,
+            ),
+            onChanged: (v) => fNotifier.state = filter.copyWith(query: v),
+          ),
+          filters: [
+            if (!widget.suppliersOnly)
+              DropdownButtonHideUnderline(
+                child: DropdownButton<AccountKind?>(
+                  value: selectedCustomCat == null ? filter.kind : null,
+                  isDense: true,
+                  hint: Text(context.tr('كل الأنواع'),
+                      style: const TextStyle(fontSize: 12)),
+                  items: [
+                    DropdownMenuItem<AccountKind?>(
+                      value: null,
+                      child: Text(context.tr('كل الأنواع'),
+                          style: const TextStyle(fontSize: 12)),
+                    ),
+                    for (final k in AccountKind.values)
+                      DropdownMenuItem<AccountKind?>(
+                        value: k,
+                        child: Text(context.tr(k.label),
+                            style: const TextStyle(fontSize: 12)),
+                      ),
+                  ],
+                  onChanged: (k) {
+                    catNotifier.state = null;
+                    fNotifier.state = k == null
+                        ? filter.copyWith(clearKind: true)
+                        : filter.copyWith(kind: k);
+                  },
+                ),
+              ),
+            if (customCategories.isNotEmpty)
+              DropdownButtonHideUnderline(
+                child: DropdownButton<String?>(
+                  value: selectedCustomCat,
+                  isDense: true,
+                  hint: Text(context.tr('التصنيف'),
+                      style: const TextStyle(fontSize: 12)),
+                  items: [
+                    DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text(context.tr('كل التصنيفات'),
+                          style: const TextStyle(fontSize: 12)),
+                    ),
+                    for (final c in customCategories)
+                      DropdownMenuItem<String?>(
+                        value: c,
+                        child: Text(c, style: const TextStyle(fontSize: 12)),
+                      ),
+                  ],
+                  onChanged: (c) {
+                    fNotifier.state = filter.copyWith(clearKind: true);
+                    catNotifier.state = c;
+                  },
+                ),
+              ),
+            DropdownButtonHideUnderline(
+              child: DropdownButton<_BalanceFilter>(
+                value: balanceFilter,
+                isDense: true,
+                items: [
+                  DropdownMenuItem(
+                    value: _BalanceFilter.all,
+                    child: Text(context.tr('كل الأرصدة'),
+                        style: const TextStyle(fontSize: 12)),
+                  ),
+                  DropdownMenuItem(
+                    value: _BalanceFilter.debt,
+                    child: Text(context.tr('عليه (مدين)'),
+                        style: const TextStyle(
+                            fontSize: 12, color: Color(0xFFEF4444))),
+                  ),
+                  DropdownMenuItem(
+                    value: _BalanceFilter.credit,
+                    child: Text(context.tr('له (دائن)'),
+                        style: const TextStyle(
+                            fontSize: 12, color: Color(0xFF10B981))),
+                  ),
+                  DropdownMenuItem(
+                    value: _BalanceFilter.settled,
+                    child: Text(context.tr('مسدد (صفر)'),
+                        style: const TextStyle(fontSize: 12)),
+                  ),
+                ],
+                onChanged: (v) {
+                  if (v != null) bNotifier.state = v;
+                },
+              ),
+            ),
+            if (currencies.length > 1)
+              DropdownButtonHideUnderline(
+                child: DropdownButton<String?>(
+                  value: filter.currency,
+                  isDense: true,
+                  items: [
+                    DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text(context.tr('كل العملات'),
+                          style: const TextStyle(fontSize: 12)),
+                    ),
+                    for (final c in currencies)
+                      DropdownMenuItem<String?>(
+                        value: c.code,
+                        child: Text('${c.code} (${c.symbol})',
+                            style: const TextStyle(fontSize: 12)),
+                      ),
+                  ],
+                  onChanged: (cur) {
+                    fNotifier.state = cur == null
+                        ? filter.copyWith(clearCurrency: true)
+                        : filter.copyWith(currency: cur);
+                  },
+                ),
+              ),
+            DropdownButtonHideUnderline(
+              child: DropdownButton<_AccountSort>(
+                value: sortMode,
+                isDense: true,
+                items: [
+                  for (final s in _AccountSort.values)
+                    DropdownMenuItem(
+                      value: s,
+                      child: Text(s.label, style: const TextStyle(fontSize: 12)),
+                    ),
+                ],
+                onChanged: (v) {
+                  if (v != null) {
+                    ref.read(_accountSortProvider.notifier).state = v;
+                  }
+                },
+              ),
+            ),
+          ],
+          actions: [
+            SegmentedButton<bool>(
+              showSelectedIcon: false,
+              style: ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                padding: WidgetStateProperty.all(
+                  const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                ),
+              ),
+              segments: [
+                ButtonSegment<bool>(
+                  value: false,
+                  icon: const Icon(Icons.table_rows_rounded, size: 16),
+                  label: Text(context.tr('جدول'),
+                      style: const TextStyle(fontSize: 11.5)),
+                ),
+                ButtonSegment<bool>(
+                  value: true,
+                  icon: const Icon(Icons.grid_view_rounded, size: 16),
+                  label: Text(context.tr('شبكة'),
+                      style: const TextStyle(fontSize: 11.5)),
+                ),
+              ],
+              selected: {_desktopGridMode},
+              onSelectionChanged: (s) {
+                setState(() => _desktopGridMode = s.first);
+              },
+            ),
+            if (filter.currency != null ||
+                filter.kind != null ||
+                selectedCustomCat != null ||
+                balanceFilter != _BalanceFilter.all)
+              IconButton(
+                tooltip: context.tr('إعادة ضبط الفلاتر'),
+                onPressed: () {
+                  fNotifier.state = const AccountFilter();
+                  bNotifier.state = _BalanceFilter.all;
+                  catNotifier.state = null;
+                },
+                icon: Icon(Icons.filter_alt_off_outlined,
+                    size: 18, color: primary),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _DesktopAccountsSummaryStrip extends StatelessWidget {
+  final List<AccountWithBalance> items;
+  final List<CurrencyDef> currencies;
+  final bool hidden;
+  const _DesktopAccountsSummaryStrip({
+    required this.items,
+    required this.currencies,
+    required this.hidden,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final mainCur =
+        currencies.isNotEmpty ? currencies.first : kDefaultCurrencies.first;
+    var debtTotal = 0.0;
+    var creditTotal = 0.0;
+    for (final it in items) {
+      if (it.account.currency != mainCur.code) continue;
+      final bal = Fmt.roundMoney(it.balance, mainCur.decimal);
+      if (bal > 0) debtTotal += bal;
+      if (bal < 0) creditTotal += bal.abs();
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final cards = [
+          DesktopHeroStatCard(
+            title: context.tr('إجمالي الحسابات المعروضة'),
+            value: '${items.length}',
+            caption: context.tr('حساب نشط'),
+            icon: Icons.groups_rounded,
+            color: AppColors.primaryOf(context),
+          ),
+          DesktopHeroStatCard(
+            title: '${context.tr('مجموع عليه')} (${mainCur.code})',
+            value: hidden
+                ? '••••••'
+                : '${Fmt.moneyFor(debtTotal, mainCur)} ${mainCur.symbol}',
+            caption: context.tr('مستحق لنا'),
+            icon: Icons.arrow_upward_rounded,
+            color: const Color(0xFFEF4444),
+          ),
+          DesktopHeroStatCard(
+            title: '${context.tr('مجموع له')} (${mainCur.code})',
+            value: hidden
+                ? '••••••'
+                : '${Fmt.moneyFor(creditTotal, mainCur)} ${mainCur.symbol}',
+            caption: context.tr('رصيد دائن'),
+            icon: Icons.arrow_downward_rounded,
+            color: const Color(0xFF10B981),
+          ),
+        ];
+        if (constraints.maxWidth >= 700) {
+          return Row(
+            children: [
+              Expanded(child: cards[0]),
+              const SizedBox(width: 12),
+              Expanded(child: cards[1]),
+              const SizedBox(width: 12),
+              Expanded(child: cards[2]),
+            ],
+          );
+        }
+        return Column(
+          children: [
+            cards[0],
+            const SizedBox(height: 8),
+            cards[1],
+            const SizedBox(height: 8),
+            cards[2],
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _DesktopAccountsTable extends StatelessWidget {
+  final List<AccountWithBalance> items;
+  final List<CurrencyDef> currencies;
+  final bool hidden;
+  final Map<int, int> txCounts;
+  const _DesktopAccountsTable({
+    required this.items,
+    required this.currencies,
+    required this.hidden,
+    required this.txCounts,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    const debtRed = Color(0xFFEF4444);
+    const creditGreen = Color(0xFF10B981);
+
+    return DesktopDataTable(
+      horizontalPadding: 14,
+      rowMinHeight: 48,
+      columns: const [
+        DesktopTableColumn(
+          label: '#',
+          minWidth: 38,
+          flex: 1,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'اسم الحساب',
+          minWidth: 165,
+          flex: 3,
+          alignment: AlignmentDirectional.centerStart,
+        ),
+        DesktopTableColumn(
+          label: 'النوع / التصنيف',
+          minWidth: 120,
+          flex: 2,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'الهاتف',
+          minWidth: 112,
+          flex: 2,
+          alignment: AlignmentDirectional.centerStart,
+        ),
+        DesktopTableColumn(
+          label: 'الحركات',
+          minWidth: 74,
+          flex: 1,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'الرصيد',
+          minWidth: 125,
+          flex: 2,
+          alignment: AlignmentDirectional.centerEnd,
+        ),
+        DesktopTableColumn(
+          label: 'الحالة',
+          minWidth: 86,
+          flex: 1,
+          alignment: Alignment.center,
+        ),
+        DesktopTableColumn(
+          label: 'إجراء',
+          minWidth: 92,
+          flex: 1,
+          alignment: Alignment.center,
+        ),
+      ],
+      rows: [
+        for (var i = 0; i < items.length; i++)
+          () {
+            final it = items[i];
+            final a = it.account;
+            final c = currencies.firstWhere(
+              (x) => x.code == a.currency,
+              orElse: () => kDefaultCurrencies.first,
+            );
+            final shown = Fmt.roundMoney(it.balance, c.decimal);
+            final isDebt = shown > 0;
+            final isCredit = shown < 0;
+            final statusColor = isDebt
+                ? debtRed
+                : (isCredit ? creditGreen : AppColors.text3Of(context));
+            final statusText = isDebt
+                ? context.tr('عليه')
+                : (isCredit ? context.tr('له') : context.tr('مسدد'));
+            final count = txCounts[a.id] ?? 0;
+
+            return DesktopTableRowData(
+              onTap: () {
+                Sfx.tap();
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => AccountDetailScreen(accountId: a.id!),
+                  ),
+                );
+              },
+              cells: [
+                Text(
+                  '${i + 1}',
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.text3Of(context),
+                  ),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.person_rounded,
+                      size: 17,
+                      color: AppColors.primaryOf(context),
+                    ),
+                    const SizedBox(width: 7),
+                    Flexible(
+                      child: Text(
+                        a.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textOf(context),
+                        ),
+                      ),
+                    ),
+                    if (a.isSuspended && a.kind != AccountKind.supplier) ...[
+                      const SizedBox(width: 6),
+                      const DesktopStatusBadge(
+                        label: 'موقوف',
+                        color: debtRed,
+                      ),
+                    ],
+                  ],
+                ),
+                DesktopStatusBadge(
+                  label: a.category.trim().isNotEmpty
+                      ? a.category.trim()
+                      : context.tr(a.kind.label),
+                  color: AppColors.primaryOf(context),
+                ),
+                Text(
+                  a.phone.trim().isEmpty ? '—' : a.phone.trim(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.text2Of(context),
+                  ),
+                ),
+                Text(
+                  '$count',
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.text2Of(context),
+                  ),
+                ),
+                Text(
+                  hidden
+                      ? '••••••'
+                      : (isDebt || isCredit
+                          ? '${Fmt.moneyFor(it.balance.abs(), c)} ${c.symbol}'
+                          : '0 ${c.symbol}'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: desktopTabularStyle(
+                    context,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.textOf(context),
+                  ),
+                ),
+                DesktopStatusBadge(
+                  label: statusText,
+                  color: statusColor,
+                ),
+                TextButton(
+                  onPressed: () {
+                    Sfx.tap();
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => AccountDetailScreen(accountId: a.id!),
+                      ),
+                    );
+                  },
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                  child: Text(
+                    context.tr('كشف'),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }(),
       ],
     );
   }
@@ -578,30 +1260,20 @@ class _AccountsHeaderControlsState
     if (trimmed.isEmpty) return;
 
     final repo = ref.read(repoProvider);
-    final st = await repo.settings();
-    final existing = <String>[...widget.customCategories];
-    final raw = (st['account.customCategories'] ?? '').trim();
-    if (raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is List) {
-          for (final e in decoded) {
-            final s = '$e'.trim();
-            if (s.isNotEmpty && !existing.contains(s)) existing.add(s);
-          }
-        }
-      } catch (_) {}
-    }
-    if (!existing.contains(trimmed)) {
-      existing.add(trimmed);
-    }
-    await repo.setSyncedSetting(
-      'account.customCategories',
-      jsonEncode(existing),
-    );
-    bump(ref);
-    if (mounted) {
-      showSnack(context, 'تمت إضافة التصنيف «$trimmed»');
+    try {
+      final added = await repo.addAccountCategory(trimmed);
+      bump(ref);
+      if (mounted) {
+        showSnack(
+          context,
+          added
+              ? 'تمت إضافة التصنيف «$trimmed»'
+              : 'التصنيف «$trimmed» موجود مسبقاً.',
+          error: !added,
+        );
+      }
+    } catch (e) {
+      if (mounted) showSnack(context, '$e', error: true);
     }
   }
 
@@ -641,6 +1313,8 @@ class _AccountsHeaderControlsState
                       widget.onOpenSearch();
                     case 'new_category':
                       await _promptAddCategory();
+                    case 'manage_categories':
+                      await _openManageAccountCategoriesDialog(context, ref);
                     case 'new_account':
                       await openAccountForm(
                         context,
@@ -714,6 +1388,15 @@ class _AccountsHeaderControlsState
                       contentPadding: EdgeInsets.zero,
                       leading: Icon(Icons.create_new_folder_outlined),
                       title: Text('إضافة تصنيف جديد'),
+                    ),
+                  ),
+                  const PopupMenuItem<String>(
+                    value: 'manage_categories',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.drive_file_rename_outline),
+                      title: Text('إدارة التصنيفات'),
                     ),
                   ),
                   const PopupMenuItem<String>(
@@ -988,14 +1671,14 @@ class _AccountCard extends StatelessWidget {
           },
           child: Padding(
             padding: EdgeInsets.symmetric(
-              horizontal: 14,
-              vertical: compact ? 8 : 12,
+              horizontal: 12,
+              vertical: compact ? 6.5 : 9.5,
             ),
             child: Row(
               children: [
                 Container(
-                  width: compact ? 36 : 44,
-                  height: compact ? 36 : 44,
+                  width: compact ? 32 : 38,
+                  height: compact ? 32 : 38,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: accent.withValues(alpha: isDark ? 0.22 : 0.12),
@@ -1008,10 +1691,10 @@ class _AccountCard extends StatelessWidget {
                   child: Icon(
                     Icons.person_rounded,
                     color: accent,
-                    size: compact ? 20 : 24,
+                    size: compact ? 18 : 21,
                   ),
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -1024,7 +1707,7 @@ class _AccountCard extends StatelessWidget {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: compact ? 14 : 15,
+                                fontSize: compact ? 13.5 : 14.2,
                                 fontWeight: FontWeight.w800,
                               ),
                             ),
@@ -1077,7 +1760,7 @@ class _AccountCard extends StatelessWidget {
                         ],
                       ),
                       if (!compact) ...[
-                        const SizedBox(height: 3),
+                        const SizedBox(height: 2),
                         Text(
                           [
                             if (a.phone.isNotEmpty) a.phone,
@@ -1090,7 +1773,7 @@ class _AccountCard extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 12,
+                            fontSize: 11.5,
                             color: isDark
                                 ? const Color(0xFF94A3B8)
                                 : const Color(0xFF64748B),
@@ -1100,7 +1783,7 @@ class _AccountCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -1111,7 +1794,7 @@ class _AccountCard extends StatelessWidget {
                           const Text(
                             '••••••',
                             style: TextStyle(
-                              fontSize: 15,
+                              fontSize: 14,
                               fontWeight: FontWeight.w800,
                               letterSpacing: 2,
                             ),
@@ -1122,12 +1805,12 @@ class _AccountCard extends StatelessWidget {
                                 ? '${Fmt.moneyFor(item.balance.abs(), c)} ${c.symbol}'
                                 : '0 ${c.symbol}',
                             style: TextStyle(
-                              fontSize: compact ? 14 : 15.5,
+                              fontSize: compact ? 13.5 : 14.5,
                               fontWeight: FontWeight.w900,
                               color: AppColors.textOf(context),
                             ),
                           ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 1.5),
                         Text(
                           isDebt
                               ? context.tr('عليه')
@@ -1135,7 +1818,7 @@ class _AccountCard extends StatelessWidget {
                                   ? context.tr('له')
                                   : context.tr('مسدد')),
                           style: TextStyle(
-                            fontSize: 11,
+                            fontSize: 10.5,
                             fontWeight: FontWeight.w700,
                             color: statusColor,
                           ),
@@ -1143,8 +1826,8 @@ class _AccountCard extends StatelessWidget {
                       ],
                     ),
                     if (isDebt || isCredit) ...[
-                      const SizedBox(width: 8),
-                      NatureArrowSquare(isDebit: isDebt, size: 22),
+                      const SizedBox(width: 6),
+                      NatureArrowSquare(isDebit: isDebt, size: 20),
                     ],
                   ],
                 ),
@@ -1156,3 +1839,332 @@ class _AccountCard extends StatelessWidget {
     );
   }
 }
+
+Future<void> _openManageAccountCategoriesDialog(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  final repo = ref.read(repoProvider);
+  var categories = <String>[...ref.read(customAccountCategoriesProvider)];
+  var counts = await repo.accountCategoryCounts();
+  if (!context.mounted) return;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) {
+        Future<void> reload() async {
+          bump(ref);
+          counts = await repo.accountCategoryCounts();
+          categories = <String>[...ref.read(customAccountCategoriesProvider)];
+          // fallback: refresh from settings directly if provider hasn't rebuilt yet
+          if (categories.isEmpty && counts.isNotEmpty) {
+            categories = counts.keys.toList();
+          }
+          setS(() {});
+        }
+
+        int countFor(String cat) {
+          final norm = cat.trim().toLowerCase();
+          var total = 0;
+          counts.forEach((k, v) {
+            if (k.trim().toLowerCase() == norm) total += v;
+          });
+          return total;
+        }
+
+        return AlertDialog(
+          title: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'إدارة تصنيفات الحسابات',
+                  style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w900),
+                ),
+              ),
+              TextButton.icon(
+                icon: const Icon(Icons.add, size: 17),
+                label: const Text('إضافة'),
+                onPressed: () async {
+                  final ctrl = TextEditingController();
+                  final val = await showDialog<String>(
+                    context: ctx,
+                    builder: (dCtx) => AlertDialog(
+                      title: const Text('إضافة تصنيف جديد'),
+                      content: TextField(
+                        controller: ctrl,
+                        autofocus: true,
+                        maxLength: 32,
+                        decoration:
+                            const InputDecoration(labelText: 'اسم التصنيف'),
+                        onSubmitted: (v) => Navigator.pop(dCtx, v),
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(dCtx),
+                          child: const Text('إلغاء'),
+                        ),
+                        FilledButton(
+                          onPressed: () => Navigator.pop(dCtx, ctrl.text),
+                          child: const Text('حفظ'),
+                        ),
+                      ],
+                    ),
+                  );
+                  ctrl.dispose();
+                  final trimmed = (val ?? '').trim();
+                  if (trimmed.isEmpty) return;
+                  try {
+                    final added = await repo.addAccountCategory(trimmed);
+                    if (added) {
+                      if (!categories.any(
+                        (c) => c.trim().toLowerCase() == trimmed.toLowerCase(),
+                      )) {
+                        categories = [...categories, trimmed];
+                      }
+                      await reload();
+                      if (ctx.mounted) {
+                        showSnack(ctx, 'تمت إضافة التصنيف «$trimmed»');
+                      }
+                    } else if (ctx.mounted) {
+                      showSnack(
+                        ctx,
+                        'التصنيف «$trimmed» موجود مسبقاً.',
+                        error: true,
+                      );
+                    }
+                  } catch (e) {
+                    if (ctx.mounted) showSnack(ctx, '$e', error: true);
+                  }
+                },
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 440,
+            child: categories.isEmpty
+                ? const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 20),
+                    child: Text(
+                      'لا توجد تصنيفات مخصصة بعد. استخدم زر «إضافة» لإنشاء تصنيف جديد.',
+                      textAlign: TextAlign.center,
+                    ),
+                  )
+                : SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final cat in categories) ...[
+                          ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.label_outline_rounded),
+                            title: Text(
+                              cat,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w800),
+                            ),
+                            subtitle: Text('${countFor(cat)} حساب مرتبط'),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  tooltip: 'إعادة تسمية',
+                                  icon:
+                                      const Icon(Icons.edit_outlined, size: 19),
+                                  onPressed: () async {
+                                    final ctrl =
+                                        TextEditingController(text: cat);
+                                    final nextName = await showDialog<String>(
+                                      context: ctx,
+                                      builder: (dCtx) => AlertDialog(
+                                        title: Text('إعادة تسمية «$cat»'),
+                                        content: TextField(
+                                          controller: ctrl,
+                                          autofocus: true,
+                                          maxLength: 32,
+                                          decoration: const InputDecoration(
+                                            labelText: 'الاسم الجديد',
+                                          ),
+                                          onSubmitted: (v) =>
+                                              Navigator.pop(dCtx, v),
+                                        ),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(dCtx),
+                                            child: const Text('إلغاء'),
+                                          ),
+                                          FilledButton(
+                                            onPressed: () =>
+                                                Navigator.pop(dCtx, ctrl.text),
+                                            child: const Text('تحديث'),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    ctrl.dispose();
+                                    final trimmed = (nextName ?? '').trim();
+                                    if (trimmed.isEmpty || trimmed == cat) {
+                                      return;
+                                    }
+                                    try {
+                                      final affected = await repo
+                                          .renameAccountCategory(cat, trimmed);
+                                      final selectedFilter = ref
+                                          .read(_selectedCustomCategoryProvider);
+                                      if (selectedFilter?.trim().toLowerCase() ==
+                                          cat.trim().toLowerCase()) {
+                                        ref
+                                            .read(_selectedCustomCategoryProvider
+                                                .notifier)
+                                            .state = trimmed;
+                                      }
+                                      categories = [
+                                        for (final c in categories)
+                                          c == cat ? trimmed : c,
+                                      ];
+                                      await reload();
+                                      if (ctx.mounted) {
+                                        showSnack(
+                                          ctx,
+                                          'تمت إعادة التسمية إلى «$trimmed» ($affected حساب)',
+                                        );
+                                      }
+                                    } catch (e) {
+                                      if (ctx.mounted) {
+                                        showSnack(ctx, '$e', error: true);
+                                      }
+                                    }
+                                  },
+                                ),
+                                IconButton(
+                                  tooltip: 'حذف التصنيف',
+                                  icon: Icon(
+                                    Icons.delete_outline,
+                                    size: 19,
+                                    color: AppColors.dangerOf(ctx),
+                                  ),
+                                  onPressed: () async {
+                                    final others = categories
+                                        .where((c) => c != cat)
+                                        .toList();
+                                    String? moveTarget;
+                                    final confirmed = await showDialog<bool>(
+                                      context: ctx,
+                                      builder: (dCtx) => StatefulBuilder(
+                                        builder: (dCtx, setD) => AlertDialog(
+                                          title: Text('حذف تصنيف «$cat»'),
+                                          content: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                              Text(
+                                                'عدد الحسابات المرتبطة: ${countFor(cat)}. لن يُحذف أي حساب أو قيد مالي.',
+                                                style: const TextStyle(
+                                                    fontSize: 12.5),
+                                              ),
+                                              const SizedBox(height: 12),
+                                              DropdownButtonFormField<String?>(
+                                                initialValue: moveTarget,
+                                                isExpanded: true,
+                                                decoration:
+                                                    const InputDecoration(
+                                                  labelText:
+                                                      'إجراء مع الحسابات المرتبطة',
+                                                  isDense: true,
+                                                ),
+                                                items: [
+                                                  const DropdownMenuItem<
+                                                      String?>(
+                                                    value: null,
+                                                    child: Text(
+                                                        'فك ارتباط الحسابات فقط'),
+                                                  ),
+                                                  for (final o in others)
+                                                    DropdownMenuItem<String?>(
+                                                      value: o,
+                                                      child: Text('نقل إلى: $o'),
+                                                    ),
+                                                ],
+                                                onChanged: (v) =>
+                                                    setD(() => moveTarget = v),
+                                              ),
+                                            ],
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(dCtx, false),
+                                              child: const Text('إلغاء'),
+                                            ),
+                                            FilledButton(
+                                              style: FilledButton.styleFrom(
+                                                backgroundColor:
+                                                    AppColors.dangerOf(dCtx),
+                                              ),
+                                              onPressed: () =>
+                                                  Navigator.pop(dCtx, true),
+                                              child: const Text('تأكيد الحذف'),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                    if (confirmed != true) return;
+                                    try {
+                                      final affected =
+                                          await repo.deleteAccountCategory(
+                                        cat,
+                                        moveToCategory: moveTarget,
+                                      );
+                                      final selectedFilter = ref
+                                          .read(_selectedCustomCategoryProvider);
+                                      if (selectedFilter?.trim().toLowerCase() ==
+                                          cat.trim().toLowerCase()) {
+                                        ref
+                                            .read(_selectedCustomCategoryProvider
+                                                .notifier)
+                                            .state = null;
+                                      }
+                                      categories = categories
+                                          .where((c) => c != cat)
+                                          .toList();
+                                      await reload();
+                                      if (ctx.mounted) {
+                                        showSnack(
+                                          ctx,
+                                          moveTarget == null
+                                              ? 'تم حذف التصنيف «$cat» وفك ارتباط $affected حساب'
+                                              : 'تم حذف «$cat» ونقل $affected حساب إلى «$moveTarget»',
+                                        );
+                                      }
+                                    } catch (e) {
+                                      if (ctx.mounted) {
+                                        showSnack(ctx, '$e', error: true);
+                                      }
+                                    }
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Divider(height: 1),
+                        ],
+                      ],
+                    ),
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إغلاق'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
+

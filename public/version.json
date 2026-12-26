@@ -1,0 +1,37 @@
+{
+  "version": "3.99.32+449",
+  "minSupported": "3.13.0",
+  "sha256": "",
+  "sha256Variants": {
+    "arm64": "",
+    "armv7": ""
+  },
+  "releaseUrl": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/tag/latest",
+  "download_url": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+  "downloads": {
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
+    },
+    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
+  },
+  "downloadsMirror": {
+    "android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/nexora-armv7.apk"
+    },
+    "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.32-449/NexoraSetup.exe"
+  },
+  "downloadsFallbackGithub": {
+    "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+    "androidVariants": {
+      "arm64": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/nexora-armv7.apk"
+    },
+    "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
+  },
+  "publishedAt": "2026-12-26T22:15:00Z",
+  "notes": "• دعم قراءة وفك لقطات السحابة المضغوطة (snapshot_gz/joinSnapshot_gz) في تبديل المساحة والاسترداد الكامل.\n• حماية النسخة السحابية الصامتة (backup.json) من الاستبدال بإصدارات أقدم أو بأرصدة سالبة متضخمة.\n• توحيد منطق حركات المخزون الافتتاحية وقاطع دائرة الجرد بين كافة الأجهزة ومنع عودة الأرصدة للسالب."
+}

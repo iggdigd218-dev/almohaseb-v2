@@ -576,14 +576,14 @@ void main() {
   });
 
   group('P2-3: تطابق ملفات الإصدار ونظافة AndroidManifest', () {
-    test('version.json يطابق pubspec.yaml وملف AndroidManifest خالٍ من LAN', () {
+    test('version.json و public/version.json يطابقان pubspec.yaml وملف AndroidManifest خالٍ من LAN', () {
       final pubspec = File('pubspec.yaml').readAsStringSync();
       final verMatch = RegExp(r'^version:\s*(\S+)', multiLine: true).firstMatch(pubspec);
       expect(verMatch, isNotNull);
       final pubVer = verMatch!.group(1)!;
       final expectedDir = pubVer.replaceFirst('+', '-');
 
-      for (final path in ['version.json']) {
+      for (final path in ['version.json', 'public/version.json']) {
         final jsonMap = jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
         expect(jsonMap['version'], pubVer, reason: '$path version mismatch');
         expect(
@@ -603,6 +603,15 @@ void main() {
       expect(
         manifest.contains('<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>'),
         isTrue,
+      );
+      // تعطيل Impeller على أندرويد يمنع تراكب/تمدد خطوط إطارات البطاقات والنوافذ (drawDRRect)
+      expect(
+        RegExp(
+          r'<meta-data[^>]*android:name="io\.flutter\.embedding\.android\.EnableImpeller"[^>]*android:value="false"',
+          multiLine: true,
+        ).hasMatch(manifest),
+        isTrue,
+        reason: 'يجب إبقاء EnableImpeller=false داخل AndroidManifest.xml لمنع تشوّه الإطارات على أندرويد',
       );
     });
   });

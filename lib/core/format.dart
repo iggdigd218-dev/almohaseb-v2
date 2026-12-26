@@ -2,20 +2,33 @@ import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
 import 'accounting.dart';
+import 'accounting_settings.dart' as acct_cfg;
 
 /// تنسيق الأرقام والتواريخ.
 class Fmt {
   static final _int = NumberFormat('#,##0', 'en_US');
   static final _two = NumberFormat('#,##0.00', 'en_US');
+  static final Map<int, NumberFormat> _decFormats = {
+    0: _int,
+    1: NumberFormat('#,##0.0', 'en_US'),
+    2: _two,
+    3: NumberFormat('#,##0.000', 'en_US'),
+    4: NumberFormat('#,##0.0000', 'en_US'),
+    5: NumberFormat('#,##0.00000', 'en_US'),
+    6: NumberFormat('#,##0.000000', 'en_US'),
+  };
   static final _date = DateFormat('yyyy/MM/dd', 'en_US');
   static final _dateTime = DateFormat('yyyy/MM/dd  hh:mm a', 'en_US');
   static final _clock = DateFormat('hh:mm a', 'en_US');
   static final _month = DateFormat('MMMM yyyy', 'ar');
   static final _day = DateFormat('EEEE d MMMM', 'ar');
 
-  /// مبلغ بعدد المنازل العشرية المناسب للعملة.
-  static String money(double v, [int decimals = 0]) =>
-      decimals > 0 ? _two.format(v) : _int.format(v);
+  /// مبلغ بعدد المنازل العشرية المناسب للعملة (0..6).
+  static String money(double v, [int decimals = 0]) {
+    final d = decimals < 0 ? 0 : (decimals > 6 ? 6 : decimals);
+    final fmt = _decFormats[d] ?? NumberFormat('#,##0.${'0' * d}', 'en_US');
+    return fmt.format(v.isFinite ? v : 0);
+  }
 
   static String moneyFor(double v, CurrencyDef c) => money(v, c.decimal);
 
@@ -43,6 +56,14 @@ class Fmt {
         : (decimals > 6 ? 6 : decimals);
     return double.parse(v.toStringAsFixed(d));
   }
+
+  /// تقريب مبلغ مالي وفق أسلوب التقريب المحدد (`nearest | ceil | floor`).
+  static double roundMoneyWithMode(
+    double v, [
+    int decimals = 2,
+    String roundingMode = 'nearest',
+  ]) =>
+      acct_cfg.roundMoneyWithMode(v, decimals, mode: roundingMode);
 
   /// هل المبلغان متساويان حسابيّاً (بتسامح)؟
   static bool sameMoney(double a, double b) => (a - b).abs() <= moneyEpsilon;

@@ -2,27 +2,54 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../core/accounting.dart';
+import '../core/currency_math.dart';
 import '../core/format.dart';
 import '../core/ids.dart';
 import '../core/models.dart';
 import '../core/sfx.dart';
 import 'daily_harvest_service.dart';
 import 'repository.dart';
+import 'sync/error_localization_mapper.dart';
 import 'sync/operation.dart';
 import 'sync/recorder.dart';
+import 'sync/sync_diagnostics.dart';
 
-/// إحصائيات حية لوردية عمل واحدة.
+/// إحصائيات حية لوردية عمل واحدة وتقرير الإقفال اليومي (Z-Report).
 class ShiftMetrics {
   final double salesTotal;
   final double returnsTotal;
   final double netSales;
   final int invoiceCount;
+  final double cashSales;
+  final double electronicSales;
+  final double creditSales;
+  final double cashReturns;
+  final double creditReturns;
+  final double expensesTotal;
+  final double receiptsTotal;
+  final double paymentsTotal;
+  final double transfersIn;
+  final double transfersOut;
+  final double expectedCash;
+  final Map<String, double> byCurrency;
 
   const ShiftMetrics({
     this.salesTotal = 0,
     this.returnsTotal = 0,
     this.netSales = 0,
     this.invoiceCount = 0,
+    this.cashSales = 0,
+    this.electronicSales = 0,
+    this.creditSales = 0,
+    this.cashReturns = 0,
+    this.creditReturns = 0,
+    this.expensesTotal = 0,
+    this.receiptsTotal = 0,
+    this.paymentsTotal = 0,
+    this.transfersIn = 0,
+    this.transfersOut = 0,
+    this.expectedCash = 0,
+    this.byCurrency = const {},
   });
 }
 
@@ -69,7 +96,17 @@ class ShiftService {
         opType: opType,
         payload: Map<String, Object?>.from(shiftRow),
       );
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('ShiftService._recordShiftSync error (shift=$shiftId): $e');
+      try {
+        SyncDiagnostics.instance.recordLocalizedError(
+          ErrorLocalizationMapper.map(
+            e,
+            customTitle: 'تعذّر تسجيل مزامنة الوردية',
+          ),
+        );
+      } catch (_) {}
+    }
   }
 
   static Future<(String defCode, Map<String, double> rates)> _loadCurrencyRates(
@@ -118,25 +155,37 @@ class ShiftService {
     return (defCode.toUpperCase(), rates);
   }
 
+  /// يحوّل مبلغاً من عملة العملية إلى العملة الافتراضية باستخدام `baseRate` فقط
+  /// (وليس `pairRate`).
   static double convertToDefaultCurrency({
     required double amount,
     required String txCurrency,
-    required double txRate,
+    double? txRate,
     required String defaultCurrencyCode,
     required Map<String, double> currencyRates,
   }) {
-    final txCode = txCurrency.trim().toUpperCase();
+    final fromCode = txCurrency.trim().toUpperCase();
     final defCode = defaultCurrencyCode.trim().toUpperCase();
-    if (txCode.isEmpty || txCode == defCode) return amount;
-    final rawRate = (txRate.isFinite && txRate > 0 && txRate != 1.0)
-        ? txRate
-        : (currencyRates[txCode] ?? 1.0);
-    final effectiveRate = (rawRate.isFinite && rawRate > 0) ? rawRate : 1.0;
-    final defRate = currencyRates[defCode] ?? 1.0;
-    if (defRate.isFinite && defRate > 0 && defRate != 1.0) {
-      return (amount * effectiveRate) / defRate;
+    if (fromCode.isNotEmpty && defCode.isNotEmpty && fromCode != defCode) {
+      final resolvedRate = CurrencyMath.resolveBaseRate(
+        fromCode,
+        currencyRates,
+        txBaseRate: txRate,
+      );
+      if (resolvedRate == 1.0 && amount != 0) {
+        debugPrint(
+          '[R3-H05] تحذير سعر صرف غير مضبوط: تحويل $amount من $fromCode إلى '
+          '$defCode بسعر افتراضي 1.0.',
+        );
+      }
     }
-    return amount * effectiveRate;
+    return CurrencyMath.convertWithBaseRate(
+      amount,
+      fromCurrency: txCurrency,
+      toCurrency: defaultCurrencyCode,
+      baseRates: currencyRates,
+      fromBaseRateOverride: txRate,
+    );
   }
 
   /// استعلام الوردية النشطة (`open`) الحالية للجهاز ومساحة العمل.
@@ -225,6 +274,15 @@ class ShiftService {
         where: 'id = ?',
         whereArgs: [other.id],
       );
+      // [SHF-H1] مزامنة تعليق الوردية السابقة
+      await _recordShiftSync(
+        db,
+        workspaceId: workspaceId,
+        deviceId: deviceId,
+        shiftRow: {...row, ...patch, 'id': other.id},
+        opType: OpKind.update,
+        userId: user.id ?? other.userId,
+      );
     }
 
     if (resumeParked && user.id != null) {
@@ -255,13 +313,23 @@ class ShiftService {
           where: 'id = ?',
           whereArgs: [parked.id],
         );
-        return parked.copyWith(
+        final resumed = parked.copyWith(
           status: 'open',
           userName: user.name,
           plannedEndAt: user.shiftEndTime,
           notifiedAt: nextNotifiedAt,
           updatedAt: now,
         );
+        // [SHF-H1] مزامنة استئناف الوردية المعلّقة
+        await _recordShiftSync(
+          db,
+          workspaceId: workspaceId,
+          deviceId: deviceId,
+          shiftRow: resumed.toMap()..['id'] = parked.id,
+          opType: OpKind.update,
+          userId: user.id,
+        );
+        return resumed;
       }
     }
 
@@ -284,7 +352,17 @@ class ShiftService {
       conflictAlgorithm: ConflictAlgorithm.abort,
     );
     final effectiveId = inserted > 0 ? inserted : newId;
-    return shift.copyWith(id: effectiveId);
+    final created = shift.copyWith(id: effectiveId);
+    // [SHF-H1] مزامنة إنشاء الوردية الجديدة
+    await _recordShiftSync(
+      db,
+      workspaceId: workspaceId,
+      deviceId: deviceId,
+      shiftRow: created.toMap()..['id'] = effectiveId,
+      opType: OpKind.create,
+      userId: user.id,
+    );
+    return created;
   }
 
   /// إرجاع معرف الوردية النشطة لربط المعاملات الجديدة بها ذرياً داخل معاملة DB.
@@ -309,38 +387,46 @@ class ShiftService {
     }
   }
 
-  /// حساب إحصائيات المبيعات والمرتجعات بدقة لوردية محددة مع تحويل العملات للعملة الافتراضية.
+  static bool _isElectronicPayChannel(Tx tx) {
+    final m = RegExp(r'\[PAY_CHANNEL:([^\]]+)\]').firstMatch(tx.notes);
+    if (m == null) return false;
+    final ch = (m.group(1) ?? '').trim().toLowerCase();
+    return ch.isNotEmpty && ch != 'cash' && ch != 'نقدي' && ch != 'نقد';
+  }
+
+  /// حساب إحصائيات المبيعات والمرتجعات وتفصيل Z-Report بدقة لوردية محددة
+  /// مع عزل مساحة العمل (`workspace_id`) وتحويل العملات للعملة الافتراضية.
   static Future<ShiftMetrics> computeShiftMetrics(
     DatabaseExecutor db,
     WorkShift shift, {
     DateTime? until,
     List<CurrencyDef>? currencies,
     String? defaultCurrency,
+    int? cashboxId,
   }) async {
-    final String whereClause;
-    final List<Object?> whereArgs;
+    final clauses = <String>[
+      "(deleted_at IS NULL OR deleted_at = '')",
+      "status != 'cancelled'",
+    ];
+    final whereArgs = <Object?>[];
+    final ws = shift.workspaceId.trim();
+    if (ws.isNotEmpty) {
+      clauses.add('workspace_id = ?');
+      whereArgs.add(ws);
+    }
     if (shift.id != null && shift.userId != null) {
-      whereClause =
-          "(deleted_at IS NULL OR deleted_at = '') AND status != 'cancelled' AND (shift_id = ? OR (shift_id IS NULL AND created_by_user_id = ?))";
-      whereArgs = [shift.id, shift.userId];
+      clauses.add('(shift_id = ? OR (shift_id IS NULL AND created_by_user_id = ?))');
+      whereArgs.addAll([shift.id, shift.userId]);
     } else if (shift.id != null) {
-      whereClause =
-          "(deleted_at IS NULL OR deleted_at = '') AND status != 'cancelled' AND (shift_id = ? OR shift_id IS NULL)";
-      whereArgs = [shift.id];
-    } else {
-      whereClause =
-          "(deleted_at IS NULL OR deleted_at = '') AND status != 'cancelled'";
-      whereArgs = const [];
+      clauses.add('(shift_id = ? OR shift_id IS NULL)');
+      whereArgs.add(shift.id);
     }
 
     final rows = await db.query(
       'transactions',
-      where: whereClause,
+      where: clauses.join(' AND '),
       whereArgs: whereArgs.isEmpty ? null : whereArgs,
     );
-    if (rows.isEmpty) {
-      return const ShiftMetrics();
-    }
 
     final (defCode, curRates) = await _loadCurrencyRates(
       db,
@@ -374,14 +460,25 @@ class ShiftService {
     } catch (_) {}
 
     final endBound = until ?? shift.closedAt ?? DateTime.now();
+    final openLocal =
+        shift.openedAt.isUtc ? shift.openedAt.toLocal() : shift.openedAt;
+    final endLocal = endBound.isUtc ? endBound.toLocal() : endBound;
 
     double sales = 0.0;
     double returns = 0.0;
     int invoices = 0;
+    double cashSales = 0.0;
+    double electronicSales = 0.0;
+    double creditSales = 0.0;
+    double cashReturns = 0.0;
+    double creditReturns = 0.0;
+    double expensesTotal = 0.0;
+    double receiptsTotal = 0.0;
+    double paymentsTotal = 0.0;
+    final byCurrency = <String, double>{};
 
     for (final r in rows) {
       final tx = Tx.fromMap(r);
-      if (isNonSalesDoc(tx)) continue;
 
       bool belongs = false;
       if (shift.id != null && tx.shiftId != null) {
@@ -390,17 +487,9 @@ class ShiftService {
           shift.userId != null &&
           tx.createdByUserId == shift.userId) {
         final localDt = tx.date.isUtc ? tx.date.toLocal() : tx.date;
-        final openLocal =
-            shift.openedAt.isUtc ? shift.openedAt.toLocal() : shift.openedAt;
-        final endLocal = endBound.isUtc ? endBound.toLocal() : endBound;
         belongs = !localDt.isBefore(openLocal) && !localDt.isAfter(endLocal);
       }
       if (!belongs) continue;
-
-      final isRet = isReturnSaleTx(tx);
-      final hasItems = tx.id != null && txIdsWithItems.contains(tx.id!);
-      final isSale = isSaleTx(tx, hasItems: hasItems);
-      if (!isSale && !isRet) continue;
 
       final converted = convertToDefaultCurrency(
         amount: tx.amount,
@@ -409,20 +498,216 @@ class ShiftService {
         defaultCurrencyCode: defCode,
         currencyRates: curRates,
       );
+      final isElec = _isElectronicPayChannel(tx);
+      final curKey = tx.currency.trim().isEmpty
+          ? defCode
+          : tx.currency.trim().toUpperCase();
+
+      // تصنيف المقبوضات والمدفوعات والمصروفات لحساب حركة الدرج الفعلية (Z-Report)
+      if (tx.docKind == 'purchase' || tx.docKind == 'purchase_payment') {
+        if ((tx.type == OpType.expense || tx.type == OpType.outflow) &&
+            !isElec) {
+          paymentsTotal += converted;
+        }
+        continue;
+      }
+      if (tx.docKind == 'sale_payment') {
+        if (!isElec) receiptsTotal += converted;
+        continue;
+      }
+
+      if (isNonSalesDoc(tx)) {
+        if (tx.docKind == 'purchase_return' &&
+            tx.type == OpType.revenue &&
+            !isElec) {
+          receiptsTotal += converted;
+        } else if (tx.type == OpType.inflow && !isElec) {
+          receiptsTotal += converted;
+        } else if ((tx.type == OpType.outflow || tx.type == OpType.expense) &&
+            !isElec) {
+          paymentsTotal += converted;
+        }
+        continue;
+      }
+
+      final isRet = isReturnSaleTx(tx);
+      final hasItems = tx.id != null && txIdsWithItems.contains(tx.id!);
+      final isSale = isSaleTx(tx, hasItems: hasItems);
+
       if (isSale) {
         sales += converted;
         invoices++;
+        byCurrency[curKey] = (byCurrency[curKey] ?? 0.0) + tx.amount;
+        if (tx.type == OpType.revenue) {
+          if (isElec) {
+            electronicSales += converted;
+          } else {
+            cashSales += converted;
+          }
+        } else {
+          creditSales += converted;
+        }
       } else if (isRet) {
         returns += converted;
+        byCurrency[curKey] = (byCurrency[curKey] ?? 0.0) - tx.amount;
+        if (tx.type == OpType.expense) {
+          if (!isElec) cashReturns += converted;
+        } else {
+          creditReturns += converted;
+        }
+      } else if (tx.type == OpType.expense) {
+        if (!isElec) expensesTotal += converted;
+      } else if (tx.type == OpType.inflow) {
+        if (!isElec) receiptsTotal += converted;
+      } else if (tx.type == OpType.outflow) {
+        if (!isElec) paymentsTotal += converted;
       }
     }
 
+    // قراءة تحويلات الصناديق والحركات اليدوية المرتبطة بهذه الوردية
+    double transfersIn = 0.0;
+    double transfersOut = 0.0;
+    double manualIn = 0.0;
+    double manualOut = 0.0;
+    double cashboxShiftDelta = 0.0;
+    var hasCashboxMoves = false;
+    try {
+      final mainCashboxIds = <int>{};
+      try {
+        final cbRows = await db.query(
+          'cashboxes',
+          columns: ['id', 'is_main'],
+          where: "COALESCE(deleted_at, '') = ''",
+        );
+        for (final r in cbRows) {
+          final cid = (r['id'] as num?)?.toInt();
+          if (cid != null && ((r['is_main'] as num?)?.toInt() ?? 0) == 1) {
+            mainCashboxIds.add(cid);
+          }
+        }
+      } catch (_) {}
+
+      final txRateById = <int, double>{};
+      for (final r in rows) {
+        final t = Tx.fromMap(r);
+        if (t.id != null) txRateById[t.id!] = t.rate;
+      }
+
+      final cbClauses = <String>[
+        "COALESCE(deleted_at, '') = ''",
+      ];
+      final cbArgs = <Object?>[];
+      if (ws.isNotEmpty) {
+        cbClauses.add('workspace_id = ?');
+        cbArgs.add(ws);
+      }
+      if (cashboxId != null) {
+        cbClauses.add('cashbox_id = ?');
+        cbArgs.add(cashboxId);
+      }
+      final cbMoves = await db.query(
+        'cashbox_moves',
+        where: cbClauses.join(' AND '),
+        whereArgs: cbArgs.isEmpty ? null : cbArgs,
+      );
+
+      final belongedMoves = <Map<String, Object?>>[];
+      for (final m in cbMoves) {
+        final mvShiftId = (m['shift_id'] as num?)?.toInt();
+        final mvUserId = (m['created_by_user_id'] as num?)?.toInt();
+        final mvDate = safeParseNullableDateTime(m['date']);
+        bool mvBelongs = false;
+        if (shift.id != null && mvShiftId != null) {
+          mvBelongs = mvShiftId == shift.id;
+        } else if (mvShiftId == null && mvDate != null) {
+          final localDt = mvDate.isUtc ? mvDate.toLocal() : mvDate;
+          final userOk = shift.userId == null ||
+              mvUserId == null ||
+              mvUserId == shift.userId;
+          mvBelongs = userOk &&
+              !localDt.isBefore(openLocal) &&
+              !localDt.isAfter(endLocal);
+        }
+        if (mvBelongs) belongedMoves.add(m);
+      }
+
+      // عند الحساب الإجمالي بدون cashboxId محدد: إذا كان هناك تحويل بين درج
+      // غير رئيسي وخزينة رئيسية (is_main == 1) داخل نفس الوردية، نتجاهل طرف
+      // الخزينة الرئيسية حتى لا يلغي (+X - X = 0) أثر التوريد الفعلي من الدرج.
+      final hasNonMainTransferLeg = cashboxId == null &&
+          belongedMoves.any((m) {
+            final rk = '${m['ref_kind'] ?? ''}'.trim().toLowerCase();
+            final cid = (m['cashbox_id'] as num?)?.toInt();
+            return rk == 'cashbox_transfer' &&
+                cid != null &&
+                !mainCashboxIds.contains(cid);
+          });
+
+      for (final m in belongedMoves) {
+        final cid = (m['cashbox_id'] as num?)?.toInt();
+        final amt = ((m['amount'] as num?) ?? 0.0).toDouble();
+        final dir = '${m['direction'] ?? ''}'.trim().toLowerCase();
+        final refKind = '${m['ref_kind'] ?? ''}'.trim().toLowerCase();
+        final mvTxId = (m['tx_id'] as num?)?.toInt();
+        final cur = '${m['currency'] ?? defCode}'.trim();
+        final mvTxRate = mvTxId != null ? (txRateById[mvTxId] ?? 1.0) : 1.0;
+        final conv = convertToDefaultCurrency(
+          amount: amt,
+          txCurrency: cur,
+          txRate: mvTxRate,
+          defaultCurrencyCode: defCode,
+          currencyRates: curRates,
+        );
+        if (cashboxId != null) {
+          hasCashboxMoves = true;
+          cashboxShiftDelta += (dir == 'in' ? amt : -amt);
+        }
+        if (refKind == 'cashbox_transfer') {
+          if (hasNonMainTransferLeg &&
+              cid != null &&
+              mainCashboxIds.contains(cid)) {
+            continue;
+          }
+          if (dir == 'in') {
+            transfersIn += conv;
+          } else if (dir == 'out') {
+            transfersOut += conv;
+          }
+        } else if (mvTxId == null) {
+          if (dir == 'in') {
+            manualIn += conv;
+          } else if (dir == 'out') {
+            manualOut += conv;
+          }
+        }
+      }
+    } catch (_) {}
+
     final net = sales - returns;
+    // [SHF-C1] معادلة Z-Report الفعلية للنقدية المتوقعة داخل الوردية
+    final expectedCash = (cashboxId != null && hasCashboxMoves)
+        ? (shift.openingCash + cashboxShiftDelta)
+        : (shift.openingCash +
+            (cashSales + receiptsTotal + transfersIn + manualIn) -
+            (cashReturns + expensesTotal + paymentsTotal + transfersOut + manualOut));
+
     return ShiftMetrics(
       salesTotal: sales,
       returnsTotal: returns,
       netSales: net,
       invoiceCount: invoices,
+      cashSales: cashSales,
+      electronicSales: electronicSales,
+      creditSales: creditSales,
+      cashReturns: cashReturns,
+      creditReturns: creditReturns,
+      expensesTotal: expensesTotal,
+      receiptsTotal: receiptsTotal,
+      paymentsTotal: paymentsTotal,
+      transfersIn: transfersIn + manualIn,
+      transfersOut: transfersOut + manualOut,
+      expectedCash: expectedCash,
+      byCurrency: byCurrency,
     );
   }
 
@@ -430,6 +715,7 @@ class ShiftService {
   static bool isNonSalesDoc(Tx tx) {
     if (tx.docKind == 'purchase' ||
         tx.docKind == 'purchase_payment' ||
+        tx.docKind == 'purchase_return' ||
         tx.docKind == 'sale_payment') {
       return true;
     }
@@ -438,6 +724,7 @@ class ShiftService {
 
   /// هل العملية مرتجع مبيعات؟
   static bool isReturnSaleTx(Tx tx) {
+    if (tx.docKind == 'sale_return') return true;
     final desc = tx.description.trim();
     return desc.startsWith('مرتجع ') ||
         tx.category == 'مرتجع مبيعات' ||
@@ -446,12 +733,16 @@ class ShiftService {
   }
 
   /// الضابط الموحّد لتمييز قيد المدين باعتباره فاتورة مبيعات آجلة (مشترك مع الحصاد اليومي).
+  /// [SHF-H3] يقدّم doc_kind الصريح ووجود الأصناف لتجنّب خلط القيود اليدوية التي تذكر «بيع».
   static bool isCreditInvoiceLike(Tx tx, {bool hasItems = false}) {
     if (tx.docKind == 'sale' || hasItems) return true;
+    if (tx.docKind.trim().isNotEmpty && tx.docKind.trim() != 'sale') {
+      return false;
+    }
     final desc = tx.description.trim();
-    return desc.startsWith('فاتورة') ||
-        desc.contains('بيع') ||
-        desc.contains('مبيعات') ||
+    return desc.startsWith('فاتورة مبيعات') ||
+        desc.startsWith('فاتورة بيع') ||
+        desc.startsWith('فاتورة') ||
         tx.category == 'مبيعات';
   }
 
@@ -485,20 +776,122 @@ class ShiftService {
     return (title, body);
   }
 
-  /// تبديل المستخدم الحالي مع إدارة صريحة للوردية (`close` أو `park`).
+  /// [SHF-H2] + [SHF-C1] + [SHF-C2] دالة داخلية موحّدة لتسوية الوردية وإغلاقها/تعليقها
+  /// ومزامنة كافة حقول المطابقة (cashbox_id, opening_cash, closing_cash_expected,
+  /// closing_cash_actual, cash_variance) من الصف الفعلي المحدّث في SQLite.
+  static Future<(WorkShift saved, ShiftMetrics metrics, bool shouldNotify)>
+      _closeShiftWithReconciliation(
+    DatabaseExecutor db, {
+    required WorkShift shift,
+    required String newStatus,
+    required DateTime now,
+    required List<CurrencyDef> currencies,
+    required String defaultCurrency,
+    required String syncWorkspaceId,
+    required String syncDeviceId,
+    int? syncUserId,
+    String notes = '',
+    int? handoverToUserId,
+    String handoverToUserName = '',
+    int? cashboxId,
+    double? openingCash,
+    double? actualCash,
+    bool notify = true,
+    bool notifyEvenIfEmpty = false,
+  }) async {
+    final shiftId = shift.id!;
+    final nowIso = now.toIso8601String();
+    final effOpening = openingCash ?? shift.openingCash;
+    final effectiveShift = openingCash != null
+        ? shift.copyWith(openingCash: effOpening)
+        : shift;
+    final effCashboxId = cashboxId ?? shift.cashboxId;
+    final metrics = await computeShiftMetrics(
+      db,
+      effectiveShift,
+      until: now,
+      currencies: currencies,
+      defaultCurrency: defaultCurrency,
+      cashboxId: effCashboxId,
+    );
+    final hasActivity = metrics.invoiceCount > 0 ||
+        metrics.salesTotal > 0 ||
+        metrics.returnsTotal > 0 ||
+        metrics.expensesTotal > 0 ||
+        metrics.receiptsTotal > 0 ||
+        metrics.paymentsTotal > 0;
+    final shouldNotify =
+        notify && newStatus == 'closed' && (hasActivity || notifyEvenIfEmpty);
+    final mergedNotes = notes.trim().isNotEmpty ? notes.trim() : shift.notes;
+    final expectedCash = metrics.expectedCash;
+    final effActualCash = actualCash ?? expectedCash;
+    final variance = effActualCash - expectedCash;
+
+    final patch = <String, Object?>{
+      'status': newStatus,
+      if (newStatus == 'closed') 'closed_at': nowIso,
+      'sales_total': metrics.salesTotal,
+      'returns_total': metrics.returnsTotal,
+      'net_sales': metrics.netSales,
+      'invoice_count': metrics.invoiceCount,
+      if (handoverToUserId != null) 'handover_to_user_id': handoverToUserId,
+      if (handoverToUserName.isNotEmpty)
+        'handover_to_user_name': handoverToUserName,
+      if (effCashboxId != null) 'cashbox_id': effCashboxId,
+      'opening_cash': effOpening,
+      'closing_cash_expected': expectedCash,
+      'closing_cash_actual': effActualCash,
+      'cash_variance': variance,
+      'notes': mergedNotes,
+      if (shouldNotify) 'notified_at': nowIso,
+      'updated_at': nowIso,
+    };
+    await db.update(
+      'work_shifts',
+      patch,
+      where: 'id = ?',
+      whereArgs: [shiftId],
+    );
+    final updatedRows = await db.query(
+      'work_shifts',
+      where: 'id = ?',
+      whereArgs: [shiftId],
+      limit: 1,
+    );
+    final savedRow = updatedRows.isNotEmpty
+        ? Map<String, Object?>.from(updatedRows.first)
+        : (shift.toMap()
+          ..addAll(patch)
+          ..['id'] = shiftId);
+    final savedShift = WorkShift.fromMap(savedRow);
+
+    await _recordShiftSync(
+      db,
+      workspaceId: syncWorkspaceId,
+      deviceId: syncDeviceId,
+      shiftRow: savedRow,
+      opType: OpKind.update,
+      userId: syncUserId,
+    );
+    return (savedShift, metrics, shouldNotify);
+  }
+
+  /// تبديل المستخدم الحالي مع إدارة صريحة للوردية (`close` أو `park`) والتسوية النقدية.
   static Future<ShiftClosureResult> switchUserWithHandover(
     Repo repo, {
     required AppUser targetUser,
     required bool closePreviousShift,
     String notes = '',
     bool notifyEvenIfEmpty = false,
+    int? cashboxId,
+    double? openingCash,
+    double? actualCash,
   }) async {
     final db = await repo.database;
     final wsId = repo.requireWorkspaceId;
     final devId = repo.deviceId ?? '';
     final previousUser = await repo.activeShiftOperatorUser();
     final now = DateTime.now();
-    final nowIso = now.toIso8601String();
 
     List<CurrencyDef> curs = kDefaultCurrencies;
     var defCode = 'YER';
@@ -537,62 +930,28 @@ class ShiftService {
     String notifyBody = '';
 
     if (prevShift != null && prevShift.id != null) {
-      final metrics = await computeShiftMetrics(
+      final newStatus = closePreviousShift ? 'closed' : 'parked';
+      final (saved, metrics, shouldNotify) =
+          await _closeShiftWithReconciliation(
         db,
-        prevShift,
-        until: now,
+        shift: prevShift,
+        newStatus: newStatus,
+        now: now,
         currencies: curs,
         defaultCurrency: defCode,
-      );
-      final hasActivity = metrics.invoiceCount > 0 ||
-          metrics.salesTotal > 0 ||
-          metrics.returnsTotal > 0;
-      final shouldNotify =
-          closePreviousShift && (hasActivity || notifyEvenIfEmpty);
-      final newStatus = closePreviousShift ? 'closed' : 'parked';
-      final mergedNotes = notes.trim().isNotEmpty
-          ? notes.trim()
-          : prevShift.notes;
-      final patch = <String, Object?>{
-        'status': newStatus,
-        if (closePreviousShift) 'closed_at': nowIso,
-        'sales_total': metrics.salesTotal,
-        'returns_total': metrics.returnsTotal,
-        'net_sales': metrics.netSales,
-        'invoice_count': metrics.invoiceCount,
-        'handover_to_user_id': targetUser.id,
-        'handover_to_user_name': targetUser.name,
-        'notes': mergedNotes,
-        if (shouldNotify) 'notified_at': nowIso,
-        'updated_at': nowIso,
-      };
-      await db.update(
-        'work_shifts',
-        patch,
-        where: 'id = ?',
-        whereArgs: [prevShift.id],
-      );
-      savedPrevShift = prevShift.copyWith(
-        status: newStatus,
-        closedAt: closePreviousShift ? now : null,
-        salesTotal: metrics.salesTotal,
-        returnsTotal: metrics.returnsTotal,
-        netSales: metrics.netSales,
-        invoiceCount: metrics.invoiceCount,
+        syncWorkspaceId: wsId,
+        syncDeviceId: devId,
+        syncUserId: previousUser?.id,
+        notes: notes,
         handoverToUserId: targetUser.id,
         handoverToUserName: targetUser.name,
-        notes: mergedNotes,
-        notifiedAt: shouldNotify ? nowIso : prevShift.notifiedAt,
-        updatedAt: now,
+        cashboxId: cashboxId,
+        openingCash: openingCash,
+        actualCash: actualCash,
+        notify: closePreviousShift,
+        notifyEvenIfEmpty: notifyEvenIfEmpty,
       );
-      await _recordShiftSync(
-        db,
-        workspaceId: wsId,
-        deviceId: devId,
-        shiftRow: savedPrevShift.toMap()..['id'] = prevShift.id,
-        opType: OpKind.update,
-        userId: previousUser?.id,
-      );
+      savedPrevShift = saved;
 
       if (shouldNotify) {
         final cfg = await DailyHarvestService.loadConfig(repo);
@@ -662,6 +1021,9 @@ class ShiftService {
     Repo repo, {
     String notes = '',
     bool notifyEvenIfEmpty = false,
+    int? cashboxId,
+    double? openingCash,
+    double? actualCash,
   }) async {
     if (repo.isVisitMode) {
       throw StateError(
@@ -699,55 +1061,23 @@ class ShiftService {
     } catch (_) {}
 
     final now = DateTime.now();
-    final nowIso = now.toIso8601String();
-    final metrics = await computeShiftMetrics(
+    final (closedShift, metrics, shouldNotify) =
+        await _closeShiftWithReconciliation(
       db,
-      open,
-      until: now,
+      shift: open,
+      newStatus: 'closed',
+      now: now,
       currencies: curs,
       defaultCurrency: defCode,
-    );
-    final hasActivity = metrics.invoiceCount > 0 ||
-        metrics.salesTotal > 0 ||
-        metrics.returnsTotal > 0;
-    final shouldNotify = hasActivity || notifyEvenIfEmpty;
-
-    final mergedNotes = notes.trim().isNotEmpty ? notes.trim() : open.notes;
-    final patch = <String, Object?>{
-      'status': 'closed',
-      'closed_at': nowIso,
-      'sales_total': metrics.salesTotal,
-      'returns_total': metrics.returnsTotal,
-      'net_sales': metrics.netSales,
-      'invoice_count': metrics.invoiceCount,
-      'notes': mergedNotes,
-      if (shouldNotify) 'notified_at': nowIso,
-      'updated_at': nowIso,
-    };
-    await db.update(
-      'work_shifts',
-      patch,
-      where: 'id = ?',
-      whereArgs: [open.id],
-    );
-    final closedShift = open.copyWith(
-      status: 'closed',
-      closedAt: now,
-      salesTotal: metrics.salesTotal,
-      returnsTotal: metrics.returnsTotal,
-      netSales: metrics.netSales,
-      invoiceCount: metrics.invoiceCount,
-      notes: mergedNotes,
-      notifiedAt: shouldNotify ? nowIso : open.notifiedAt,
-      updatedAt: now,
-    );
-    await _recordShiftSync(
-      db,
-      workspaceId: wsId,
-      deviceId: devId,
-      shiftRow: closedShift.toMap()..['id'] = open.id,
-      opType: OpKind.update,
-      userId: me.id,
+      syncWorkspaceId: wsId,
+      syncDeviceId: devId,
+      syncUserId: me.id,
+      notes: notes,
+      cashboxId: cashboxId,
+      openingCash: openingCash,
+      actualCash: actualCash,
+      notify: true,
+      notifyEvenIfEmpty: notifyEvenIfEmpty,
     );
 
     var title = '';
@@ -814,6 +1144,9 @@ class ShiftService {
     String notes = '',
     bool notify = true,
     bool notifyEvenIfEmpty = false,
+    int? cashboxId,
+    double? openingCash,
+    double? actualCash,
   }) async {
     if (repo.isVisitMode) {
       throw StateError('لا يمكن إغلاق وردية أثناء وضع الزيارة.');
@@ -857,58 +1190,26 @@ class ShiftService {
     } catch (_) {}
 
     final now = DateTime.now();
-    final nowIso = now.toIso8601String();
-    final metrics = await computeShiftMetrics(
+    final (closed, metrics, shouldNotify) = await _closeShiftWithReconciliation(
       db,
-      shift,
-      until: now,
+      shift: shift,
+      newStatus: 'closed',
+      now: now,
       currencies: curs,
       defaultCurrency: defCode,
-    );
-    final hasActivity = metrics.invoiceCount > 0 ||
-        metrics.salesTotal > 0 ||
-        metrics.returnsTotal > 0;
-    final shouldNotify = notify && (hasActivity || notifyEvenIfEmpty);
-    final mergedNotes = notes.trim().isNotEmpty ? notes.trim() : shift.notes;
-    final patch = <String, Object?>{
-      'status': 'closed',
-      'closed_at': nowIso,
-      'sales_total': metrics.salesTotal,
-      'returns_total': metrics.returnsTotal,
-      'net_sales': metrics.netSales,
-      'invoice_count': metrics.invoiceCount,
-      'notes': mergedNotes,
-      if (shouldNotify) 'notified_at': nowIso,
-      'updated_at': nowIso,
-    };
-    await db.update(
-      'work_shifts',
-      patch,
-      where: 'id = ?',
-      whereArgs: [shiftId],
-    );
-    final closed = shift.copyWith(
-      status: 'closed',
-      closedAt: now,
-      salesTotal: metrics.salesTotal,
-      returnsTotal: metrics.returnsTotal,
-      netSales: metrics.netSales,
-      invoiceCount: metrics.invoiceCount,
-      notes: mergedNotes,
-      notifiedAt: shouldNotify ? nowIso : shift.notifiedAt,
-      updatedAt: now,
-    );
-    await _recordShiftSync(
-      db,
-      workspaceId: shift.workspaceId.isNotEmpty
+      syncWorkspaceId: shift.workspaceId.isNotEmpty
           ? shift.workspaceId
           : repo.requireWorkspaceId,
-      deviceId: shift.deviceId.isNotEmpty
+      syncDeviceId: shift.deviceId.isNotEmpty
           ? shift.deviceId
           : (repo.deviceId ?? ''),
-      shiftRow: closed.toMap()..['id'] = shiftId,
-      opType: OpKind.update,
-      userId: me?.id ?? shift.userId,
+      syncUserId: me?.id ?? shift.userId,
+      notes: notes,
+      cashboxId: cashboxId,
+      openingCash: openingCash,
+      actualCash: actualCash,
+      notify: notify,
+      notifyEvenIfEmpty: notifyEvenIfEmpty,
     );
     if (shouldNotify) {
       try {
@@ -982,9 +1283,12 @@ class ShiftService {
       final now = DateTime.now();
       final openLocal =
           open.openedAt.isUtc ? open.openedAt.toLocal() : open.openedAt;
+      final openDay = DateTime(openLocal.year, openLocal.month, openLocal.day);
+      final todayDay = DateTime(now.year, now.month, now.day);
+      final anchorDay = openDay.isBefore(todayDay) ? todayDay : openDay;
       var plannedDt =
-          DateTime(openLocal.year, openLocal.month, openLocal.day, h, m);
-      if (!plannedDt.isAfter(openLocal)) {
+          DateTime(anchorDay.year, anchorDay.month, anchorDay.day, h, m);
+      if (!plannedDt.isAfter(openLocal) && !openDay.isBefore(todayDay)) {
         plannedDt = plannedDt.add(const Duration(days: 1));
       }
       if (now.isBefore(plannedDt)) return false;

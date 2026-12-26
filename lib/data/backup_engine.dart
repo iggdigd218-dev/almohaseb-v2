@@ -2,18 +2,18 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../core/app_version.dart';
 import '../core/database.dart';
-import '../core/desktop_net.dart';
 import '../core/format.dart';
 import 'repository.dart';
 import 'sync/subscription_guard.dart';
-import 'sync/sync_diagnostics.dart';
 import 'sync/sync_engine.dart';
+import '../core/diagnostic_logger.dart';
 
 /// استثناء مخصص لعمليات النسخ الاحتياطي والاستعادة.
 class BackupRestoreException extends BackupImportException {
@@ -132,9 +132,10 @@ class BackupManifest {
 
   factory BackupManifest.fromJson(Map<String, dynamic> json) {
     final appVal = '${json['app'] ?? ''}'.trim();
-    if (appVal.toLowerCase() != 'nexora') {
+    final lowerApp = appVal.toLowerCase();
+    if (lowerApp != 'nexora' && lowerApp != 'almohaseb') {
       throw const BackupRestoreException(
-        'ملف manifest.json غير صالح أو لا ينتمي لتطبيق Nexora.',
+        'ملف الحزمة غير صالح أو لا ينتمي لتطبيق المحاسب (Almohaseb).',
       );
     }
     return BackupManifest(
@@ -194,7 +195,9 @@ class BackupInspectionResult {
     if (dir != null && await dir.exists()) {
       try {
         await dir.delete(recursive: true);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('backup.L198', e, stackTrace: st);
+      }
     }
   }
 
@@ -317,7 +320,9 @@ class BackupEngine {
       if (rows.isNotEmpty) {
         return (rows.first.values.first as num?)?.toInt() ?? 0;
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('backup.L321', e, stackTrace: st);
+    }
     return 0;
   }
 
@@ -349,13 +354,6 @@ class BackupEngine {
     if (effectiveEngine != null) {
       if (!effectiveEngine.isCloudSyncActive) return false;
     }
-    // فحص انقطاع الاتصال الفعلي: لا نمنع المستخدم من الاستعادة أوفلاين
-    final diag = SyncDiagnostics.instance.snapshot;
-    if (DesktopNet.netErrorNotifier.value != null ||
-        diag.lastPullFault == SyncFaultSource.network ||
-        diag.lastPushFault == SyncFaultSource.network) {
-      return false;
-    }
     final effectiveSub = sub ?? SubscriptionGuard.lastState;
     if (effectiveSub.expired || effectiveSub.isFrozen || !effectiveSub.isActive) {
       return false;
@@ -375,11 +373,16 @@ class BackupEngine {
       }
       // عدم الاعتماد على الرابط الافتراضي الساكن؛ يتطلب وجود رابط مهيأ فعلياً في الإعدادات
       final configuredUrl = (st['cloudBackendUrl'] ?? '').trim();
-      if (configuredUrl.isEmpty) {
+      final cloudEnabled = (st['cloudEnabled'] ?? '').trim().toLowerCase();
+      final cloudGroupId = (st['cloudGroupId'] ?? '').trim();
+      final explicitlyEnabled =
+          cloudEnabled == 'true' || cloudEnabled == '1' || cloudGroupId.isNotEmpty;
+      if (configuredUrl.isEmpty && !explicitlyEnabled) {
         return false;
       }
       return true;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('BackupEngine isLiveCloudSyncActive warning: $e');
       return false;
     }
   }
@@ -413,7 +416,7 @@ class BackupEngine {
     final sep = forFileSystem ? '-' : ':';
     final timePart = '${two(dt.hour)}$sep${two(dt.minute)}$sep${two(dt.second)}';
     final kind = auto ? 'Auto' : 'Backup';
-    return 'MyAccounts_${kind}_V2_$day-$mon-$year $timePart.nexora';
+    return 'Almohaseb_${kind}_V2_$day-$mon-$year $timePart.nexora';
   }
 
   static String _safeWsFolder(String workspaceId) {
@@ -469,8 +472,9 @@ class BackupEngine {
         await probe.writeAsString('ok', flush: true);
         await probe.delete();
         return dir;
-      } catch (_) {
+      } catch (e, st) {
         // التقييد من نظام التشغيل (Scoped Storage) -> نجرّب المسار التالي أو التراجع الداخلي
+        DiagnosticLogger.instance.recordError('backup.c1', e, stackTrace: st);
       }
     }
     return null;
@@ -552,15 +556,21 @@ class BackupEngine {
       for (final f in files) {
         try {
           timed.add(MapEntry(f, await f.lastModified()));
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('backup.L554', e, stackTrace: st);
+        }
       }
       timed.sort((a, b) => b.value.compareTo(a.value));
       for (final old in timed.skip(keepCount)) {
         try {
           await old.key.delete();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('backup.L560', e, stackTrace: st);
+        }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('backup.L562', e, stackTrace: st);
+    }
   }
 
   /// إنشاء نسخة احتياطية محلية معزولة حسب المنشأة مع تدوير تلقائي:
@@ -586,6 +596,14 @@ class BackupEngine {
       keepCount: isAuto ? 5 : 10,
       matcher: (n) => n.toLowerCase().endsWith('.nexora'),
     );
+    try {
+      await repo.setSetting(
+        'lastLocalBackupAtMs',
+        '${DateTime.now().millisecondsSinceEpoch}',
+      );
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('backup.L593', e, stackTrace: st);
+    }
     return file;
   }
 
@@ -617,6 +635,7 @@ class BackupEngine {
           final lower = name.toLowerCase();
           if (!lower.endsWith('.nexora') && !lower.endsWith('.db')) continue;
           if (legacyOnly &&
+              !name.startsWith('Almohaseb_') &&
               !name.startsWith('MyAccounts_') &&
               !name.startsWith(kSafetySnapshotBaseName)) {
             continue;
@@ -635,9 +654,13 @@ class BackupEngine {
               workspaceId: wsId,
               isInPublicFolder: isPublic,
             ));
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('backup.L644', e, stackTrace: st);
+          }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('backup.L646', e, stackTrace: st);
+      }
     }
 
     if (debugBackupsDirectoryOverride != null) {
@@ -718,10 +741,25 @@ class BackupEngine {
       }
 
       if (!vacuumSucceeded) {
-        // احتياط آمن إذا كان محرك SQLite على نظام قديم لا يدعم VACUUM INTO
+        // [BKP-M1] احتياط آمن إذا فشل VACUUM INTO مع التحقق الصارم من اكتمال wal_checkpoint
+        final List<Map<String, Object?>> cpRows;
         try {
-          await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
-        } catch (_) {}
+          cpRows = await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
+        } catch (e) {
+          throw BackupRestoreException(
+            'تعذّر تفريغ ملف WAL المؤقت قبل النسخ الاحتياطي: $e',
+          );
+        }
+        if (cpRows.isNotEmpty) {
+          final busy = (cpRows.first['busy'] as num?)?.toInt() ??
+              (cpRows.first.values.first as num?)?.toInt() ??
+              0;
+          if (busy != 0) {
+            throw const BackupRestoreException(
+              'تعذّر تفريغ ملف WAL المؤقت لأن قاعدة البيانات مشغولة بقارئ نشط. أعد المحاولة بعد ثوانٍ.',
+            );
+          }
+        }
         final srcPath = db.path;
         if (srcPath.isNotEmpty &&
             srcPath != ':memory:' &&
@@ -746,35 +784,60 @@ class BackupEngine {
             columns: ['id'],
             where: "COALESCE(TRIM(deleted_at), '') <> '' AND LOWER(TRIM(deleted_at)) <> 'null'",
           );
+          // [R3-C03] عدم الحذف الصلب لأي حساب محذوف منطقياً له مراجع قائمة أو سجلات
+          // سلة المهملات أو حركات مخزون أو دفتر موظفين (حماية سلامة الاسترجاع والتدقيق).
+          final existingTables = (await vacDb.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+          ))
+              .map((r) => '${r['name'] ?? ''}')
+              .toSet();
           for (final ar in delAccRows) {
             final accId = (ar['id'] as num?)?.toInt();
             if (accId == null || accId <= 0) continue;
-            final activeTx = Sqflite.firstIntValue(await vacDb.rawQuery(
-                  "SELECT COUNT(*) FROM transactions WHERE (account_id = ? OR from_id = ? OR to_id = ?) AND (deleted_at IS NULL OR TRIM(deleted_at) = '' OR LOWER(TRIM(deleted_at)) = 'null')",
+            final anyTx = Sqflite.firstIntValue(await vacDb.rawQuery(
+                  'SELECT COUNT(*) FROM transactions WHERE account_id = ? OR from_id = ? OR to_id = ?',
                   [accId, accId, accId],
                 )) ??
                 0;
-            final activeVouchers = Sqflite.firstIntValue(await vacDb.rawQuery(
-                  "SELECT COUNT(*) FROM vouchers WHERE account_id = ? AND (deleted_at IS NULL OR TRIM(deleted_at) = '' OR LOWER(TRIM(deleted_at)) = 'null')",
+            final anyVouchers = Sqflite.firstIntValue(await vacDb.rawQuery(
+                  'SELECT COUNT(*) FROM vouchers WHERE account_id = ?',
                   [accId],
                 )) ??
                 0;
-            if (activeTx > 0 || activeVouchers > 0) continue;
-            await vacDb.delete(
-              'transactions',
-              where: 'account_id = ? OR from_id = ? OR to_id = ?',
-              whereArgs: [accId, accId, accId],
-            );
-            await vacDb.delete(
-              'vouchers',
-              where: 'account_id = ?',
-              whereArgs: [accId],
-            );
-            await vacDb.delete(
-              'reminders',
-              where: 'account_id = ?',
-              whereArgs: [accId],
-            );
+            final anyStockMoves = Sqflite.firstIntValue(await vacDb.rawQuery(
+                  'SELECT COUNT(*) FROM stock_moves WHERE account_id = ?',
+                  [accId],
+                )) ??
+                0;
+            final anyReminders = existingTables.contains('reminders')
+                ? (Sqflite.firstIntValue(await vacDb.rawQuery(
+                      'SELECT COUNT(*) FROM reminders WHERE account_id = ?',
+                      [accId],
+                    )) ??
+                    0)
+                : 0;
+            final anyTrash = existingTables.contains('trash')
+                ? (Sqflite.firstIntValue(await vacDb.rawQuery(
+                      "SELECT COUNT(*) FROM trash WHERE entity = 'accounts' AND entity_id = ?",
+                      ['$accId'],
+                    )) ??
+                    0)
+                : 0;
+            final anyEmpLedger = existingTables.contains('employee_ledger')
+                ? (Sqflite.firstIntValue(await vacDb.rawQuery(
+                      'SELECT COUNT(*) FROM employee_ledger WHERE account_id = ?',
+                      [accId],
+                    )) ??
+                    0)
+                : 0;
+            if (anyTx > 0 ||
+                anyVouchers > 0 ||
+                anyStockMoves > 0 ||
+                anyReminders > 0 ||
+                anyTrash > 0 ||
+                anyEmpLedger > 0) {
+              continue;
+            }
             await vacDb.delete('accounts', where: 'id = ?', whereArgs: [accId]);
           }
           final itemOps = await vacDb.query(
@@ -798,13 +861,17 @@ class BackupEngine {
                   whereArgs: [opId],
                 );
               }
-            } catch (_) {}
+            } catch (e) {
+              debugPrint('BackupEngine createNexoraPackage thumb cleanup error: $e');
+            }
           }
           await vacDb.execute('VACUUM');
         } finally {
           await vacDb.close();
         }
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('BackupEngine createNexoraPackage sanitize warning: $e');
+      }
 
       final dbBytes = await vacuumDbFile.readAsBytes();
 
@@ -860,7 +927,9 @@ class BackupEngine {
         if (await tempWorkDir.exists()) {
           await tempWorkDir.delete(recursive: true);
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('backup.L913', e, stackTrace: st);
+      }
     }
   }
 
@@ -880,6 +949,40 @@ class BackupEngine {
         "SELECT COUNT(*) AS c FROM items WHERE COALESCE(deleted_at, '') = '' AND COALESCE(is_deleted, 0) = 0",
       );
       if (((itemCount.first['c'] as num?)?.toInt() ?? 0) > 0) return false;
+      final voucherCount = await db.rawQuery(
+        "SELECT COUNT(*) AS c FROM vouchers WHERE COALESCE(deleted_at, '') = ''",
+      );
+      if (((voucherCount.first['c'] as num?)?.toInt() ?? 0) > 0) return false;
+      final moveCount = await db.rawQuery(
+        "SELECT COUNT(*) AS c FROM stock_moves WHERE COALESCE(deleted_at, '') = ''",
+      );
+      if (((moveCount.first['c'] as num?)?.toInt() ?? 0) > 0) return false;
+      final cbMoveCount = await db.rawQuery(
+        "SELECT COUNT(*) AS c FROM cashbox_moves WHERE COALESCE(deleted_at, '') = ''",
+      );
+      if (((cbMoveCount.first['c'] as num?)?.toInt() ?? 0) > 0) return false;
+      final cbCount = await db.rawQuery(
+        "SELECT COUNT(*) AS c FROM cashboxes WHERE COALESCE(deleted_at, '') = ''",
+      );
+      if (((cbCount.first['c'] as num?)?.toInt() ?? 0) > 1) return false;
+      final whCount = await db.rawQuery(
+        "SELECT COUNT(*) AS c FROM warehouses WHERE COALESCE(deleted_at, '') = ''",
+      );
+      if (((whCount.first['c'] as num?)?.toInt() ?? 0) > 1) return false;
+      final userCount = await db.rawQuery(
+        "SELECT COUNT(*) AS c FROM users WHERE COALESCE(deleted_at, '') = ''",
+      );
+      if (((userCount.first['c'] as num?)?.toInt() ?? 0) > 1) return false;
+      final groupRows = await db.query(
+        'settings',
+        columns: const <String>['value'],
+        where: "key = 'sync.groupId'",
+        limit: 1,
+      );
+      if (groupRows.isNotEmpty &&
+          '${groupRows.first['value'] ?? ''}'.trim().isNotEmpty) {
+        return false;
+      }
       return true;
     } catch (_) {
       return false;
@@ -896,7 +999,9 @@ class BackupEngine {
     try {
       final db = await repo.database;
       await db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('backup.L983', e, stackTrace: st);
+    }
 
     final wsId = await repo.activeWorkspaceId();
     final dir = targetDir ?? await backupsDirectory(workspaceId: wsId);
@@ -927,10 +1032,14 @@ class BackupEngine {
           for (final old in historical.skip(2)) {
             try {
               await old.delete();
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('backup.L1014', e, stackTrace: st);
+            }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('backup.L1017', e, stackTrace: st);
+      }
     }
 
     return createNexoraPackage(
@@ -1066,7 +1175,9 @@ class BackupEngine {
           if (inspectDb != null && inspectDb.isOpen) {
             try {
               await inspectDb.close();
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('backup.L1153', e, stackTrace: st);
+            }
           }
         }
 
@@ -1117,7 +1228,9 @@ class BackupEngine {
           if (await tempExtractDir.exists()) {
             await tempExtractDir.delete(recursive: true);
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('backup.L1204', e, stackTrace: st);
+        }
         if (e is BackupRestoreException) rethrow;
         throw BackupRestoreException('تعذّر قراءة حزمة النسخة الاحتياطية: $e');
       }
@@ -1163,7 +1276,9 @@ class BackupEngine {
               final v = '${wsRows.first['value'] ?? ''}'.trim();
               if (v.isNotEmpty) detectedWsId = v;
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('backup.L1250', e, stackTrace: st);
+          }
           embeddedDbLatestTx = await Repo.latestTransactionTimeFromDb(inspectDb);
         } catch (e) {
           if (e is BackupRestoreException) rethrow;
@@ -1174,7 +1289,9 @@ class BackupEngine {
           if (inspectDb != null && inspectDb.isOpen) {
             try {
               await inspectDb.close();
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('backup.L1261', e, stackTrace: st);
+            }
           }
         }
 
@@ -1225,7 +1342,9 @@ class BackupEngine {
           if (await tempExtractDir.exists()) {
             await tempExtractDir.delete(recursive: true);
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('backup.L1312', e, stackTrace: st);
+        }
         if (e is BackupRestoreException) rethrow;
         throw BackupRestoreException('تعذّر قراءة ملف قاعدة البيانات: $e');
       }
@@ -1434,7 +1553,9 @@ class BackupEngine {
         if (probeDb != null && probeDb.isOpen) {
           try {
             await probeDb.close();
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('backup.L1521', e, stackTrace: st);
+          }
         }
       }
     }
@@ -1483,12 +1604,18 @@ class BackupEngine {
     final wasEngineStarted = engine?.hasStarted ?? false;
     try {
       engine?.stop();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('backup.L1570', e, stackTrace: st);
+    }
 
+    var beganFileReplace = false;
+    var rollbackFailed = false;
+    var restoreSucceeded = false;
     try {
       int restoredCount = 0;
       if (inspection.extractedDbFile != null) {
         final dbFile = inspection.extractedDbFile!;
+        beganFileReplace = true;
         final reopenedDb = await repo.replaceDatabaseFile(
           dbFile,
           workspaceId: inspection.manifest.workspaceId,
@@ -1506,7 +1633,9 @@ class BackupEngine {
             final r =
                 await reopenedDb.rawQuery('SELECT COUNT(*) AS c FROM $table');
             restoredCount += (r.first['c'] as num?)?.toInt() ?? 0;
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('backup.L1597', e, stackTrace: st);
+          }
         }
       } else if (inspection.legacyJsonPayload != null) {
         restoredCount = await repo.importAll(
@@ -1519,20 +1648,64 @@ class BackupEngine {
 
       try {
         await repo.ensureOrgLogoFileMaterialized();
-      } catch (_) {}
-
-      if (wasEngineStarted && engine != null) {
-        try {
-          await engine.start();
-        } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('backup.L1610', e, stackTrace: st);
       }
 
+      restoreSucceeded = true;
       return BackupRestoreResult(
         manifest: inspection.manifest,
         safetySnapshotFile: safetySnapshot,
         restoredRecordsCount: restoredCount,
       );
+    } catch (e) {
+      // [BKP-H1] محاولة تراجع تلقائي آمن إلى لقطة الأمان فقط إذا فشل الاستبدال بعد تجاوز الفحص
+      if (beganFileReplace &&
+          e is! BackupImportException &&
+          await safetySnapshot.exists()) {
+        BackupInspectionResult? rollbackInspection;
+        try {
+          rollbackInspection = await inspectBackupFile(
+            repo,
+            safetySnapshot,
+            enforceSyncGuard: false,
+            allowCrossWorkspace: true,
+          );
+          final safeDbFile = rollbackInspection.extractedDbFile;
+          if (safeDbFile != null && await safeDbFile.exists()) {
+            await repo.replaceDatabaseFile(
+              safeDbFile,
+              workspaceId: rollbackInspection.manifest.workspaceId,
+            );
+          }
+        } catch (_) {
+          rollbackFailed = true;
+          // نُبقي الخطأ الأصلي هو الظاهر للمستخدم مع توفر ملف safetySnapshot
+        } finally {
+          await rollbackInspection?.dispose();
+        }
+      }
+      rethrow;
     } finally {
+      // [LED-H2] إعادة تشغيل محرك المزامنة فقط إذا فشل الاستبدال وتراجع بأمان أو في الوضع الفردي،
+      // حتى لا يُعاد تشغيل المزامنة عميانياً على قاعدة مستبدلة مرتبطة بمجموعة سحابية.
+      if (wasEngineStarted && engine != null && !rollbackFailed) {
+        var shouldRestart = !restoreSucceeded;
+        if (!shouldRestart) {
+          try {
+            shouldRestart = (await repo.workspaceMode()) == 'standalone';
+          } catch (_) {
+            shouldRestart = false;
+          }
+        }
+        if (shouldRestart) {
+          try {
+            await engine.start();
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('backup.L1661', e, stackTrace: st);
+          }
+        }
+      }
       await inspection.dispose();
     }
   }

@@ -17,9 +17,11 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
+import '../../core/app_version.dart';
 import '../../core/database.dart';
 import '../../core/db_init.dart';
 import '../../core/device_names.dart';
+import '../../core/diagnostic_logger.dart';
 import '../../core/factory_reset.dart';
 import '../../core/security.dart';
 import 'auto_backup.dart';
@@ -34,6 +36,7 @@ import 'device_id.dart';
 import 'device_registry.dart';
 import 'firebase_auth_service.dart';
 import 'subscription_guard.dart';
+import 'sync_diagnostics.dart';
 import 'workspace_service.dart';
 
 /// نتيجة إرسال طلب استعادة كلمة المرور إلى السحابة — تُعرض للمستخدم بصدق.
@@ -297,7 +300,9 @@ class AccountWorkspace {
     if (t != null && t.isNotEmpty) return t;
     try {
       t = await FirebaseAuthRest.cloudIdToken();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L302', e, stackTrace: st);
+    }
     return (t != null && t.isNotEmpty) ? t : null;
   }
 
@@ -413,7 +418,9 @@ class AccountWorkspace {
           return wId;
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L418', e, stackTrace: st);
+    }
 
     if (backendUrl.trim().isEmpty) return '';
 
@@ -436,7 +443,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L441', e, stackTrace: st);
+      }
     }
 
     return '';
@@ -489,11 +498,14 @@ class AccountWorkspace {
               body: bodyPayload,
               timeout: const Duration(seconds: 7),
             );
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('account_workspace.L494', e, stackTrace: st);
+          }
         }
       }
       return true;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L498', e, stackTrace: st);
       return false;
     }
   }
@@ -574,7 +586,9 @@ class AccountWorkspace {
           );
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L579', e, stackTrace: st);
+    }
 
     final root = _trimSlashes(backendUrl);
     if (root.isEmpty) return null;
@@ -632,7 +646,9 @@ class AccountWorkspace {
                       }
                     }
                   }
-                } catch (_) {}
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('account_workspace.L637', e, stackTrace: st);
+                }
 
                 return PhoneWorkspaceRecoveryResult(
                   workspaceId: wsId,
@@ -646,7 +662,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L651', e, stackTrace: st);
+      }
     }
 
     // 3) فحص مساحات العمل في user_workspaces بالبريد الداخلي المشتق من الهاتف
@@ -682,7 +700,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L687', e, stackTrace: st);
+      }
     }
 
     return null;
@@ -891,7 +911,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L896', e, stackTrace: st);
+      }
 
       // مسار رديف 1: التحقق من كافة منشآت المستخدم في user_workspaces (الأساسية والإضافية)
       try {
@@ -919,7 +941,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L924', e, stackTrace: st);
+      }
 
       // مسار رديف 2: إذا كان بريد هاتف داخلي، البحث برقم الهاتف بكافة صيغه
       if (isInternalPhoneEmail(ownerEmail)) {
@@ -980,7 +1004,9 @@ class AccountWorkspace {
                 }
               }
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('account_workspace.L985', e, stackTrace: st);
+          }
         }
       }
     }
@@ -1022,7 +1048,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1027', e, stackTrace: st);
+      }
 
       if (storedHash.isNotEmpty && Security.verify(cleanPass, storedHash)) {
         return PhoneWorkspaceRecoveryResult(
@@ -1131,13 +1159,17 @@ class AccountWorkspace {
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1136', e, stackTrace: st);
+    }
 
     if (repo != null && repo.requireWorkspaceId.trim() == cleanWs) {
       try {
         await repo.setSetting('password_hash', cleanHash);
         await repo.setSetting('account.passwordHash', cleanHash);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1142', e, stackTrace: st);
+      }
       return;
     }
 
@@ -1162,11 +1194,14 @@ class AccountWorkspace {
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
         }
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1167', e, stackTrace: st);
       } finally {
         try {
           await targetDb?.close();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L1171', e, stackTrace: st);
+        }
       }
     }
   }
@@ -1228,7 +1263,9 @@ class AccountWorkspace {
     // ضمان وجود توكن هوية صالح قبل التواصل مع السحابة
     try {
       await FirebaseAuthRest.cloudIdToken();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1233', e, stackTrace: st);
+    }
 
     final now = DateTime.now().millisecondsSinceEpoch;
     String targetWs = '';
@@ -1267,7 +1304,9 @@ class AccountWorkspace {
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1272', e, stackTrace: st);
+    }
 
     // 2. إن لم يُحدّد الهدف من الكود، نحدده من المعرف المدخل
     if (targetWs.isEmpty && cleanId.isNotEmpty) {
@@ -1307,7 +1346,9 @@ class AccountWorkspace {
           if (m is Map) codeData = m;
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1312', e, stackTrace: st);
+    }
 
     if (codeData == null) {
       return const PasswordResetOutcome(
@@ -1347,7 +1388,9 @@ class AccountWorkspace {
           '$root/workspaces/$encWs/password_reset_code.json',
           body: jsonEncode({'attempts': newAttempts}),
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1352', e, stackTrace: st);
+      }
       final remaining = 5 - newAttempts;
       return PasswordResetOutcome(
         success: false,
@@ -1387,7 +1430,9 @@ class AccountWorkspace {
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1392', e, stackTrace: st);
+    }
 
     final pwHash = Security.hash(cleanPass);
     try {
@@ -1396,7 +1441,9 @@ class AccountWorkspace {
       if (activeTok == null || activeTok.isEmpty) {
         try {
           activeTok = await FirebaseAuthRest.cloudIdToken();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L1401', e, stackTrace: st);
+        }
       }
       final rawActiveUid = FirebaseAuthRest.currentUid.trim();
       final activeUid =
@@ -1416,7 +1463,9 @@ class AccountWorkspace {
               'joined_at': now,
             }),
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L1421', e, stackTrace: st);
+        }
       }
 
       final patchMetaRes = await _authedPatch(
@@ -1451,7 +1500,9 @@ class AccountWorkspace {
               'updated_at': now,
             }),
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L1456', e, stackTrace: st);
+        }
         try {
           await _authedPatch(
             '$root/workspaces/_registry/user_workspaces/${emailToKey(ownerEmail)}/$encWs.json',
@@ -1461,7 +1512,9 @@ class AccountWorkspace {
               'updated_at': now,
             }),
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L1466', e, stackTrace: st);
+        }
       }
       final cleanPhone = normalizePhone(phone);
       if (cleanPhone.replaceAll(RegExp(r'[^0-9]'), '').length >= 7) {
@@ -1474,7 +1527,9 @@ class AccountWorkspace {
               'updated_at': now,
             }),
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L1479', e, stackTrace: st);
+        }
       }
 
       // تعليم الكود كمستهلك فوراً لمنع أي إعادة استخدام
@@ -1494,7 +1549,9 @@ class AccountWorkspace {
             'used_at': now,
           }),
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1499', e, stackTrace: st);
+      }
 
       // تحديث الذاكرة المحلية وقاعدة SQLite للمنشأة على هذا الجهاز (password_hash + account.passwordHash)
       await updateLocalWorkspacePasswordCache(
@@ -1513,7 +1570,9 @@ class AccountWorkspace {
             'applied_at': now,
           }),
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1518', e, stackTrace: st);
+      }
 
       return PasswordResetOutcome(
         success: true,
@@ -1566,7 +1625,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1571', e, stackTrace: st);
+      }
 
       // مسار رديف 1: التحقق من مساحات العمل في user_workspaces
       if (wsId.isEmpty || wsId == 'default') {
@@ -1594,7 +1655,9 @@ class AccountWorkspace {
               }
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L1599', e, stackTrace: st);
+        }
       }
 
       // مسار رديف 2: إذا كان بريد هاتف داخلي، البحث برقم الهاتف
@@ -1654,7 +1717,9 @@ class AccountWorkspace {
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1659', e, stackTrace: st);
+    }
 
     return RecoveryTargetSnapshot(
       workspaceId: wsId,
@@ -1701,7 +1766,9 @@ class AccountWorkspace {
           if (h.isNotEmpty && Security.verify(pass, h)) return 0.75;
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1706', e, stackTrace: st);
+    }
     return 0;
   }
 
@@ -1751,7 +1818,9 @@ class AccountWorkspace {
           final m = jsonDecode(utf8.decode(metaRes.bodyBytes).trim());
           if (m is Map) oldHash = '${m['password_hash'] ?? ''}'.trim();
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1756', e, stackTrace: st);
+      }
 
       final res = await _authedPatch(
         '$root/workspaces/${Uri.encodeComponent(cleanWs)}/meta.json',
@@ -1773,7 +1842,8 @@ class AccountWorkspace {
         lastApplyErrorCode = 'HTTP_${res.statusCode}';
       }
       saved = res.statusCode >= 200 && res.statusCode < 300;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1778', e, stackTrace: st);
       lastApplyErrorCode = 'NETWORK';
     }
 
@@ -1797,7 +1867,9 @@ class AccountWorkspace {
             'updated_at': {'.sv': 'timestamp'},
           }),
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1802', e, stackTrace: st);
+      }
       try {
         await _authedPatch(
           '$root/workspaces/_registry/user_workspaces/${emailToKey(cleanEmail)}/$encWs.json',
@@ -1808,7 +1880,9 @@ class AccountWorkspace {
             'updated_at': {'.sv': 'timestamp'},
           }),
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1813', e, stackTrace: st);
+      }
     }
     if (cleanPhone.replaceAll(RegExp(r'[^0-9]'), '').length >= 7) {
       try {
@@ -1822,7 +1896,9 @@ class AccountWorkspace {
             'updated_at': {'.sv': 'timestamp'},
           }),
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1827', e, stackTrace: st);
+      }
     }
 
     // 3) تحديث الذاكرة المحلية للمنشأة (SharedPreferences + SQLite) وسجل الأمان السحابي
@@ -1842,7 +1918,9 @@ class AccountWorkspace {
           'at': now,
         }),
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L1847', e, stackTrace: st);
+    }
 
     return true;
   }
@@ -1930,7 +2008,8 @@ class AccountWorkspace {
         }
       } on TimeoutException {
         anyTimeout = true;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1935', e, stackTrace: st);
         anyNetworkError = true;
       }
       return null;
@@ -1978,7 +2057,8 @@ class AccountWorkspace {
         }
       } on TimeoutException {
         anyTimeout = true;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L1983', e, stackTrace: st);
         anyNetworkError = true;
       }
       return null;
@@ -2014,7 +2094,8 @@ class AccountWorkspace {
         }
       } on TimeoutException {
         anyTimeout = true;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2019', e, stackTrace: st);
         anyNetworkError = true;
       }
       return null;
@@ -2058,7 +2139,8 @@ class AccountWorkspace {
         }
       } on TimeoutException {
         anyTimeout = true;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2063', e, stackTrace: st);
         anyNetworkError = true;
       }
       return null;
@@ -2099,7 +2181,8 @@ class AccountWorkspace {
         }
       } on TimeoutException {
         anyTimeout = true;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2104', e, stackTrace: st);
         anyNetworkError = true;
       }
       return null;
@@ -2140,7 +2223,8 @@ class AccountWorkspace {
         }
       } on TimeoutException {
         anyTimeout = true;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2145', e, stackTrace: st);
         anyNetworkError = true;
       }
       return null;
@@ -2176,7 +2260,8 @@ class AccountWorkspace {
         }
       } on TimeoutException {
         anyTimeout = true;
-      } catch (_) {
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2181', e, stackTrace: st);
         anyNetworkError = true;
       }
       return null;
@@ -2210,7 +2295,9 @@ class AccountWorkspace {
               }
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L2215', e, stackTrace: st);
+        }
       }
       return null;
     }
@@ -2243,7 +2330,8 @@ class AccountWorkspace {
       }
     } on TimeoutException {
       return const CloudWorkspaceResolution.timeout();
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L2248', e, stackTrace: st);
       return const CloudWorkspaceResolution.networkError();
     }
 
@@ -2337,8 +2425,12 @@ class AccountWorkspace {
           }),
           timeout: const Duration(seconds: 10),
         );
-      } catch (_) {}
-    } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2342', e, stackTrace: st);
+      }
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L2343', e, stackTrace: st);
+    }
   }
 
   /// قراءة مساحة الحساب من الفهرس — '' إن لم تُسجَّل بعد.
@@ -2358,7 +2450,8 @@ class AccountWorkspace {
       if (m is! Map) return '';
       final ws = '${m['workspaceId'] ?? m['workspace_id'] ?? ''}'.trim();
       return ws == 'default' ? '' : ws;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L2363', e, stackTrace: st);
       return '';
     }
   }
@@ -2392,7 +2485,9 @@ class AccountWorkspace {
               'updated_at': {'.sv': 'timestamp'},
             }),
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L2397', e, stackTrace: st);
+        }
       }
       if (email.trim().isNotEmpty) {
         await bindEmailWorkspace(
@@ -2414,7 +2509,9 @@ class AccountWorkspace {
           passwordHash: pwHash,
         );
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L2419', e, stackTrace: st);
+    }
   }
 
   /// حساب عدد السجلات المحاسبية الفعّالة داخل حمولة نسخة/لقطة للمفاضلة بين النسخ.
@@ -2462,7 +2559,9 @@ class AccountWorkspace {
         try {
           await FirebaseAuthRest.initSilentAuth(repo)
               .timeout(const Duration(seconds: 6));
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L2467', e, stackTrace: st);
+        }
       }
 
       // فحص الهوية السابقة للمنشأة المحلية قبل أي تعديل لمنع تداخل بيانات الحسابات
@@ -2481,7 +2580,9 @@ class AccountWorkspace {
           wsOwnerEmail = '${wsRows.first['owner_email'] ?? ''}'.trim();
           wsOwnerUid = '${wsRows.first['owner_google_id'] ?? ''}'.trim();
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2486', e, stackTrace: st);
+      }
 
       final prevEmail = (stBefore['account.email'] ??
               stBefore['email'] ??
@@ -2553,7 +2654,9 @@ class AccountWorkspace {
                   .timeout(const Duration(seconds: 6), onTimeout: () => '');
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L2558', e, stackTrace: st);
+        }
 
         final localAccounts =
             await repo.accounts(includeArchived: true, includeDeleted: true);
@@ -2641,7 +2744,9 @@ class AccountWorkspace {
               await repo.exportAll(withImages: false, localOnly: true);
           await FactoryReset.silentBackup(oldData,
               fileName: FactoryReset.kBackupBeforeSwitch);
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L2646', e, stackTrace: st);
+        }
         final newWsId = generateWorkspaceId();
         await repo.isolateForWorkspaceSwitch(
           targetWorkspaceId: newWsId,
@@ -2690,7 +2795,8 @@ class AccountWorkspace {
       return AccountLinkOutcome.migrated;
     } on CloudJoinException {
       rethrow;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L2695', e, stackTrace: st);
       return AccountLinkOutcome.failed;
     }
   }
@@ -2749,16 +2855,25 @@ class AccountWorkspace {
           isAtomicSnapshot: false,
         );
       }
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L2754', e, stackTrace: st);
       backupCandidate = null;
     }
 
+    bool isWorkspaceSnapshotName(String sourceName) =>
+        sourceName == 'snapshot_gz.json' || sourceName == 'snapshot.json';
+
     _PulledWorkspaceCandidate? bestSnap;
-    for (final snapName in const ['joinSnapshot.json', 'snapshot.json']) {
+    for (final snapName in const [
+      'joinSnapshot_gz.json',
+      'snapshot_gz.json',
+      'joinSnapshot.json',
+      'snapshot.json',
+    ]) {
       try {
         final snapRes = await _authedGet(
           '$wsUrl/$snapName',
-          timeout: const Duration(seconds: 15),
+          timeout: const Duration(seconds: 20),
         );
         if (snapRes.statusCode == 401 || snapRes.statusCode == 403) {
           anyAuthDenied = true;
@@ -2768,26 +2883,26 @@ class AccountWorkspace {
             snapRes.body.trim() != 'null') {
           final snapDecoded = jsonDecode(utf8.decode(snapRes.bodyBytes));
           if (snapDecoded is Map) {
-            final payloadEnvelope = snapDecoded['payload'] is Map
-                ? snapDecoded['payload'] as Map
+            final snapMap = Map<String, Object?>.from(snapDecoded);
+            final payloadEnvelope = snapMap['payload'] is Map
+                ? snapMap['payload'] as Map
                 : null;
-            final rawDataMap = payloadEnvelope?['data'] is Map
-                ? payloadEnvelope!['data']
-                : (snapDecoded['data'] is Map
-                    ? snapDecoded['data']
-                    : ((snapDecoded['accounts'] != null ||
-                            snapDecoded['items'] != null ||
-                            snapDecoded['transactions'] != null ||
-                            snapDecoded['settings'] != null)
-                        ? snapDecoded
-                        : null));
-            if (rawDataMap is Map && rawDataMap.isNotEmpty) {
+            final extractedData =
+                await SnapshotApply.extractSnapshotDataAsync(snapMap);
+            final rawDataMap = extractedData ??
+                ((snapMap['accounts'] != null ||
+                        snapMap['items'] != null ||
+                        snapMap['transactions'] != null ||
+                        snapMap['settings'] != null)
+                    ? snapMap
+                    : null);
+            if (rawDataMap != null && rawDataMap.isNotEmpty) {
               final dataMap = Map<String, Object?>.from(rawDataMap);
               final expectedChecksum =
-                  '${snapDecoded['checksum'] ?? payloadEnvelope?['checksum'] ?? ''}'
+                  '${snapMap['checksum'] ?? payloadEnvelope?['checksum'] ?? ''}'
                       .trim();
               final countsRaw =
-                  snapDecoded['counts'] ?? payloadEnvelope?['counts'];
+                  snapMap['counts'] ?? payloadEnvelope?['counts'];
               final expectedCounts = countsRaw is Map
                   ? <String, int>{
                       for (final e in countsRaw.entries)
@@ -2803,21 +2918,22 @@ class AccountWorkspace {
                     expectedChecksum: expectedChecksum,
                     expectedCounts: expectedCounts,
                   );
-                } catch (_) {
+                } catch (e, st) {
+                  DiagnosticLogger.instance.recordError('account_workspace.L2808', e, stackTrace: st);
                   // رفض أي لقطة تالفة أو متلاعب ببصمتها وعدم اعتماد بياناتها أو خطها الزمني.
                   continue;
                 }
               }
 
-              var wm = CloudJoin.extractSnapshotWatermarkMs(snapDecoded);
+              var wm = CloudJoin.extractSnapshotWatermarkMs(snapMap);
               if (wm == 0 && payloadEnvelope != null) {
                 wm = CloudJoin.extractSnapshotWatermarkMs(payloadEnvelope);
               }
               final freshness = wm > 0
                   ? wm
                   : CloudJoin.parseSyncMs(
-                      snapDecoded['createdAt'] ??
-                          snapDecoded['created_at'] ??
+                      snapMap['createdAt'] ??
+                          snapMap['created_at'] ??
                           payloadEnvelope?['created_at'],
                     );
               final candidatePayload = <String, Object?>{
@@ -2833,6 +2949,13 @@ class AccountWorkspace {
                 isAtomicSnapshot: true,
               );
 
+              final candPreferWorkspace =
+                  isWorkspaceSnapshotName(cand.sourceName) &&
+                      !isWorkspaceSnapshotName(bestSnap?.sourceName ?? '');
+              final candPreferGzipSameScope =
+                  cand.sourceName == 'snapshot_gz.json' &&
+                      bestSnap?.sourceName == 'snapshot.json';
+
               if (bestSnap == null) {
                 bestSnap = cand;
               } else if (cand.recordCount > 0 && bestSnap.recordCount == 0) {
@@ -2844,22 +2967,24 @@ class AccountWorkspace {
                     (cand.freshnessMs == bestSnap.freshnessMs &&
                         (cand.recordCount > bestSnap.recordCount ||
                             (cand.recordCount == bestSnap.recordCount &&
-                                cand.sourceName == 'snapshot.json' &&
-                                bestSnap.sourceName != 'snapshot.json')))) {
+                                (candPreferWorkspace ||
+                                    candPreferGzipSameScope))))) {
                   bestSnap = cand;
                 }
               } else if (cand.recordCount > bestSnap.recordCount ||
                   (cand.recordCount == bestSnap.recordCount &&
                       (cand.watermarkMs > bestSnap.watermarkMs ||
                           (cand.watermarkMs == bestSnap.watermarkMs &&
-                              cand.sourceName == 'snapshot.json' &&
-                              bestSnap.sourceName != 'snapshot.json')))) {
+                              (candPreferWorkspace ||
+                                  candPreferGzipSameScope))))) {
                 bestSnap = cand;
               }
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2864', e, stackTrace: st);
+      }
     }
 
     _PulledWorkspaceCandidate? chosenCandidate;
@@ -2921,7 +3046,9 @@ class AccountWorkspace {
         final d = jsonDecode(utf8.decode(metaRes.bodyBytes));
         if (d is Map) remoteMeta = Map<String, dynamic>.from(d);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L2926', e, stackTrace: st);
+    }
 
     if (remoteMeta == null) {
       try {
@@ -2935,7 +3062,9 @@ class AccountWorkspace {
           final d = jsonDecode(utf8.decode(subRes.bodyBytes));
           if (d is Map) remoteMeta = Map<String, dynamic>.from(d);
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2940', e, stackTrace: st);
+      }
     }
     if (remoteMeta == null && resolutionMeta != null) {
       final hasStoreMeta = (resolutionMeta['storeName'] ??
@@ -2966,7 +3095,9 @@ class AccountWorkspace {
             hasRemoteOperations = true;
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L2971', e, stackTrace: st);
+      }
     }
 
     // إذا لم توجد backup.json أو snapshot.json بعد، ولكن توجد meta.json أو subscription.json
@@ -3040,7 +3171,9 @@ class AccountWorkspace {
             break;
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3045', e, stackTrace: st);
+      }
     }
 
     if (pulled == null && !hasExistingLocalTargetDb) {
@@ -3055,7 +3188,9 @@ class AccountWorkspace {
       backupData = data;
       await FactoryReset.silentBackup(data,
           fileName: FactoryReset.kBackupBeforeSwitch);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3060', e, stackTrace: st);
+    }
 
     var swapped = false;
     try {
@@ -3078,7 +3213,9 @@ class AccountWorkspace {
           if (k == 'workspaceMode') priorTargetMode = v;
           if (k == 'selfRevoked' && v == '1') priorSelfRevoked = true;
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3083', e, stackTrace: st);
+      }
       final isPriorMemberOrRevokedDb =
           priorTargetMode == 'member' || priorSelfRevoked;
       final effectiveHasExistingLocal =
@@ -3104,7 +3241,9 @@ class AccountWorkspace {
               where: 'workspace_id = ? AND server_time > ?',
               whereArgs: [toWorkspaceId, pulledWatermarkMs],
             );
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('account_workspace.L3109', e, stackTrace: st);
+          }
         }
         // فصل تام عن أي قاعدة محلية سابقة للعضو: مسح الحواجز والمؤشرات وقيود العضو القديمة
         // قبل الاستيراد لمنع BackupImportException أو وراثة حاجز مزامنة قديم متضخم.
@@ -3126,14 +3265,18 @@ class AccountWorkspace {
               'demotedToAgentBy',
             ],
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3131', e, stackTrace: st);
+        }
         try {
           await db.delete(
             'sync_quarantine',
             where: 'workspace_id = ?',
             whereArgs: [toWorkspaceId],
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3138', e, stackTrace: st);
+        }
         try {
           await db.insert(
             'sync_meta',
@@ -3157,7 +3300,9 @@ class AccountWorkspace {
               whereArgs: [ourDevId],
             );
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3162', e, stackTrace: st);
+        }
       }
 
       // 4) ترحيل المساحة ثم استيراد بياناتها (مع السماح باختلاف بصمة الجهاز بعد إعادة التثبيت).
@@ -3216,11 +3361,48 @@ class AccountWorkspace {
       }
       await repo.ensureOrgLogoFileMaterialized();
 
+      // قراءة الوضع السابق قبل تبديله لمنع وراثة حاجز المزامنة عند ترقية عضو إلى مالك.
+      var prevWsModeBeforeSwitch = '';
+      try {
+        final mRows = await db.query(
+          'sync_meta',
+          columns: ['value'],
+          where: 'key = ?',
+          whereArgs: ['workspaceMode'],
+          limit: 1,
+        );
+        if (mRows.isNotEmpty) {
+          prevWsModeBeforeSwitch = '${mRows.first['value'] ?? ''}'.trim();
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.prevWsMode', e, stackTrace: st);
+      }
+      final targetWsModePreCheck = resolvedRole == 'member' ? 'member' : 'host';
+      final isMemberUpgradingToOwner =
+          prevWsModeBeforeSwitch == 'member' && targetWsModePreCheck == 'host';
+      final nowWallMs = DateTime.now().millisecondsSinceEpoch;
       // تثبيت حاجز المزامنة الذري حصرياً من المصدر السحابي المستورد (دون وراثة من قاعدة سابقة للعضو)؛
-      // وعند عدم استيراد بيانات سحابية (إعادة استخدام قاعدة مالك محلية قائمة) يُحفظ حاجزها الحالي كما هو.
+      // وعند ترقية عضو سابق إلى مالك أو عند تضخم الحاجز لمستقبل غير واقعي يُصفَّر لمنع حجب عمليات جديدة.
       final int effectiveBarrierMs;
       if (shouldImportPulled) {
-        effectiveBarrierMs = pulledWatermarkMs;
+        effectiveBarrierMs =
+            pulledWatermarkMs > nowWallMs + 86400000 ? 0 : pulledWatermarkMs;
+      } else if (isMemberUpgradingToOwner) {
+        effectiveBarrierMs = 0;
+        try {
+          await db.delete(
+            'sync_meta',
+            where: 'key IN (?, ?, ?, ?)',
+            whereArgs: [
+              'atomic_sync_barrier:$toWorkspaceId',
+              'atomic_sync_barrier',
+              'snapshotThroughTs:$toWorkspaceId',
+              'snapshotThroughTs',
+            ],
+          );
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.clearMemberBarrier', e, stackTrace: st);
+        }
       } else {
         var existingBarrierMs = 0;
         try {
@@ -3234,8 +3416,11 @@ class AccountWorkspace {
           if (bRows.isNotEmpty) {
             existingBarrierMs = CloudJoin.parseSyncMs(bRows.first['value']);
           }
-        } catch (_) {}
-        effectiveBarrierMs = existingBarrierMs;
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3239', e, stackTrace: st);
+        }
+        effectiveBarrierMs =
+            existingBarrierMs > nowWallMs + 86400000 ? 0 : existingBarrierMs;
       }
 
       if (effectiveBarrierMs > 0) {
@@ -3282,7 +3467,9 @@ class AccountWorkspace {
               conflictAlgorithm: ConflictAlgorithm.replace,
             );
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3287', e, stackTrace: st);
+        }
       } else if (shouldImportPulled) {
         // مساحة سحابية بدون لقطة ذات خط أساس (مثل backup.json): تصفير الحواجز والمؤشرات لسحب العمليات من البداية
         try {
@@ -3301,7 +3488,9 @@ class AccountWorkspace {
               'healedCompactedTs:$toWorkspaceId',
             ],
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3306', e, stackTrace: st);
+        }
       }
 
       // تثبيت وضع العضوية/الملكية قبل السحب حتى تعمل قواعد الحماية والمسؤوليات بدقة أثناء Pull/Roster.
@@ -3321,54 +3510,21 @@ class AccountWorkspace {
             whereArgs: [ourDevId],
           );
         }
-      } catch (_) {}
-      if (resolvedRole != 'member') {
-        await repo.checkAndAutoPromoteManager();
-        await repo.restoreManagerOwnership(syncToCloud: false);
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3326', e, stackTrace: st);
       }
-
-      // سحب العمليات اللاحقة لخط الأساس (أو الكل إذا استُوردت نسخة بلا حاجز)
-      try {
-        await CloudFirebaseTransport(
-          repo: repo,
-          dbProvider: () => repo.database,
-          backendUrl: backendUrl,
-          workspaceId: toWorkspaceId,
-          idTokenProvider: () => FirebaseAuthRest.cloudIdToken(),
-        )
-            .pull(
-              forceFullSync: shouldImportPulled && effectiveBarrierMs == 0,
-              resetCursor: shouldImportPulled && effectiveBarrierMs == 0,
-            )
-            .timeout(const Duration(seconds: 25));
-      } catch (_) {}
-
-      // مزامنة قائمة الأجهزة والأعضاء للمنشأة المسترجعة
-      try {
-        await CloudJoin.syncRoster(
-          repo,
-          db,
-          backendUrl: backendUrl,
-          workspaceId: toWorkspaceId,
-        ).timeout(const Duration(seconds: 8));
-      } catch (_) {}
-
-      // 5) هوية سحابية مستقلة مقترنة بالمساحة الجديدة، مع تثبيت وضع العضوية والصلاحيات.
-      try {
-        await db.insert(
-          'sync_meta',
-          {'key': 'workspaceMode', 'value': targetWsMode},
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-      } catch (_) {}
+      // 5) تهيئة وتوثيق الهوية السحابية وتثبيت /members/{uid} بدور owner أولاً
+      // قبل أي استدعاء لـ pull() أو syncRoster() أو restoreManagerOwnership()
+      // لمنع رفض 401/403 عند ترقية جهاز كان مسجلاً كعضو سابقاً.
       await FirebaseAuthRest.resetAnonymousSession(repo);
       await FirebaseAuthRest.ensureScopedAnonymous(repo, toWorkspaceId);
       await FirebaseAuthRest.initSilentAuth(repo);
       FirebaseAuthRest.primeAccountInMemory(account);
       await FirebaseAuthRest.saveSession(repo, account);
       if (account.email.trim().isNotEmpty) {
-        await repo.setSetting('account.email', account.email.trim());
-        await repo.setSetting('email', account.email.trim());
+        final cleanAcctEmail = account.email.trim().toLowerCase();
+        await repo.setSetting('account.email', cleanAcctEmail);
+        await repo.setSetting('email', cleanAcctEmail);
       }
       if (account.displayName.trim().isNotEmpty) {
         final curName = ((await repo.settings())['account.name'] ?? '').trim();
@@ -3380,19 +3536,99 @@ class AccountWorkspace {
       await repo.setSetting('onboardingCompleted', '1');
       await repo.setSetting('has_completed_onboarding', '1');
       await repo.setSetting('cloudWorkspaceProvisioned', '1');
+      try {
+        await db.insert(
+          'sync_meta',
+          {'key': 'workspaceMode', 'value': targetWsMode},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3365', e, stackTrace: st);
+      }
       if (resolvedRole == 'member') {
         await repo.ensureSelfPermissionRow(
           roleCode: memberRoleCode.isEmpty ? 'cashier' : memberRoleCode,
         );
       } else {
+        await CloudJoin.ensureOwnerMembership(
+          repo,
+          backendUrl: backendUrl,
+          workspaceId: toWorkspaceId,
+          allowUpgradeFromMember: true,
+        );
         await repo.checkAndAutoPromoteManager();
         await repo.ensureSelfPermissionRow(roleCode: 'admin');
+        await repo.restoreManagerOwnership(syncToCloud: false);
+      }
+
+      // مزامنة قائمة الأجهزة والأعضاء أولاً لملء coOwnerDeviceIds قبل سحب العمليات السيادية.
+      try {
+        await CloudJoin.syncRoster(
+          repo,
+          db,
+          backendUrl: backendUrl,
+          workspaceId: toWorkspaceId,
+        ).timeout(const Duration(seconds: 8));
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3356', e, stackTrace: st);
+        SyncDiagnostics.instance.recordPushError(
+          e,
+          context: 'account_workspace.syncRoster',
+        );
+      }
+
+      // سحب العمليات اللاحقة لخط الأساس (أو الكل إذا استُوردت نسخة بلا حاجز)
+      try {
+        final switchTransport = CloudFirebaseTransport(
+          repo: repo,
+          dbProvider: () => repo.database,
+          backendUrl: backendUrl,
+          workspaceId: toWorkspaceId,
+          idTokenProvider: () => FirebaseAuthRest.cloudIdToken(),
+        );
+        final pulledCount = await switchTransport
+            .pull(
+              forceFullSync: shouldImportPulled && effectiveBarrierMs == 0,
+              resetCursor: shouldImportPulled && effectiveBarrierMs == 0,
+            )
+            .timeout(const Duration(seconds: 25));
+        if (switchTransport.lastPullSovereignQuarantined > 0) {
+          SyncDiagnostics.instance.pullFinished(
+            ok: false,
+            applied: pulledCount,
+            error: switchTransport.lastPullQuarantineDetails.isNotEmpty
+                ? 'تم حجر ${switchTransport.lastPullSovereignQuarantined} عملية سيادية: ${switchTransport.lastPullQuarantineDetails}'
+                : 'تم حجر ${switchTransport.lastPullSovereignQuarantined} عملية سيادية',
+            context: 'account_workspace.pull → sovereign_quarantine',
+          );
+        } else if (switchTransport.lastPullMissingParentQuarantined > 0) {
+          SyncDiagnostics.instance.pullFinished(
+            ok: false,
+            applied: pulledCount,
+            error: switchTransport.lastPullMissingParentDetails.isNotEmpty
+                ? 'تعليق ${switchTransport.lastPullMissingParentQuarantined} عمليات بانتظار المرجع: ${switchTransport.lastPullMissingParentDetails}'
+                : 'تعليق ${switchTransport.lastPullMissingParentQuarantined} عمليات بانتظار وصول السجل الأب',
+            context: 'account_workspace.pull → missing_parent_quarantine',
+          );
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3346', e, stackTrace: st);
+        SyncDiagnostics.instance.pullFinished(
+          ok: false,
+          error: e,
+          context: 'account_workspace.pull',
+        );
+      }
+
+      if (resolvedRole != 'member') {
         await repo.restoreManagerOwnership();
       }
       // تنظيف أي مساحات محلية يتيمة حتى تبقى مساحة واحدة فقط في الجهاز
       try {
         await repo.purgeNonEmailWorkspaces();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3397', e, stackTrace: st);
+      }
       return AccountLinkOutcome.switched;
     } catch (e) {
       debugPrint('AccountWorkspace: فشل التبديل بعد التفريغ: $e');
@@ -3450,7 +3686,9 @@ class AccountWorkspace {
             {'key': 'workspaceMode', 'value': origMode},
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3455', e, stackTrace: st);
+        }
       }
       return AccountLinkOutcome.switchRestored;
     } catch (e) {
@@ -3470,7 +3708,9 @@ class AccountWorkspace {
     try {
       final mode = await repo.workspaceMode();
       if (mode == 'member') return true;
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3475', e, stackTrace: st);
+    }
     try {
       final st = await repo.settings();
       if ((st['onboardingCompleted'] ?? '') != '0') {
@@ -3502,7 +3742,8 @@ class AccountWorkspace {
           email.contains('@') &&
           activity.isNotEmpty &&
           currency.isNotEmpty;
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3507', e, stackTrace: st);
       return false;
     }
   }
@@ -3604,7 +3845,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3609', e, stackTrace: st);
+      }
     }
 
     await scanCloudNode('roster');
@@ -3638,7 +3881,9 @@ class AccountWorkspace {
               '$root/workspaces/$encWs/devices/$encDup.json',
               timeout: const Duration(seconds: 8),
             );
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('account_workspace.L3643', e, stackTrace: st);
+          }
         }
       }
 
@@ -3649,7 +3894,7 @@ class AccountWorkspace {
           : '${matchedRosterEntry?['name'] ?? matchedRosterEntry?['device_name'] ?? devId}';
       final nowUtc = DateTime.now().toUtc().toIso8601String();
       try {
-        await _authedPatch(
+        final rosterPatchRes = await _authedPatch(
           '$root/workspaces/$encWs/roster/$encDev.json',
           body: jsonEncode({
             'id': devId,
@@ -3667,13 +3912,16 @@ class AccountWorkspace {
             if (isOwner) 'user_role': 'admin',
             'is_paired': 1,
             'app_product': 'almohaseb_v2',
+            'app_version': '$kAppVersion+$kAppBuild',
+            'installed_version': '$kAppVersion+$kAppBuild',
+            'platform': Platform.operatingSystem,
             'updated_at': nowUtc,
             'last_seen': {'.sv': 'timestamp'},
             'last_seen_at': {'.sv': 'timestamp'},
           }),
           timeout: const Duration(seconds: 10),
         );
-        await _authedPatch(
+        final devPatchRes = await _authedPatch(
           '$root/workspaces/$encWs/devices/$encDev.json',
           body: jsonEncode({
             'deviceId': devId,
@@ -3689,6 +3937,9 @@ class AccountWorkspace {
             if (fpHash.isNotEmpty) 'hw_fingerprint': fpHash,
             if (isOwner) 'is_owner': 1,
             'app_product': 'almohaseb_v2',
+            'app_version': '$kAppVersion+$kAppBuild',
+            'installed_version': '$kAppVersion+$kAppBuild',
+            'platform': Platform.operatingSystem,
             'updated_at': nowUtc,
             'last_seen': {'.sv': 'timestamp'},
             'lastSeenAt': {'.sv': 'timestamp'},
@@ -3696,8 +3947,9 @@ class AccountWorkspace {
           }),
           timeout: const Duration(seconds: 10),
         );
+        http.Response? memberPatchRes;
         if (validUid.isNotEmpty) {
-          await _authedPatch(
+          memberPatchRes = await _authedPatch(
             '$root/workspaces/$encWs/members/${Uri.encodeComponent(validUid)}.json',
             body: jsonEncode({
               'name': nameToUse,
@@ -3707,7 +3959,28 @@ class AccountWorkspace {
             timeout: const Duration(seconds: 8),
           );
         }
-      } catch (_) {}
+        for (final entry in <(String, http.Response?)>[
+          ('roster', rosterPatchRes),
+          ('devices', devPatchRes),
+          ('members', memberPatchRes),
+        ]) {
+          final r = entry.$2;
+          if (r != null && (r.statusCode == 401 || r.statusCode == 403 || r.statusCode >= 400)) {
+            final err = Exception('cloud-http-${r.statusCode}: ${entry.$1} rejected');
+            DiagnosticLogger.instance.recordError('account_workspace.syncMemberDevice.patch.${entry.$1}', err);
+            SyncDiagnostics.instance.recordPushError(
+              err,
+              context: 'account_workspace.syncMemberDevice.patch:${entry.$1}',
+            );
+          }
+        }
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3718', e, stackTrace: st);
+        SyncDiagnostics.instance.recordPushError(
+          e,
+          context: 'account_workspace.syncMemberDevice.patch',
+        );
+      }
       if (isOwner) {
         try {
           await CloudJoin.reserveDevicePrefixInCloud(
@@ -3716,7 +3989,9 @@ class AccountWorkspace {
             workspaceId: workspaceId,
             deviceId: devId,
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L3727', e, stackTrace: st);
+        }
       }
       return devId;
     }
@@ -3727,7 +4002,7 @@ class AccountWorkspace {
         displayName.trim().isNotEmpty ? displayName.trim() : devId;
     final nowUtcNew = DateTime.now().toUtc().toIso8601String();
     try {
-      await _authedPut(
+      final rosterPutRes = await _authedPut(
         '$root/workspaces/$encWs/roster/$encDev.json',
         body: jsonEncode({
           'id': devId,
@@ -3754,7 +4029,7 @@ class AccountWorkspace {
         }),
         timeout: const Duration(seconds: 10),
       );
-      await _authedPut(
+      final devPutRes = await _authedPut(
         '$root/workspaces/$encWs/devices/$encDev.json',
         body: jsonEncode({
           'deviceId': devId,
@@ -3779,8 +4054,9 @@ class AccountWorkspace {
         }),
         timeout: const Duration(seconds: 10),
       );
+      http.Response? memberPutPatchRes;
       if (validUid.isNotEmpty) {
-        await _authedPatch(
+        memberPutPatchRes = await _authedPatch(
           '$root/workspaces/$encWs/members/${Uri.encodeComponent(validUid)}.json',
           body: jsonEncode({
             'name': nameToUse,
@@ -3790,7 +4066,28 @@ class AccountWorkspace {
           timeout: const Duration(seconds: 8),
         );
       }
-    } catch (_) {}
+      for (final entry in <(String, http.Response?)>[
+        ('roster', rosterPutRes),
+        ('devices', devPutRes),
+        ('members', memberPutPatchRes),
+      ]) {
+        final r = entry.$2;
+        if (r != null && (r.statusCode == 401 || r.statusCode == 403 || r.statusCode >= 400)) {
+          final err = Exception('cloud-http-${r.statusCode}: ${entry.$1} rejected');
+          DiagnosticLogger.instance.recordError('account_workspace.syncMemberDevice.put.${entry.$1}', err);
+          SyncDiagnostics.instance.recordPushError(
+            err,
+            context: 'account_workspace.syncMemberDevice.put:${entry.$1}',
+          );
+        }
+      }
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3801', e, stackTrace: st);
+      SyncDiagnostics.instance.recordPushError(
+        e,
+        context: 'account_workspace.syncMemberDevice.put',
+      );
+    }
     if (isOwner) {
       try {
         await CloudJoin.reserveDevicePrefixInCloud(
@@ -3799,7 +4096,9 @@ class AccountWorkspace {
           workspaceId: workspaceId,
           deviceId: devId,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L3810', e, stackTrace: st);
+      }
     }
     return devId;
   }
@@ -3845,7 +4144,9 @@ class AccountWorkspace {
         where: 'id = ?',
         whereArgs: [workspaceId],
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3856', e, stackTrace: st);
+    }
 
     // منع إنشاء أي عقدة مساحة عمل في السحابة إلا بعد استكمال كافة الحقول الإلزامية
     final mandatoryComplete = await isMandatoryRegistrationComplete(
@@ -3885,17 +4186,23 @@ class AccountWorkspace {
         displayName: ownerName,
         isOwner: true,
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3896', e, stackTrace: st);
+    }
     try {
       await CloudJoin.migrateOwnerMembership(repo,
           backendUrl: backendUrl,
           workspaceId: workspaceId,
           previousUid: previousUid);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3902', e, stackTrace: st);
+    }
     try {
       await DeviceRegistry.upsertBinding(repo,
           backendUrl: backendUrl, force: true);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3906', e, stackTrace: st);
+    }
     await repo.setSetting('cloudWorkspaceProvisioned', '1');
     await ensureDeviceId(repo);
   }
@@ -3963,7 +4270,9 @@ class AccountWorkspace {
       );
       await repo.setSetting('cloudWorkspaceProvisioned', '1');
       await AutoBackupService.silentWorkspaceBackup(repo, force: true);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L3974', e, stackTrace: st);
+    }
   }
 
   /// حفظ معلومات المنشأة في السجل المحلي (`SharedPreferences`) ليتمكن المستخدم من التبديل بينها دون تداخل.
@@ -3999,7 +4308,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4010', e, stackTrace: st);
+      }
       final entryMap = info.toJson().map((k, v) => MapEntry(k, v));
       if (preservedPwHash.isNotEmpty) {
         entryMap['passwordHash'] = preservedPwHash;
@@ -4009,7 +4320,9 @@ class AccountWorkspace {
         FirebaseAuthRest.prefsWorkspacesListKey,
         jsonEncode(list),
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4020', e, stackTrace: st);
+    }
   }
 
   /// إزالة منشأة من سجل الدخول السريع المحلي (`SharedPreferences`) مع خيار حذف ملف قاعدة بياناتها من القرص.
@@ -4036,7 +4349,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4047', e, stackTrace: st);
+      }
       await prefs.setString(
         FirebaseAuthRest.prefsWorkspacesListKey,
         jsonEncode(list),
@@ -4046,11 +4361,15 @@ class AccountWorkspace {
       if (activeWs == cleanWs) {
         await prefs.remove(FirebaseAuthRest.prefsWorkspaceIdKey);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4057', e, stackTrace: st);
+    }
     if (deleteDbFile) {
       try {
         await AppDatabase.instance.deleteWorkspaceDatabaseFile(cleanWs);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4061', e, stackTrace: st);
+      }
     }
   }
 
@@ -4097,7 +4416,8 @@ class AccountWorkspace {
         Database? ghost;
         try {
           ghost = await openDatabase(file.path, readOnly: true);
-        } catch (_) {
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L4108', e, stackTrace: st);
           // ملف تالف أو ليس قاعدة SQLite صالحة — مسودة شبح تُمسح.
           await _safeDeleteDbFile(file.path);
           continue;
@@ -4114,7 +4434,9 @@ class AccountWorkspace {
             if (stRows.isNotEmpty) {
               storeName = '${stRows.first['value'] ?? ''}'.trim();
             }
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('account_workspace.L4125', e, stackTrace: st);
+          }
 
           // (ب) الحسابات والعمليات المالية.
           var accountsCount = 0;
@@ -4129,7 +4451,9 @@ class AccountWorkspace {
               } else {
                 transactionsCount = n;
               }
-            } catch (_) {}
+            } catch (e, st) {
+              DiagnosticLogger.instance.recordError('account_workspace.L4140', e, stackTrace: st);
+            }
           }
 
           final isGhost = isGhostWorkspaceSnapshot(
@@ -4142,16 +4466,21 @@ class AccountWorkspace {
           // إغلاق المقبض قبل الحذف كي لا يبقى الملف مقفلاً على المنصة.
           try {
             await ghost.close();
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('account_workspace.L4153', e, stackTrace: st);
+          }
           ghost = null;
           await _safeDeleteDbFile(file.path);
         } finally {
           try {
             await ghost?.close();
-          } catch (_) {}
+          } catch (e, st) {
+            DiagnosticLogger.instance.recordError('account_workspace.L4159', e, stackTrace: st);
+          }
         }
       }
-    } catch (_) {
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4162', e, stackTrace: st);
       // التنظيف الذاتي لا يُفشل أي مسار استدعٍ أبداً.
     }
   }
@@ -4177,7 +4506,9 @@ class AccountWorkspace {
       try {
         final f = File('$dbPath$suffix');
         if (f.existsSync()) await f.delete();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4188', e, stackTrace: st);
+      }
     }
   }
 
@@ -4258,7 +4589,9 @@ class AccountWorkspace {
             mapByWs[wsId] = info;
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4269', e, stackTrace: st);
+      }
     }
 
     // 2) فحص السجل المحلي في SharedPreferences (مع استبعاد أي منشأة محفوظة بدور عضو)
@@ -4292,7 +4625,9 @@ class AccountWorkspace {
                 final dbFile = File(p.join(await databaseDirectory(),
                     'nexora_${info.workspaceId}.db'));
                 if (!dbFile.existsSync()) continue;
-              } catch (_) {}
+              } catch (e, st) {
+                DiagnosticLogger.instance.recordError('account_workspace.L4303', e, stackTrace: st);
+              }
             }
             if (matchesFilter(info.ownerEmail, info.phone)) {
               final existing = mapByWs[info.workspaceId];
@@ -4316,7 +4651,9 @@ class AccountWorkspace {
           }
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4327', e, stackTrace: st);
+    }
 
     return mapByWs.values.toList();
   }
@@ -4336,7 +4673,9 @@ class AccountWorkspace {
     try {
       final prefs = await SharedPreferences.getInstance();
       storedHash = (prefs.getString('workspace_pw_hash.$cleanWs') ?? '').trim();
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4347', e, stackTrace: st);
+    }
 
     if (storedHash.isEmpty) {
       try {
@@ -4347,7 +4686,9 @@ class AccountWorkspace {
             break;
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4358', e, stackTrace: st);
+      }
     }
 
     if (storedHash.isEmpty) return null;
@@ -4432,7 +4773,9 @@ class AccountWorkspace {
             }
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4443', e, stackTrace: st);
+      }
     }
 
     final result = mapByWs.values.toList();
@@ -4564,7 +4907,9 @@ class AccountWorkspace {
         await FactoryReset.silentBackup(oldData,
             fileName: FactoryReset.kBackupBeforeSwitch);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4575', e, stackTrace: st);
+    }
 
     // 1) توليد workspaceId فريد جديد وإغلاق اتصال SQLite السابق وفتح ملف SQLite جديد ونظيف كلياً
     SubscriptionGuard.debugReset();
@@ -4576,7 +4921,9 @@ class AccountWorkspace {
         try {
           await AppDatabase.instance.openForWorkspace(prevWsId);
           await DatabaseHelper.instance.close();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L4587', e, stackTrace: st);
+        }
       }
       await AppDatabase.instance.openForWorkspace(newWsId);
     }
@@ -4589,7 +4936,9 @@ class AccountWorkspace {
       try {
         final db = await repo.database;
         await db.delete('workspaces', where: 'id = ?', whereArgs: [prevWsId]);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4600', e, stackTrace: st);
+      }
     }
 
     // 2) تثبيت كافة الحقول الإجبارية للمنشأة الجديدة بنسبة 100%
@@ -4628,7 +4977,9 @@ class AccountWorkspace {
         where: 'id = ?',
         whereArgs: [newWsId],
       );
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4639', e, stackTrace: st);
+    }
 
     // 3) تثبيت جلسة الحساب والصلاحيات في قاعدة البيانات الجديدة و SharedPreferences
     final activeAccBeforeSwitch = FirebaseAuthRest.activeAccount;
@@ -4681,7 +5032,9 @@ class AccountWorkspace {
       try {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('workspace_pw_hash.$newWsId', pwHash);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4692', e, stackTrace: st);
+      }
     }
 
     final wsInfo = WorkspaceInfo(
@@ -4782,7 +5135,9 @@ class AccountWorkspace {
               );
             }
           }
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L4793', e, stackTrace: st);
+        }
       } else {
         try {
           await bind(
@@ -4794,7 +5149,9 @@ class AccountWorkspace {
             extraMeta: extraMeta,
             force: true,
           );
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L4805', e, stackTrace: st);
+        }
       }
       try {
         await syncMemberDeviceInWorkspace(
@@ -4806,11 +5163,15 @@ class AccountWorkspace {
           displayName: displayName.isNotEmpty ? displayName : cleanStore,
           isOwner: true,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4817', e, stackTrace: st);
+      }
       try {
         await DeviceRegistry.upsertBinding(repo,
             backendUrl: backendUrl, force: true);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4821', e, stackTrace: st);
+      }
       await repo.setSetting('cloudWorkspaceProvisioned', '1');
       try {
         await SubscriptionGuard.ensureTrialStarted(
@@ -4818,10 +5179,14 @@ class AccountWorkspace {
           backendUrl: backendUrl,
           workspaceId: newWsId,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4829', e, stackTrace: st);
+      }
       try {
         await AutoBackupService.silentWorkspaceBackup(repo, force: true);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4832', e, stackTrace: st);
+      }
     }
 
     return newWsId;
@@ -4880,7 +5245,9 @@ class AccountWorkspace {
           final prefs = await SharedPreferences.getInstance();
           prevPwHash =
               (prefs.getString('workspace_pw_hash.$currentWs') ?? '').trim();
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L4891', e, stackTrace: st);
+        }
       }
       await saveWorkspaceToLocalRegistry(
         WorkspaceInfo(
@@ -4906,7 +5273,9 @@ class AccountWorkspace {
         await FactoryReset.silentBackup(currentData,
             fileName: FactoryReset.kBackupBeforeSwitch);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4917', e, stackTrace: st);
+    }
 
     // 2) إغلاق اتصال SQLite الحالي وفتح ملف قاعدة البيانات المعزول للمنشأة المستهدفة (nexora_${target}.db)
     SubscriptionGuard.debugReset();
@@ -4922,7 +5291,9 @@ class AccountWorkspace {
       try {
         await AppDatabase.instance.openForWorkspace(currentWs);
         await DatabaseHelper.instance.close();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4933', e, stackTrace: st);
+      }
     }
     await AppDatabase.instance.openForWorkspace(target);
     repo.debugSetWorkspaceId(target);
@@ -4973,7 +5344,9 @@ class AccountWorkspace {
           targetDisplayName = '${wsRows.first['owner_name'] ?? ''}'.trim();
         }
       }
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L4984', e, stackTrace: st);
+    }
 
     if (targetEmail.isEmpty) {
       try {
@@ -4985,7 +5358,9 @@ class AccountWorkspace {
             break;
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L4996', e, stackTrace: st);
+      }
     }
 
     if (overrideAccount != null && overrideAccount.email.trim().isNotEmpty) {
@@ -5075,7 +5450,9 @@ class AccountWorkspace {
           workspaceId: target,
           idTokenProvider: () => FirebaseAuthRest.cloudIdToken(),
         ).pull(forceFullSync: true).timeout(const Duration(seconds: 20));
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5086', e, stackTrace: st);
+      }
     }
 
     await repo.ensureOrgLogoFileMaterialized();
@@ -5129,6 +5506,7 @@ class AccountWorkspace {
     await FirebaseAuthRest.syncSessionOnWorkspaceSwitch(
       repo,
       expectedEmail: finalEmail,
+      workspaceId: target,
     );
     if (finalEmail.isNotEmpty) {
       await repo.setSetting('account.email', finalEmail);
@@ -5145,7 +5523,9 @@ class AccountWorkspace {
         final prefs = await SharedPreferences.getInstance();
         targetPwHash =
             (prefs.getString('workspace_pw_hash.$target') ?? '').trim();
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5157', e, stackTrace: st);
+      }
     }
     if (targetPwHash.isNotEmpty) {
       await repo.setSetting('password_hash', targetPwHash);
@@ -5153,7 +5533,9 @@ class AccountWorkspace {
       try {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('workspace_pw_hash.$target', targetPwHash);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5165', e, stackTrace: st);
+      }
     }
     await repo.setSetting('has_completed_onboarding', '1');
     await repo.setSetting('onboardingCompleted', '1');
@@ -5192,7 +5574,9 @@ class AccountWorkspace {
           backendUrl: backendUrl,
           workspaceId: target,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5204', e, stackTrace: st);
+      }
       try {
         await syncMemberDeviceInWorkspace(
           repo,
@@ -5203,7 +5587,9 @@ class AccountWorkspace {
           displayName: finalDisplayName.isNotEmpty ? finalDisplayName : storeName,
           isOwner: true,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5215', e, stackTrace: st);
+      }
       try {
         final dbTarget = await repo.database;
         await CloudJoin.syncRoster(
@@ -5217,11 +5603,15 @@ class AccountWorkspace {
           backendUrl: backendUrl,
           workspaceId: target,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5229', e, stackTrace: st);
+      }
       try {
         await DeviceRegistry.upsertBinding(repo,
             backendUrl: backendUrl, force: true);
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5233', e, stackTrace: st);
+      }
       try {
         final devId = await ensureDeviceId(repo);
         final devKey = devId.replaceAll(RegExp(r'[.#$\[\]/]'), '_');
@@ -5238,7 +5628,9 @@ class AccountWorkspace {
           }),
           timeout: const Duration(seconds: 8),
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5250', e, stackTrace: st);
+      }
       try {
         await SubscriptionGuard.check(
           repo,
@@ -5246,7 +5638,9 @@ class AccountWorkspace {
           workspaceId: target,
           force: true,
         );
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5258', e, stackTrace: st);
+      }
     }
     return true;
   }
@@ -5279,7 +5673,9 @@ class AccountWorkspace {
             break;
           }
         }
-      } catch (_) {}
+      } catch (e, st) {
+        DiagnosticLogger.instance.recordError('account_workspace.L5291', e, stackTrace: st);
+      }
     }
 
     // 1) حذف شامل وصريح من السحابة (العقدة الجذرية للمنشأة + التراخيص + الفهارس)
@@ -5312,7 +5708,9 @@ class AccountWorkspace {
       for (final p in paths) {
         try {
           await _authedDelete(p, timeout: const Duration(seconds: 10));
-        } catch (_) {}
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError('account_workspace.L5324', e, stackTrace: st);
+        }
       }
     }
 
@@ -5320,7 +5718,9 @@ class AccountWorkspace {
     try {
       final db = await repo.database;
       await db.delete('workspaces', where: 'id = ?', whereArgs: [cleanWs]);
-    } catch (_) {}
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError('account_workspace.L5332', e, stackTrace: st);
+    }
 
     // 3) إزالة من السجل المحلي (SharedPreferences) وحذف ملف nexora_${wsId}.db من الجهاز
     await removeWorkspaceFromLocalRegistry(

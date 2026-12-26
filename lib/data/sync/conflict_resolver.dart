@@ -44,12 +44,9 @@ class ConflictResolver {
         final isExplicitRestore = incoming.opType == OpKind.restore ||
             '${incoming.payload['restore_op_id'] ?? ''}'.trim().isNotEmpty;
         if (!isExplicitRestore) {
-          if (sameOriginDevice && incoming.version <= localVersion) {
-            return false;
-          }
-          if (tIn > 0 && tLocal > 0 && tIn <= tLocal) {
-            return false;
-          }
+          // منع إحياء السجلات المحذوفة (Tombstone Resurrection) بسبب فرق ساعات الأجهزة:
+          // لا يُعاد إنشاء سجل محذوف إلا عبر عملية restore صريحة.
+          return false;
         }
       }
       if (incoming.opType == OpKind.create) {
@@ -82,13 +79,30 @@ class ConflictResolver {
       return incoming.deviceId.compareTo(localDevId) <= 0;
     }
 
-    // مسار عدم اكتمال server_time في أحد الطرفين: نفس الترتيب القياسي الموحّد
-    if (incoming.version != localVersion) {
-      return incoming.version > localVersion;
+    // مسار عدم اكتمال server_time في أحد الطرفين:
+    // حماية صارمة: لا يُسمح لرسالة مصالحة جماعية (__reconciled) بلا وقت خادم
+    // موثق أو بساعة جوال فقط أن تطمس رصيداً محلياً موثقاً بوقت خادم (server_time).
+    if (locServerMs > 0 &&
+        inServerMs == 0 &&
+        incoming.payload['__reconciled'] == true) {
+      return false;
     }
-
+    // نقارن الطابع الزمني أولاً حتى لا يتفوق version مستقل لجهاز قديم على تعديل أحدث،
+    // وعند التساوي التام في نفس الملي ثانية نعتمد الحذف أولاً ثم version كفاصل تعادل.
     if (tIn != tLocal) {
       return tIn > tLocal;
+    }
+    if (incoming.opType == OpKind.delete_ &&
+        localLatest?.opType != OpKind.delete_) {
+      return true;
+    }
+    if (localLatest?.opType == OpKind.delete_ &&
+        incoming.opType != OpKind.delete_ &&
+        incoming.opType != OpKind.restore) {
+      return false;
+    }
+    if (incoming.version != localVersion) {
+      return incoming.version > localVersion;
     }
 
     final localDevId = localLatest?.deviceId ?? '';
