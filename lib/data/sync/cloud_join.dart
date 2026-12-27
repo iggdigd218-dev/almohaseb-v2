@@ -2158,6 +2158,11 @@ class CloudJoin {
       'pharmacy_purchases',
       'pharmacy_shifts',
       'pharmacy_movements',
+      // (3.99.34 — تدقيق ذري) شمول التذكيرات والقوالب والصلاحيات وتقييم المخزون (WAC) في اللقطة.
+      'reminders',
+      'templates',
+      'user_permissions',
+      'item_valuations',
     ];
     final allowMediaSync =
         (await repo.getSetting('allow_cloud_media_sync')) == '1' ||
@@ -2174,7 +2179,16 @@ class CloudJoin {
       }
       List<Map<String, Object?>> rows;
       try {
-        rows = await db.query(t);
+        if (t == 'user_permissions') {
+          final activeWs = await repo.activeWorkspaceId();
+          rows = await db.query(
+            t,
+            where: "COALESCE(TRIM(store_id), '') = '' OR store_id = ?",
+            whereArgs: [activeWs],
+          );
+        } else {
+          rows = await db.query(t);
+        }
       } catch (e, st) {
         DiagnosticLogger.instance.recordError('cloud_join.L2027', e, stackTrace: st);
         snapshot[t] = const <Map<String, Object?>>[];
@@ -4786,7 +4800,7 @@ class CloudJoin {
               }
               final remProduct =
                   '${remVal['app_product'] ?? ''}'.trim().toLowerCase();
-              if (remProduct != 'almohaseb_v2') continue;
+              if (remProduct != 'almohaseb_plus') continue;
               final remFp =
                   '${remVal['fingerprint'] ?? remVal['hw_fingerprint'] ?? ''}'
                       .trim();
@@ -4809,7 +4823,7 @@ class CloudJoin {
         map['revoked_at'] = '';
         map['expelled_at'] = '';
         map['is_paired'] = 1;
-        map['app_product'] = 'almohaseb_v2';
+        map['app_product'] = 'almohaseb_plus';
         await _putJson(
             '$root/roster/${Uri.encodeComponent(devIdStr)}.json',
             map,
@@ -6519,7 +6533,7 @@ class CloudJoin {
             'user_id': uid,
             'user_role': role.code,
             'user_permissions': permStr,
-            'app_product': 'almohaseb_v2',
+            'app_product': 'almohaseb_plus',
           },
           timeout: const Duration(seconds: 20),
         );
@@ -8215,7 +8229,7 @@ class CloudJoin {
   ///
   /// حماية صارمة لعملية الترحيل من «المحاسب v2» إلى «المحاسب بلاس»:
   ///  - لا تُطبَّق إطلاقاً على المالك (`isOwner` أو `is_owner == 1`).
-  ///  - لا تُطبَّق على أجهزة مسجّلة في v2 فقط (بدون وسم `app_product: almohaseb_v2`)
+  ///  - لا تُطبَّق على أجهزة مسجّلة في v2 فقط (بدون وسم `app_product: almohaseb_plus`)
   ///    إلا إذا كان هناك طلب خروج/مغادرة أو شاهد طرد صريح بالفعل.
   static Future<bool> detectAndFinalizeClearedMemberLogout(
     Repo repo, {
