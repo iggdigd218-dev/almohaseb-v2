@@ -1028,4 +1028,223 @@ class SovereignAuthorityGuard {
     // في الوضع المستقل الصرف بلا أي أجهزة أخرى مسجلة (مثل اختبارات الوحدات المعزولة)
     return true;
   }
+
+  /// هل تحمل العملية أعلام تجاوز حساسة للمخزون؟ (تُحصر بالمالك فقط).
+  static bool hasInventoryBypassFlags(SyncOperation op) {
+    final p = op.payload;
+    return p['__from_baseline'] == 1 ||
+        p['__from_baseline'] == true ||
+        p['__from_repair'] == 1 ||
+        p['__from_repair'] == true ||
+        p['__no_stock_delta'] == 1 ||
+        p['__no_stock_delta'] == true;
+  }
+
+  /// هل تمسّ العملية كيانات أو تعديلات مخزنية مقيدة بصلاحية `manage_warehouses`؟
+  /// (المخازن، التحويلات المخزنية، قيود التسوية `adjust`، أو تعديل `warehouse_stocks` المباشر).
+  static bool isWarehousePrivilegeMutation(SyncOperation op) {
+    if (op.entityType == EntityKind.warehouse ||
+        op.entityType == EntityKind.warehouseTransfer ||
+        op.entityType == EntityKind.warehouseStock) {
+      // لا نثق بأعلام العميل (`__from_stock_move` / `__from_warehouse_transfer` / `__is_wh_seed`)
+      // كإعفاء أعمى — كل عملية `warehouseStock` تخضع للتحقق الفعلي من السجل الأم داخل قاعدة البيانات.
+      return true;
+    }
+    if (op.entityType == EntityKind.stockMove) {
+      final kind = '${op.payload['kind'] ?? ''}'.trim().toLowerCase();
+      if (kind == 'adjust') return true;
+    }
+    return false;
+  }
+
+  /// يتحقق فعلياً داخل قاعدة البيانات من أن عملية `warehouseStock` مشتقة من حركة أم موثقة
+  /// (وليس مجرد علم مزوّر أرسله العميل):
+  ///   - `__from_stock_move`: يجب أن يوجد صف غير محذوف في `stock_moves` بنفس `id` و`workspace_id`
+  ///     و`item_id` و`warehouse_id`، وألا يكون `kind = 'adjust'` لغير مصرح له.
+  ///   - `__from_stock_move_delete`: يجب أن يوجد صف محذوف ناعماً (`deleted_at != ''`) في `stock_moves`
+  ///     بنفس `id` و`item_id` و`warehouse_id`.
+  ///   - `__from_warehouse_transfer`: يجب أن يوجد صف غير محذوف في `warehouse_transfers` بنفس `id`،
+  ///     مع بقاء التحويلات مقيدة بصلاحية `manage_warehouses` (لا إعفاء لغير المخوّل).
+  ///   - `__is_wh_seed`: مرفوض تماماً من غير المالك، ولا يُمرّر للمالك إلا عند عدم وجود صف مسبق لنفس الزوج.
+  static Future<bool> verifyWarehouseStockDerivationInDb(
+    DatabaseExecutor txn,
+    SyncOperation op,
+  ) async {
+    if (op.entityType != EntityKind.warehouseStock) return false;
+    final p = op.payload;
+    final ws = op.workspaceId.trim().isEmpty ? 'default' : op.workspaceId.trim();
+    final itemId = (p['item_id'] as num?)?.toInt();
+    final whId = (p['warehouse_id'] as num?)?.toInt();
+    if (itemId == null || itemId <= 0 || whId == null || whId <= 0) {
+      return false;
+    }
+
+    final fromMove = p['__from_stock_move'];
+    if (fromMove != null) {
+      final moveId = fromMove is num
+          ? fromMove.toInt()
+          : int.tryParse('$fromMove'.trim());
+      if (moveId == null || moveId <= 0) return false;
+      final rows = await txn.query(
+        'stock_moves',
+        columns: const ['id', 'kind', 'item_id', 'warehouse_id', 'deleted_at'],
+        where:
+            "id = ? AND COALESCE(NULLIF(TRIM(workspace_id), ''), 'default') = ?",
+        whereArgs: [moveId, ws],
+        limit: 1,
+      );
+      if (rows.isEmpty) return false;
+      final r = rows.first;
+      if ('${r['deleted_at'] ?? ''}'.trim().isNotEmpty) return false;
+      if ((r['item_id'] as num?)?.toInt() != itemId) return false;
+      final moveWhId = (r['warehouse_id'] as num?)?.toInt();
+      if (moveWhId != null && moveWhId > 0 && moveWhId != whId) return false;
+      final kind = '${r['kind'] ?? ''}'.trim().toLowerCase();
+      // قيود التسوية adjust تتطلب صلاحية manage_warehouses صراحةً ولا تُعفى عبر الاشتقاق.
+      if (kind == 'adjust') return false;
+      return true;
+    }
+
+    final fromMoveDel = p['__from_stock_move_delete'];
+    if (fromMoveDel != null) {
+      final moveId = fromMoveDel is num
+          ? fromMoveDel.toInt()
+          : int.tryParse('$fromMoveDel'.trim());
+      if (moveId == null || moveId <= 0) return false;
+      final rows = await txn.query(
+        'stock_moves',
+        columns: const ['id', 'kind', 'item_id', 'warehouse_id', 'deleted_at'],
+        where:
+            "id = ? AND COALESCE(NULLIF(TRIM(workspace_id), ''), 'default') = ?",
+        whereArgs: [moveId, ws],
+        limit: 1,
+      );
+      if (rows.isEmpty) return false;
+      final r = rows.first;
+      if ('${r['deleted_at'] ?? ''}'.trim().isEmpty) return false;
+      if ((r['item_id'] as num?)?.toInt() != itemId) return false;
+      final moveWhId = (r['warehouse_id'] as num?)?.toInt();
+      if (moveWhId != null && moveWhId > 0 && moveWhId != whId) return false;
+      final kind = '${r['kind'] ?? ''}'.trim().toLowerCase();
+      if (kind == 'adjust') return false;
+      return true;
+    }
+
+    // `__from_warehouse_transfer` و `__is_wh_seed` لا تُعفى إطلاقاً لغير المالك/المخوّل.
+    return false;
+  }
+
+  /// التحقق من صلاحية المرسل لتنفيذ عمليات المخازن أو أعلام التجاوز السيادية:
+  /// - أعلام التجاوز (`__from_baseline` / `__from_repair` / `__no_stock_delta`): المالك فقط.
+  /// - عمليات `warehouse` / `warehouse_transfer` / `adjust` / `warehouse_stocks` المباشر:
+  ///   المالك، أو مستخدم نشط مرتبط بجهاز المرسل ويملك `manage_warehouses` صراحةً.
+  static Future<bool> isSenderAuthorizedForWarehouse(
+    DatabaseExecutor txn,
+    SyncOperation op, {
+    String? ownDeviceId,
+  }) async {
+    final ownerOk = await isSenderAuthorizedOwner(
+      txn,
+      op,
+      ownDeviceId: ownDeviceId,
+    );
+    if (ownerOk) return true;
+
+    final senderId = op.deviceId.trim();
+    if (senderId.isEmpty) return false;
+    try {
+      String ownerMetaId = '';
+      final coOwnerDevIds = <String>{};
+      final metaRows = await txn.query(
+        'sync_meta',
+        columns: const ['key', 'value'],
+        where: "key IN ('ownerDeviceId', 'coOwnerDeviceIds')",
+      );
+      for (final r in metaRows) {
+        final k = '${r['key'] ?? ''}'.trim();
+        final v = '${r['value'] ?? ''}'.trim();
+        if (k == 'ownerDeviceId') ownerMetaId = v;
+        if (k == 'coOwnerDeviceIds' && v.isNotEmpty) {
+          for (final id in v.split(',')) {
+            final t = id.trim();
+            if (t.isNotEmpty) coOwnerDevIds.add(t);
+          }
+        }
+      }
+
+      final devRows = await txn.query(
+        'devices',
+        columns: const ['user_id', 'is_owner', 'revoked_at', 'expelled_at'],
+        where: 'id = ?',
+        whereArgs: [senderId],
+        limit: 1,
+      );
+
+      if (devRows.isEmpty) {
+        // في المساحات المقترنة فعلياً (حيث ownerDeviceId معرّف صراحةً) نُغلق الباب أمام أي جهاز مجهول.
+        // أما في المساحات المستقلة غير المقترنة / بيئات الاختبار المعزولة دون ownerDeviceId فنسمح بالعملية.
+        return ownerMetaId.isEmpty;
+      }
+
+      final dev = devRows.first;
+      if ('${dev['revoked_at'] ?? ''}'.trim().isNotEmpty ||
+          '${dev['expelled_at'] ?? ''}'.trim().isNotEmpty) {
+        return false;
+      }
+      final isOwnerDev = (((dev['is_owner'] as num?)?.toInt() ?? 0) == 1) ||
+          coOwnerDevIds.contains(senderId) ||
+          (ownerMetaId.isNotEmpty && senderId == ownerMetaId);
+      if (isOwnerDev) return true;
+
+      // أعلام التجاوز السيادية محصورة بالمالك فقط ولا تُمنح لأي عضو.
+      if (hasInventoryBypassFlags(op)) return false;
+
+      final userId = (dev['user_id'] as num?)?.toInt();
+      if (userId == null) return false;
+      final uRows = await txn.query(
+        'users',
+        columns: const ['permissions', 'active', 'deleted_at'],
+        where: 'id = ?',
+        whereArgs: [userId],
+        limit: 1,
+      );
+      if (uRows.isEmpty) return false;
+      final u = uRows.first;
+      if (((u['active'] as num?)?.toInt() ?? 1) != 1 ||
+          '${u['deleted_at'] ?? ''}'.trim().isNotEmpty) {
+        return false;
+      }
+      final rawPerms = '${u['permissions'] ?? ''}'.trim();
+      if (rawPerms.isEmpty) return false;
+      if (rawPerms.startsWith('{')) {
+        try {
+          final decoded = jsonDecode(rawPerms);
+          if (decoded is Map) {
+            return decoded['manage_warehouses'] == true ||
+                decoded['manage_warehouses'] == 1;
+          }
+        } catch (e, st) {
+          DiagnosticLogger.instance.recordError(
+            'sync_quarantine.parseWarehousePermissionsJson',
+            e,
+            stackTrace: st,
+          );
+          return false;
+        }
+      }
+      final perms = rawPerms
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toSet();
+      return perms.contains('manage_warehouses');
+    } catch (e, st) {
+      DiagnosticLogger.instance.recordError(
+        'sync_quarantine.isSenderAuthorizedForWarehouse',
+        e,
+        stackTrace: st,
+      );
+      return false;
+    }
+  }
 }

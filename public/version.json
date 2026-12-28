@@ -1,5 +1,5 @@
 {
-  "version": "3.99.34+451",
+  "version": "3.99.37+454",
   "minSupported": "3.13.0",
   "sha256": "",
   "sha256Variants": {
@@ -17,12 +17,12 @@
     "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
   },
   "downloadsMirror": {
-    "android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.34-451/Almohaseb-Plus-arm64.apk",
+    "android": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.37-454/Almohaseb-Plus-arm64.apk",
     "androidVariants": {
-      "arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.34-451/Almohaseb-Plus-arm64.apk",
-      "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.34-451/nexora-armv7.apk"
+      "arm64": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.37-454/Almohaseb-Plus-arm64.apk",
+      "armv7": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.37-454/nexora-armv7.apk"
     },
-    "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.34-451/NexoraSetup.exe"
+    "windows": "https://iggdigd218-dev.github.io/almohaseb-v2/releases/3.99.37-454/NexoraSetup.exe"
   },
   "downloadsFallbackGithub": {
     "android": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/Almohaseb-Plus-arm64.apk",
@@ -32,6 +32,6 @@
     },
     "windows": "https://github.com/iggdigd218-dev/almohaseb-v2/releases/download/latest/NexoraSetup.exe"
   },
-  "publishedAt": "2026-12-27T00:35:00Z",
-  "notes": "• إغلاق فجوات المزامنة الذرية عبر اللقطات السحابية ومزامنة عمليات خط الأساس وإصلاح قيود المخزون بين الأجهزة.\n• إصلاح جذري لتضارب أرصدة المخزن الرئيسي ونقطة البيع في وضع المخزن الواحد ومنع تحوّل الرصيد للسالب مع فلاتر جرد المخزن.\n• إضافة بطاقة إجمالي «لك» و«عليك» في شاشة الحسابات تتحدث تلقائياً حسب التصنيف المحدد مع دعم تعدد العملات."
+  "publishedAt": "2026-12-28T06:52:20Z",
+  "notes": "• توثيق المطور (منير الوصابي 774190040) في شاشة التحديثات وصفحة البداية والقائمة الجانبية وبطاقة الدعم الفني الرسمي.\n• تحسين شريط تصنيفات الحسابات بأيقونات دلالية وتظليل بطاقي خفيف، وتصغير وتلوين زر الثلاث نقاط باللون السماوي، وضغط بطاقات مؤشرات الكمبيوتر.\n• نقل شاشة «التحديثات» إلى القائمة الجانبية لجميع الأدوار، واختصار الإعدادات إلى 6 أقسام نقية، وإزالة الزر العائم فوق التطبيقات نهائياً."
 }

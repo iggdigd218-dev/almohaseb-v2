@@ -24,7 +24,6 @@ import '../data/sync/firebase_auth_service.dart';
 import '../data/sync/google_auth_service.dart';
 import '../data/sync/workspace_service.dart';
 import 'onboarding_screen.dart';
-import '../services/floating_pos_service.dart';
 import 'splash.dart' show SplashScreen;
 import 'trial_ui.dart' show SubscriptionDetailsSection;
 import 'dialogs/inventory_reconcile_dialog.dart';
@@ -40,7 +39,6 @@ import 'logout_flow.dart' show showLogoutRequestsSheet, showSecuredLogout;
 import 'support_chat_screen.dart';
 import 'widgets.dart';
 import 'widgets/accounting_settings_sections.dart';
-import 'widgets/first_visit_tip.dart';
 import '../core/cloud_config.dart';
 import '../core/desktop.dart';
 import '../core/diagnostic_logger.dart';
@@ -793,9 +791,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 contentPadding: EdgeInsets.zero,
                                 leading: const Icon(Icons.swap_horiz),
                                 title: const Text('نوع العملية الافتراضي'),
-                                subtitle: const Text(
-                                  'يُختار تلقائياً عند فتح شاشة إضافة عملية',
-                                ),
+                                dense: true,
                                 trailing: DropdownButton<String>(
                                   value: st['defaultOp'] ?? 'inflow',
                                   underline: const SizedBox.shrink(),
@@ -843,9 +839,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   secondary:
                                       const Icon(Icons.inventory_2_outlined),
                                   title: const Text('تنبيه انخفاض المخزون'),
-                                  subtitle: const Text(
-                                    'تحذير عند بيع صنف وصل لحد إعادة الطلب',
-                                  ),
+                                  dense: true,
                                   value: (st['warnLowStock'] ?? '1') == '1',
                                   onChanged: isVisit
                                       ? null
@@ -861,12 +855,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   contentPadding: EdgeInsets.zero,
                                   secondary:
                                       const Icon(Icons.trending_down_rounded),
-                                  title: const Text(
-                                      'السماح بالبيع عند نفاد الرصيد الدفتري'),
-                                  subtitle: const Text(
-                                    'تفعيل: يسمح ببيع صنف نفد رصيده (حركة سالبة مع '
-                                    'تنبيه). تعطيل: نقطة البيع تمنع الإضافة عند النفاد.',
-                                  ),
+                                  dense: true,
+                                  title: const Text('البيع عند نفاد المخزون'),
                                   value:
                                       (st['allowNegativeStock'] ?? '0') == '1',
                                   onChanged: isVisit
@@ -888,13 +878,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 leading: const Icon(Icons.lock_clock_outlined),
                                 title:
                                     const Text('قفل السجلات المالية القديمة'),
+                                dense: true,
                                 subtitle: Text(
                                   (int.tryParse(st['auditLockDays'] ?? '0') ??
                                               0) <=
                                           0
-                                      ? 'معطل — كل السجلات قابلة للتعديل حسب الصلاحيات'
-                                      : 'السجلات الأقدم من ${st['auditLockDays']} يوماً '
-                                          'مقفلة ضد التعديل والحذف لغير المدير',
+                                      ? 'معطّل'
+                                      : 'أقدم من ${st['auditLockDays']} يوم',
+                                  style: const TextStyle(fontSize: 11.5),
                                 ),
                                 trailing: const Icon(Icons.chevron_left),
                                 onTap: isVisit
@@ -922,10 +913,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 enabled: !isVisit,
                                 leading: const Icon(Icons.pin_outlined),
                                 title: const Text('رمز مشرف نقطة البيع'),
+                                dense: true,
                                 subtitle: Text(
                                   (st['pos.master_pin'] ?? '').trim().isEmpty
-                                      ? 'غير معيّن — مطلوب للموافقة على الخصومات الاستثنائية'
-                                      : 'مُعيّن ومحفوظ بأمان (أرقام سرية للمشرف)',
+                                      ? 'غير معيّن'
+                                      : 'مُعيّن',
+                                  style: const TextStyle(fontSize: 11.5),
                                 ),
                                 trailing: const Icon(Icons.chevron_left),
                                 onTap: isVisit
@@ -1029,10 +1022,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 contentPadding: EdgeInsets.zero,
                                 secondary: const Icon(Icons.fingerprint),
                                 title: const Text('فتح التطبيق بالبصمة'),
+                                dense: true,
                                 subtitle: Text(
-                                  _bioSupported
-                                      ? 'الوسائل المتاحة: $_bioLabel'
-                                      : 'غير متاحة — فعّل بصمة في إعدادات الجهاز',
+                                  _bioSupported ? _bioLabel : 'غير متاحة بالجهاز',
+                                  style: const TextStyle(fontSize: 11.5),
                                 ),
                                 value: _bioSupported &&
                                     (st['biometric'] ?? '0') == '1',
@@ -1062,9 +1055,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 contentPadding: EdgeInsets.zero,
                                 secondary:
                                     const Icon(Icons.lock_clock_outlined),
-                                title: const Text('القفل عند العودة للتطبيق'),
-                                subtitle:
-                                    const Text('يُطلب التحقق بعد كل تصغير'),
+                                dense: true,
+                                title: const Text('القفل عند التصغير'),
                                 value: (st['autoLock'] ?? '0') == '1',
                                 onChanged: (isVisit || (st['biometric'] ?? '0') != '1')
                                     ? null
@@ -1079,8 +1071,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 contentPadding: EdgeInsets.zero,
                                 enabled: !isVisit,
                                 leading: const Icon(Icons.password_rounded, color: Color(0xFF0284C7)),
-                                title: const Text('تغيير كلمة مرور الحساب', style: TextStyle(fontWeight: FontWeight.w700)),
-                                subtitle: const Text('تحديث كلمة المرور لحسابك في السحابة والقاعدة المحلية'),
+                                dense: true,
+                                title: const Text('تغيير كلمة المرور', style: TextStyle(fontWeight: FontWeight.w700)),
                                 trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
                                 onTap: isVisit
                                     ? null
@@ -1181,114 +1173,97 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             ),
                             const SizedBox(height: 12),
                           ],
-                          const _Collapsible(
-                            title: 'الإشعارات اليومية والدوام',
-                            icon: Icons.notifications_active_outlined,
-                            color: Color(0xFF0284C7),
-                            children: [_DailyAndShiftNotificationsSection()],
-                          ),
-                          const SizedBox(height: 18),
-                          // (الزر العائم) أندرويد فقط: فقاعة الاستعلام والبيع
-                          // السريع فوق التطبيقات الأخرى + بلاطة الستارة.
-                          if (PlatformInfo.isAndroid) ...[
-                            const SizedBox(height: 18),
-                            _Collapsible(
-                              title: 'الزر العائم للبيع السريع',
-                              icon: Icons.picture_in_picture_alt_rounded,
-                              color: AppColors.primaryOf(context),
-                              children: const [_FloatingPosSection()],
-                            ),
-                          ],
-                          // (حساب Google) هوية المؤسسة الدائمة — للمدير المسجل فقط.
-                          // لا يُعرض لمستخدم الوضع المحلي غير المسجل لمنع تشتت مسارات الدخول.
+                          // 1. الحساب والاشتراك (Google + الاشتراك المدمج مع زر التحقق)
                           if ((wsOwner || wsMode == 'standalone') &&
                               !isIndividual &&
                               hasEmailLinked) ...[
-                            const SizedBox(height: 18),
                             const _Collapsible(
-                              title: 'حساب المؤسسة',
+                              title: 'الحساب والاشتراك',
                               icon: Icons.account_circle_outlined,
                               color: Color(0xFF059669),
-                              children: [AccountSection()],
-                            ),
-                          ],
-                          // (الاشتراك) تفاصيل الاشتراك: للمدير فقط — حالة الترخيص
-                          // وتاريخ الانتهاء والوقت المتبقي وزر التجديد/الترقية.
-                          if ((wsOwner || wsMode == 'standalone') &&
-                              !isIndividual &&
-                              hasEmailLinked) ...[
-                            const SizedBox(height: 18),
-                            const _Collapsible(
-                              title: 'تفاصيل الاشتراك',
-                              icon: Icons.workspace_premium_outlined,
-                              color: Color(0xFF7C3AED),
-                              children: [SubscriptionDetailsSection()],
-                            ),
-                          ],
-                          // (إدارة الموظفين) طلبات الخروج وإشعارات الأجهزة — لمالك المنشأة فقط
-                          if (wsMode != 'standalone' &&
-                              wsMode != 'member' &&
-                              wsOwner &&
-                              !isIndividual) ...[
-                            const SizedBox(height: 18),
-                            _Collapsible(
-                              title: 'إدارة الموظفين',
-                              icon: Icons.badge_outlined,
-                              color: const Color(0xFF0284C7),
                               children: [
-                                Card(
-                                  child: ListTile(
-                                    enabled: !isVisit,
-                                    leading: const Icon(
-                                      Icons.fact_check_outlined,
-                                      color: Color(0xFF0284C7),
-                                    ),
-                                    title: const Text('طلبات خروج الموظفين'),
-                                    subtitle: const Text(
-                                      'مراجعة طلبات مغادرة الأعضاء',
-                                      style: TextStyle(fontSize: 11.5),
-                                    ),
-                                    trailing: const Icon(Icons.chevron_left),
-                                    onTap: isVisit
-                                        ? null
-                                        : () => showLogoutRequestsSheet(ref),
+                                AccountSection(),
+                                SizedBox(height: 8),
+                                SubscriptionDetailsSection(),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                          // 2. الإشعارات والأدوات السريعة
+                          _Collapsible(
+                            title: 'الإشعارات والأدوات السريعة',
+                            icon: Icons.notifications_active_outlined,
+                            color: const Color(0xFF0284C7),
+                            children: [
+                              if (wsMode != 'standalone' &&
+                                  wsMode != 'member' &&
+                                  wsOwner &&
+                                  !isIndividual) ...[
+                                SwitchListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  secondary: const Icon(
+                                    Icons.notifications_active_outlined,
+                                    color: Color(0xFF059669),
                                   ),
+                                  title: const Text('إشعارات عمليات الأجهزة'),
+                                  value: (st['notify.ownerAllPeerOps'] ?? '1') ==
+                                      '1',
+                                  onChanged: isVisit
+                                      ? null
+                                      : (v) async {
+                                          await ref
+                                              .read(repoProvider)
+                                              .setSetting(
+                                                'notify.ownerAllPeerOps',
+                                                v ? '1' : '0',
+                                              );
+                                          bump(ref);
+                                        },
                                 ),
-                                if (wsOwner) ...[
-                                  const SizedBox(height: 8),
-                                  Card(
-                                    child: SwitchListTile(
-                                      secondary: const Icon(
-                                        Icons.notifications_active_outlined,
-                                        color: Color(0xFF059669),
-                                      ),
-                                      title: const Text(
-                                          'إشعارات فورية لكل عمليات الأجهزة'),
-                                      subtitle: const Text(
-                                        'تنبيه فوري بعمليات الأجهزة الأخرى',
-                                        style: TextStyle(fontSize: 11.5),
-                                      ),
-                                      value: (st['notify.ownerAllPeerOps'] ??
-                                              '1') ==
-                                          '1',
-                                      onChanged: isVisit
-                                          ? null
-                                          : (v) async {
-                                              await ref
-                                                  .read(repoProvider)
-                                                  .setSetting(
-                                                      'notify.ownerAllPeerOps',
-                                                      v ? '1' : '0');
-                                              bump(ref);
-                                            },
-                                    ),
+                                const Divider(height: 1),
+                              ],
+                              const _DailyAndShiftNotificationsSection(),
+                              if (wsMode != 'standalone' &&
+                                  wsMode != 'member' &&
+                                  wsOwner &&
+                                  !isIndividual) ...[
+                                const Divider(height: 1),
+                                ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  enabled: !isVisit,
+                                  leading: const Icon(
+                                    Icons.fact_check_outlined,
+                                    color: Color(0xFF0284C7),
                                   ),
+                                  title: const Text('طلبات خروج الموظفين'),
+                                  trailing: const Icon(Icons.chevron_left),
+                                  onTap: isVisit
+                                      ? null
+                                      : () => showLogoutRequestsSheet(ref),
+                                ),
+                              ],
+                            ],
+                          ),
+                          // 3. الصيانة والفحص (للمالك فقط — دمج فحص صحة البيانات ومطابقة المخزون)
+                          if (canEditOrg) ...[
+                            const SizedBox(height: 12),
+                            _Collapsible(
+                              title: 'الصيانة والفحص',
+                              icon: Icons.monitor_heart_outlined,
+                              color: const Color(0xFF059669),
+                              children: [
+                                const _DataHealthCard(),
+                                if (!isRestaurant) ...[
+                                  const SizedBox(height: 6),
+                                  const _InventoryMaintenanceCard(),
                                 ],
                               ],
                             ),
                           ],
-                          // (الدعم والمساعدة) خدمة العملاء والدردشة المباشرة
-                          const SizedBox(height: 18),
+                          // 4. الدعم والمساعدة (الدردشة المباشرة + واتساب)
+                          const SizedBox(height: 12),
                           _Collapsible(
                             title: 'الدعم والمساعدة',
                             icon: Icons.support_agent_rounded,
@@ -1297,30 +1272,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               Card(
                                 color: AppColors.primarySoftOf(context),
                                 child: ListTile(
+                                  dense: true,
                                   leading: Container(
-                                    width: 38,
-                                    height: 38,
+                                    width: 34,
+                                    height: 34,
                                     decoration: BoxDecoration(
                                       color: AppColors.primaryOf(context),
-                                      borderRadius: BorderRadius.circular(11),
+                                      borderRadius: BorderRadius.circular(10),
                                     ),
                                     child: const Icon(
                                       Icons.chat_bubble_outline_rounded,
                                       color: Colors.white,
-                                      size: 20,
+                                      size: 18,
                                     ),
                                   ),
                                   title: const Text(
-                                    'الدعم الفني والدردشة المباشرة',
+                                    'الدردشة المباشرة',
                                     style: TextStyle(
                                       fontWeight: FontWeight.w800,
-                                      fontSize: 14,
+                                      fontSize: 13.5,
                                     ),
-                                  ),
-                                  subtitle: const Text(
-                                    'محادثة مباشرة ومشفرة مع إدارة النظام داخل التطبيق (نص ورموز).',
-                                    style: TextStyle(
-                                        fontSize: 11.5, height: 1.5),
                                   ),
                                   trailing: const Icon(Icons.chevron_left_rounded),
                                   onTap: () {
@@ -1333,43 +1304,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   },
                                 ),
                               ),
-                              const SizedBox(height: 8),
-                              Card(
-                                color: const Color(0xFFE7F7EE),
-                                child: ListTile(
-                                  leading: Container(
-                                    width: 38,
-                                    height: 38,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF25D366),
-                                      borderRadius: BorderRadius.circular(11),
-                                    ),
-                                    child: const Icon(
-                                      Icons.support_agent_rounded,
-                                      color: Colors.white,
-                                      size: 22,
-                                    ),
-                                  ),
-                                  title: const Text(
-                                    'خدمة العملاء (واتساب)',
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 14,
-                                      color: Color(0xFF128C4B),
-                                    ),
-                                  ),
-                                  subtitle: const Text(
-                                    'تواصل مباشر مع فريق الدعم الفني لأي مساعدة أو استفسار.',
-                                    style: TextStyle(
-                                        fontSize: 11.5,
-                                        height: 1.5,
-                                        color: Color(0xFF128C4B)),
-                                  ),
-                                  trailing: const Icon(
-                                    Icons.open_in_new_rounded,
-                                    color: Color(0xFF128C4B),
-                                  ),
-                                  onTap: () async {
+                              const SizedBox(height: 6),
+                              Builder(
+                                builder: (ctx) {
+                                  final isDark =
+                                      Theme.of(ctx).brightness == Brightness.dark;
+                                  final accent = isDark
+                                      ? const Color(0xFF34D399)
+                                      : const Color(0xFF128C4B);
+                                  Future<void> openSupportWhatsApp() async {
                                     final storeName =
                                         (st['businessName'] ?? '').trim();
                                     final supportMsg = storeName.isEmpty
@@ -1385,91 +1328,146 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                         mode: LaunchMode.externalApplication,
                                       );
                                     }
-                                  },
-                                ),
+                                  }
+
+                                  Future<void> callDeveloper() async {
+                                    final uri = Uri.parse('tel:967774190040');
+                                    final ok = await canLaunchUrl(uri);
+                                    if (ok) {
+                                      await launchUrl(uri);
+                                    }
+                                  }
+
+                                  return Card(
+                                    color: isDark
+                                        ? const Color(0xFF064E3B)
+                                            .withValues(alpha: 0.35)
+                                        : const Color(0xFFE7F7EE),
+                                    child: ListTile(
+                                      dense: true,
+                                      leading: Container(
+                                        width: 34,
+                                        height: 34,
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF25D366),
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                        ),
+                                        child: const Icon(
+                                          Icons.support_agent_rounded,
+                                          color: Colors.white,
+                                          size: 19,
+                                        ),
+                                      ),
+                                      title: Text(
+                                        'الدعم الفني الرسمي',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w800,
+                                          fontSize: 13.5,
+                                          color: accent,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        'تطوير: منير الوصابي 774190040',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppColors.text2Of(ctx),
+                                        ),
+                                      ),
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          IconButton(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            tooltip: 'اتصال مباشر',
+                                            icon: Icon(
+                                              Icons.call_rounded,
+                                              color: accent,
+                                              size: 20,
+                                            ),
+                                            onPressed: callDeveloper,
+                                          ),
+                                          IconButton(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            tooltip: 'واتساب',
+                                            icon: Icon(
+                                              Icons.chat_rounded,
+                                              color: accent,
+                                              size: 20,
+                                            ),
+                                            onPressed: openSupportWhatsApp,
+                                          ),
+                                        ],
+                                      ),
+                                      onTap: openSupportWhatsApp,
+                                    ),
+                                  );
+                                },
                               ),
                             ],
                           ),
-                          // (قانون 2026-09-19) شريط «الترقية إلى مؤسسة» أُزيل:
-                          // إعدادات الفردي محصورة — لا مسارات مؤسسة فيها.
-                          // (دفعة 65) الحساب الفردي: خيار «الانضمام إلى مؤسسة قائمة»
-                          // يبقى متاحاً ومستقلاً لمن يرغب بالعمل تحت إدارة متجر آخر.
+                          // مسارات شرطية (ترقية الفردي / الانضمام / مغادرة المجموعة / صمام الأمان)
                           if (isIndividual && !hasEmailLinked && wsMode != 'member') ...[
-                            const SizedBox(height: 18),
+                            const SizedBox(height: 12),
                             _Collapsible(
-                              title: 'ترقية المنشأة إلى السحابة أو الانضمام لمجموعة',
+                              title: 'السحابة والمجموعة',
                               icon: Icons.cloud_upload_outlined,
                               color: const Color(0xFF0284C7),
                               children: [
-                                Card(
-                                  child: ListTile(
-                                    enabled: !isVisit,
-                                    leading: const Icon(
-                                      Icons.cloud_upload_rounded,
-                                      color: Color(0xFF0284C7),
-                                    ),
-                                    title: const Text(
-                                      'ترقية المنشأة إلى السحابة (حفظ البيانات الحالية)',
-                                      style: TextStyle(fontWeight: FontWeight.w800),
-                                    ),
-                                    subtitle: const Text(
-                                      'ربط الحساب لرفع بياناتك السحابية بأمان',
-                                      style: TextStyle(fontSize: 11.5),
-                                    ),
-                                    trailing: const Icon(Icons.chevron_left),
-                                    onTap: isVisit
-                                        ? null
-                                        : () => showAccountProfileDialog(
-                                            context, ref),
+                                ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  enabled: !isVisit,
+                                  leading: const Icon(
+                                    Icons.cloud_upload_rounded,
+                                    color: Color(0xFF0284C7),
                                   ),
+                                  title: const Text(
+                                    'ترقية المنشأة إلى السحابة',
+                                    style: TextStyle(fontWeight: FontWeight.w700),
+                                  ),
+                                  trailing: const Icon(Icons.chevron_left),
+                                  onTap: isVisit
+                                      ? null
+                                      : () => showAccountProfileDialog(context, ref),
                                 ),
-                                const SizedBox(height: 8),
-                                Card(
-                                  child: ListTile(
-                                    enabled: !isVisit,
-                                    leading: const Icon(
-                                        Icons.group_add_outlined,
-                                        color: Color(0xFF7C3AED)),
-                                    title: const Text(
-                                        'الانضمام إلى مجموعة عبر السحابة'),
-                                    subtitle: const Text(
-                                      'امسح رمز QR أو أدخل رمز الدعوة — يُفعَّل بعد '
-                                      'موافقة المدير.',
-                                      style: TextStyle(
-                                          fontSize: 11.5, height: 1.5),
-                                    ),
-                                    trailing: const Icon(Icons.chevron_left),
-                                    onTap: isVisit
-                                        ? null
-                                        : () => startJoinApprovalFlow(
-                                            context, ref),
+                                const Divider(height: 1),
+                                ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  enabled: !isVisit,
+                                  leading: const Icon(
+                                    Icons.group_add_outlined,
+                                    color: Color(0xFF7C3AED),
                                   ),
+                                  title: const Text('الانضمام إلى مجموعة'),
+                                  trailing: const Icon(Icons.chevron_left),
+                                  onTap: isVisit
+                                      ? null
+                                      : () => startJoinApprovalFlow(context, ref),
                                 ),
                               ],
                             ),
                           ],
                           if (!canEditOrg) ...[
-                            // (دفعة 58 — متطلب 11) «طلب مغادرة المجموعة»: يرسل طلباً
-                            // للمدير عبر السحابة، وبعد موافقته يُفَكّ ارتباط هذا الجهاز
-                            // نظيفاً ويعود مستقلاً.
-                            const SizedBox(height: 18),
+                            const SizedBox(height: 12),
                             _Collapsible(
                               title: 'مغادرة المجموعة',
                               icon: Icons.logout,
                               color: const Color(0xFFEA580C),
                               children: [
                                 ListTile(
+                                  dense: true,
                                   contentPadding: EdgeInsets.zero,
                                   enabled: !isVisit,
-                                  leading: const Icon(Icons.logout,
-                                      color: Color(0xFFEA580C)),
-                                  title: const Text('طلب مغادرة المجموعة'),
-                                  subtitle: const Text(
-                                    'يُرسل طلبك إلى المدير، وبعد موافقته يُفصل جهازك '
-                                    'عن المجموعة وتُحذف بياناتها من جهازك ويعود مستقلاً.',
-                                    style:
-                                        TextStyle(fontSize: 11.5, height: 1.5),
+                                  leading: const Icon(
+                                    Icons.logout,
+                                    color: Color(0xFFEA580C),
                                   ),
+                                  title: const Text('طلب مغادرة المجموعة'),
                                   trailing: const Icon(Icons.chevron_left),
                                   onTap: isVisit
                                       ? null
@@ -1477,33 +1475,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 ),
                               ],
                             ),
-                            // (استرداد طارئ — 2) الاسترداد السيادي للمنشئ: هذا
-                            // الجهاز أنشأ المساحة لكنه ليس المالك حالياً — خيار
-                            // أمان دائم لاسترداد الملكية دون تدخل يدوي في Firebase.
-                            if (ref
-                                    .watch(creatorRecoveryProvider)
-                                    .valueOrNull ==
+                            if (ref.watch(creatorRecoveryProvider).valueOrNull ==
                                 true) ...[
-                              const SizedBox(height: 18),
+                              const SizedBox(height: 12),
                               _Collapsible(
                                 title: 'استرداد ملكية مساحة العمل',
                                 icon: Icons.workspace_premium_outlined,
                                 color: const Color(0xFF7C3AED),
                                 children: [
                                   ListTile(
+                                    dense: true,
                                     contentPadding: EdgeInsets.zero,
                                     enabled: !isVisit,
-                                    leading: const Icon(Icons.workspace_premium,
-                                        color: Color(0xFF7C3AED)),
-                                    title:
-                                        const Text('استرداد ملكية مساحة العمل'),
-                                    subtitle: const Text(
-                                      'أنت منشئ هذه المساحة. إن فقدت الإدارة لأي '
-                                      'سبب يمكنك استردادها فوراً — يُحدَّث السجل '
-                                      'السحابي وتُبثّ الاستعادة لكل الأجهزة.',
-                                      style: TextStyle(
-                                          fontSize: 11.5, height: 1.5),
+                                    leading: const Icon(
+                                      Icons.workspace_premium,
+                                      color: Color(0xFF7C3AED),
                                     ),
+                                    title: const Text('استرداد ملكية مساحة العمل'),
                                     trailing: const Icon(Icons.chevron_left),
                                     onTap: isVisit
                                         ? null
@@ -1512,33 +1500,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 ],
                               ),
                             ],
-                            // (صمام أمان) استرجاع الإدارة: يظهر للمدير السابق فقط
-                            // خلال 24 ساعة من التسليم — ينقذ الموقف إذا تعثر تفعيل
-                            // الإدارة على الجهاز المستلم (جهاز قديم/أندرويد 7).
-                            if (ref
-                                    .watch(reclaimOwnershipProvider)
-                                    .valueOrNull ==
+                            if (ref.watch(reclaimOwnershipProvider).valueOrNull ==
                                 true) ...[
-                              const SizedBox(height: 18),
+                              const SizedBox(height: 12),
                               _Collapsible(
                                 title: 'استرجاع الإدارة (صمام الأمان)',
                                 icon: Icons.settings_backup_restore_rounded,
                                 color: const Color(0xFFB45309),
                                 children: [
                                   ListTile(
+                                    dense: true,
                                     contentPadding: EdgeInsets.zero,
                                     enabled: !isVisit,
                                     leading: const Icon(
-                                        Icons.admin_panel_settings_outlined,
-                                        color: Color(0xFFB45309)),
-                                    title: const Text('استرجاع إدارة الأجهزة'),
-                                    subtitle: const Text(
-                                      'سلّمت الإدارة مؤخراً ولم تُفعَّل على الجهاز '
-                                      'الجديد؟ يمكنك استعادتها من هنا خلال 24 ساعة '
-                                      'من التسليم — تُبثّ الاستعادة لكل الأجهزة.',
-                                      style: TextStyle(
-                                          fontSize: 11.5, height: 1.5),
+                                      Icons.admin_panel_settings_outlined,
+                                      color: Color(0xFFB45309),
                                     ),
+                                    title: const Text('استرجاع إدارة الأجهزة'),
                                     trailing: const Icon(Icons.chevron_left),
                                     onTap: isVisit
                                         ? null
@@ -1548,151 +1526,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               ),
                             ],
                           ],
-                          // (PR-2) صيانة المخزون — للمالك/المدير أو الوضع
-                          // المستقل: إعادة مطابقة الأرصدة من السجل التاريخي
-                          // ودفع التصحيحات للسحابة فوراً (مخفي لنشاط المطاعم).
-                          if (canEditOrg) ...[
-                            const SizedBox(height: 18),
-                            const _Collapsible(
-                              title: 'فحص صحة البيانات',
-                              icon: Icons.monitor_heart_outlined,
-                              color: Color(0xFF059669),
-                              children: [_DataHealthCard()],
-                            ),
-                          ],
-                          if (canEditOrg && !isRestaurant) ...[
-                            const SizedBox(height: 18),
-                            const _Collapsible(
-                              title: 'صيانة المخزون',
-                              icon: Icons.fact_check_outlined,
-                              color: Color(0xFF0284C7),
-                              children: [_InventoryMaintenanceCard()],
-                            ),
-                          ],
-                          const SizedBox(height: 18),
-                          Card(
-                            child: ListTile(
-                              leading: const Icon(
-                                Icons.explore_outlined,
-                                color: Color(0xFF475569),
-                              ),
-                              title: const Text('إعادة الجولة التعريفية'),
-                              subtitle: const Text(
-                                'إظهار التلميحات وبطاقة «بدايتك السريعة» مجدداً',
-                                style: TextStyle(fontSize: 11.5),
-                              ),
-                              trailing: const Icon(Icons.chevron_left),
-                              onTap: () async {
-                                await FirstVisitTips.resetAll();
-                                if (context.mounted) {
-                                  showSnack(
-                                    context,
-                                    'تمت إعادة تفعيل الجولة التعريفية بنجاح',
-                                  );
-                                }
-                              },
-                            ),
-                          ),
                         ]),
-                        // [صفحة جهاز العمل ومعلومات التحديث]
-                        _tabPage([
-                          Consumer(
-                            builder: (ctx, rref, _) {
-                              final stMap = rref.watch(settingsProvider).valueOrNull ?? const {};
-                              final wsModeCur = rref.watch(workspaceModeProvider).valueOrNull ?? 'standalone';
-                              final isLinked = wsModeCur != 'standalone';
-                              final devName = rref.watch(ownDeviceNameProvider).valueOrNull ?? (isLinked ? 'جهاز عضو بالمنشأة' : 'جهاز محلي');
-                              final curU = rref.watch(currentUserProvider).valueOrNull;
-                              final ownDevId = (stMap['sync.deviceId'] ?? '').trim();
-                              return Card(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
-                                        children: [
-                                          Container(
-                                            width: 44,
-                                            height: 44,
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFF0284C7).withValues(alpha: 0.12),
-                                              borderRadius: BorderRadius.circular(12),
-                                            ),
-                                            child: const Icon(Icons.devices_rounded, color: Color(0xFF0284C7), size: 24),
-                                          ),
-                                          const SizedBox(width: 12),
-                                          Expanded(
-                                            child: Column(
-                                              crossAxisAlignment: CrossAxisAlignment.start,
-                                              children: [
-                                                Text(
-                                                  devName,
-                                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
-                                                ),
-                                                const SizedBox(height: 2),
-                                                Text(
-                                                  'المستخدم: ${curU?.name ?? "عضو"} (${curU?.role.label ?? "مستخدم"})',
-                                                  style: TextStyle(fontSize: 12, color: AppColors.text2Of(ctx)),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                            decoration: BoxDecoration(
-                                              color: (isLinked ? const Color(0xFF10B981) : const Color(0xFF64748B)).withValues(alpha: 0.12),
-                                              borderRadius: BorderRadius.circular(8),
-                                            ),
-                                            child: Text(
-                                              isLinked ? 'متصل بالمنشأة' : 'محلي',
-                                              style: TextStyle(
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w800,
-                                                color: isLinked ? const Color(0xFF10B981) : const Color(0xFF64748B),
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      if (ownDevId.isNotEmpty) ...[
-                                        const SizedBox(height: 8),
-                                        Text(
-                                          'معرف الجهاز: $ownDevId',
-                                          style: TextStyle(fontSize: 11, color: AppColors.text3Of(ctx)),
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                          const SizedBox(height: 12),
-                          const UpdateSection(),
-                          const SizedBox(height: 14),
-                          Card(
-                            child: Padding(
-                              padding: const EdgeInsets.all(16),
-                              child: Column(
-                                children: [
-                                  Text(
-                                    'المحاسب',
-                                    style: Theme.of(context).textTheme.titleMedium,
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '$appVersionLabel — تطبيق أصلي بالكامل',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: AppColors.text3Of(context),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ]),
+                        // [صفحة جهاز العمل ومعلومات التحديث — تُفتح الآن من القائمة الجانبية «التحديثات»]
+                        const _DeviceAndUpdatesBody(),
                         // [صفحة إعدادات المحاسبة — PR-D البند أ/2]
                         AccountingSettingsPage(
                           settings: st,
@@ -2181,13 +2017,6 @@ class _SettingsHome extends ConsumerWidget {
       Color(0xFF0F766E),
       5,
     ),
-    (
-      'جهاز العمل والتحديثات',
-      'معلومات الجهاز وتحديثات التطبيق',
-      Icons.devices_other_rounded,
-      Color(0xFF0284C7),
-      4,
-    ),
   ];
 
   @override
@@ -2220,7 +2049,7 @@ class _SettingsHome extends ConsumerWidget {
       if (it.$5 == 0 || it.$5 == 2 || it.$5 == 3) return isAdmin;
       if (it.$5 == 1) return canInvoices;
       if (it.$5 == 5) return canAccounting;
-      return true; // المظهر واللغة وجهاز العمل والتحديثات متاحة للجميع
+      return true; // المظهر واللغة متاحة للجميع
     }).toList();
     final isDesktop = isDesktopLayout(context);
 
@@ -2278,7 +2107,7 @@ class _SettingsHome extends ConsumerWidget {
                 title: 'الإعدادات والنظام',
                 subtitle: isAdmin
                     ? 'تهيئة بيانات المنشأة، الفواتير، المظهر، الأمان، والمزامنة السحابية'
-                    : 'تخصيص اللغة، المظهر، الوضع الليلي، الأصوات، ومعلومات الجهاز',
+                    : 'تخصيص اللغة، المظهر، الوضع الليلي، والأصوات',
                 actions: [
                   if (onSave != null && (isAdmin || canInvoices))
                     FilledButton.icon(
@@ -3286,170 +3115,188 @@ class _AutoBackupControlsState extends ConsumerState<_AutoBackupControls> {
   }
 }
 
-/// (أندرويد فقط) مفتاح تشغيل الزر العائم للاستعلام والبيع السريع.
-///
-/// الحالة تُحفظ في SharedPreferences **محلياً على هذا الجهاز فقط** — لا تُزامن
-/// مع بقية الأجهزة لأنها صلاحية نظام تخصّ الجهاز نفسه.
-class _FloatingPosSection extends StatefulWidget {
-  const _FloatingPosSection();
-
-  @override
-  State<_FloatingPosSection> createState() => _FloatingPosSectionState();
-}
-
-class _FloatingPosSectionState extends State<_FloatingPosSection> {
-  bool? _enabled;
-  bool _permission = false;
-  bool _busy = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    final enabled = await FloatingPosService.isEnabled();
-    final perm = await FloatingPosService.instance.hasPermission();
-    if (!mounted) return;
-    setState(() {
-      _enabled = enabled;
-      _permission = perm;
-    });
-  }
-
-  Future<void> _setOn(bool value) async {
-    setState(() => _busy = true);
-    if (value) {
-      var perm = await FloatingPosService.instance.hasPermission();
-      if (!perm) perm = await FloatingPosService.instance.requestPermission();
-      if (!perm) {
-        if (mounted) {
-          setState(() {
-            _busy = false;
-            _permission = false;
-            _enabled = false;
-          });
-          showSnack(
-            context,
-            'يجب منح صلاحية «الظهور فوق التطبيقات الأخرى» من شاشة أندرويد.',
-            error: true,
-          );
-        }
-        await FloatingPosService.setEnabled(false);
-        return;
-      }
-      final ok = await FloatingPosService.instance.show();
-      if (!ok) {
-        if (mounted) {
-          setState(() {
-            _busy = false;
-            _enabled = false;
-          });
-          showSnack(context, 'تعذّر تشغيل الزر العائم.', error: true);
-        }
-        await FloatingPosService.setEnabled(false);
-        return;
-      }
-      await FloatingPosService.setEnabled(true);
-      if (mounted) {
-        showSnack(context, 'تم تشغيل الزر العائم ⚡');
-      }
-    } else {
-      await FloatingPosService.instance.hide();
-      await FloatingPosService.setEnabled(false);
-    }
-    if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _enabled = value;
-      if (value) _permission = true;
-    });
-  }
+/// شاشة مستقلة لمعلومات جهاز العمل وتحديثات التطبيق (متاحة لجميع الأدوار من القائمة الجانبية).
+class DeviceAndUpdatesScreen extends StatelessWidget {
+  const DeviceAndUpdatesScreen({super.key});
 
   @override
   Widget build(BuildContext context) {
-    if (_enabled == null) {
-      return const SizedBox(
-        height: 48,
-        child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-      );
-    }
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              secondary: Icon(Icons.picture_in_picture_alt_rounded,
-                  color: AppColors.primaryOf(context)),
-              title: const Text(
-                'تفعيل الزر العائم للبيع السريع فوق التطبيقات',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
-              ),
-              subtitle: Text(
-                _permission
-                    ? 'الفقاعة تبقى ظاهرة فوق أي تطبيق للاستعلام الفوري والبيع.'
-                    : 'صلاحية «الظهور فوق التطبيقات» غير ممنوحة حالياً.',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: _permission
-                      ? AppColors.text2Of(context)
-                      : AppColors.dangerOf(context),
-                ),
-              ),
-              value: _enabled!,
-              onChanged: _busy ? null : _setOn,
-            ),
-            if (!_permission) ...[
-              const SizedBox(height: 4),
-              FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: AppColors.primaryOf(context),
-                ),
-                onPressed: _busy
-                    ? null
-                    : () async {
-                        final granted = await FloatingPosService
-                            .instance
-                            .requestPermission();
-                        if (!mounted) return;
-                        setState(() => _permission = granted);
-                        if (granted) {
-                          await FloatingPosService.instance.show();
-                          await FloatingPosService.setEnabled(true);
-                          if (mounted) {
-                            setState(() => _enabled = true);
-                          }
-                        }
-                      },
-                icon: const Icon(Icons.security_rounded, size: 16),
-                label: const Text('منح صلاحية الظهور'),
-              ),
-            ],
-            const SizedBox(height: 6),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(Icons.info_outline_rounded,
-                    size: 15, color: AppColors.primaryOf(context)),
-                const SizedBox(width: 6),
-                const Expanded(
-                  child: Text(
-                    'يمكنك أيضاً تفعيل واستخدام الميزة مباشرة من لوحة '
-                    'الإعدادات السريعة (الستارة) أعلى هاتفك عبر بلاطة '
-                    '«استعلام المحاسب».',
-                    style: TextStyle(fontSize: 10.5, height: 1.6),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-          ],
-        ),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Scaffold(
+      backgroundColor: isDark ? AppColors.dBg : Colors.white,
+      appBar: AppBar(
+        backgroundColor: isDark ? AppColors.dSurface : Colors.white,
+        surfaceTintColor: Colors.transparent,
+        title: Text(context.tr('التحديثات')),
       ),
+      body: const _DeviceAndUpdatesBody(),
+    );
+  }
+}
+
+class _DeviceAndUpdatesBody extends StatelessWidget {
+  const _DeviceAndUpdatesBody();
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isDesktop = isDesktopLayout(context);
+        final list = ListView(
+          padding: EdgeInsets.fromLTRB(
+            isDesktop ? 24 : 14,
+            isDesktop ? 18 : 14,
+            isDesktop ? 24 : 14,
+            120,
+          ),
+          children: [
+            Consumer(
+              builder: (ctx, rref, _) {
+                final stMap =
+                    rref.watch(settingsProvider).valueOrNull ?? const {};
+                final wsModeCur =
+                    rref.watch(workspaceModeProvider).valueOrNull ??
+                        'standalone';
+                final isLinked = wsModeCur != 'standalone';
+                final devName = rref.watch(ownDeviceNameProvider).valueOrNull ??
+                    (isLinked ? 'جهاز عضو بالمنشأة' : 'جهاز محلي');
+                final curU = rref.watch(currentUserProvider).valueOrNull;
+                final ownDevId = (stMap['sync.deviceId'] ?? '').trim();
+                return Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              width: 44,
+                              height: 44,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0284C7)
+                                    .withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: const Icon(
+                                Icons.devices_rounded,
+                                color: Color(0xFF0284C7),
+                                size: 24,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    devName,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 15,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    'المستخدم: ${curU?.name ?? "عضو"} (${curU?.role.label ?? "مستخدم"})',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: AppColors.text2Of(ctx),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: (isLinked
+                                        ? const Color(0xFF10B981)
+                                        : const Color(0xFF64748B))
+                                    .withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                isLinked ? 'متصل بالمنشأة' : 'محلي',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                  color: isLinked
+                                      ? const Color(0xFF10B981)
+                                      : const Color(0xFF64748B),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (ownDevId.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            'معرف الجهاز: $ownDevId',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: AppColors.text3Of(ctx),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 12),
+            const UpdateSection(),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  children: [
+                    Text(
+                      'المحاسب',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      appVersionLabel,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: AppColors.text3Of(context),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'تطوير: منير الوصابي 774190040',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.text3Of(context),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+        final content = isDesktop
+            ? Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 920),
+                  child: list,
+                ),
+              )
+            : list;
+        return ColoredBox(
+          color: isDark ? AppColors.dBg : Colors.white,
+          child: content,
+        );
+      },
     );
   }
 }
@@ -3581,11 +3428,8 @@ class _DataHealthCard extends StatelessWidget {
           Icons.monitor_heart_outlined,
           color: Color(0xFF059669),
         ),
+        dense: true,
         title: const Text('فحص صحة البيانات'),
-        subtitle: const Text(
-          'مطابقة الأرصدة والمخازن والمزامنة (قراءة فقط)',
-          style: TextStyle(fontSize: 11.5),
-        ),
         trailing: const Icon(Icons.chevron_left),
         onTap: () {
           Navigator.of(context).push(
@@ -3677,11 +3521,8 @@ class _InventoryMaintenanceCard extends ConsumerWidget {
           Icons.fact_check_outlined,
           color: Color(0xFF0284C7),
         ),
-        title: const Text('إعادة مطابقة المخزون'),
-        subtitle: const Text(
-          'معاينة الفروقات واعتماد المحدد فقط مع لقطة أمان',
-          style: TextStyle(fontSize: 11.5),
-        ),
+        dense: true,
+        title: const Text('مطابقة المخزون'),
         trailing: const Icon(Icons.chevron_left),
         onTap: isVisit ? null : () => _run(context, ref),
       ),
@@ -3745,13 +3586,8 @@ class _DailyAndShiftNotificationsSectionState
           key: const ValueKey('settings_daily_notify_switch'),
           contentPadding: EdgeInsets.zero,
           secondary: const Icon(Icons.trending_up_rounded, color: Color(0xFF10B981)),
-          title: const Text('إشعار إجمالي المبيعات اليومية'),
-          subtitle: Text(
-            cfg.dailyEnabled
-                ? 'مفعّل — يُرسل ملخص المبيعات عند ${cfg.arabicDailyTimeLabel} بالتوقيت المحلي (لا يظهر إذا كانت المبيعات صفراً)'
-                : 'معطّل حالياً — لن يتم إرسال ملخص المبيعات اليومي',
-            style: const TextStyle(fontSize: 11.5, height: 1.45),
-          ),
+          dense: true,
+          title: const Text('ملخص المبيعات اليومي'),
           value: cfg.dailyEnabled,
           onChanged: isVisit
               ? null
@@ -3769,11 +3605,11 @@ class _DailyAndShiftNotificationsSectionState
             contentPadding: EdgeInsets.zero,
             enabled: !isVisit,
             leading: const Icon(Icons.nightlight_round, color: Color(0xFF6366F1)),
-            title: const Text('وقت إشعار المبيعات اليومية'),
+            dense: true,
+            title: const Text('وقت الملخص'),
             subtitle: Text(
-              'الموعد الحالي: ${cfg.arabicDailyTimeLabel} (${cfg.formattedDailyTime}) • '
-              'الافتراضي 12:00 منتصف الليل لإغلاق اليوم كاملاً دون تبكير.',
-              style: const TextStyle(fontSize: 11.5, height: 1.45),
+              cfg.arabicDailyTimeLabel,
+              style: const TextStyle(fontSize: 11.5),
             ),
             trailing: const Icon(Icons.chevron_left),
             onTap: isVisit
@@ -3826,11 +3662,8 @@ class _DailyAndShiftNotificationsSectionState
             key: const ValueKey('settings_shift_notify_switch'),
             contentPadding: EdgeInsets.zero,
             secondary: const Icon(Icons.schedule_rounded, color: Color(0xFF0284C7)),
+            dense: true,
             title: const Text('تنبيه نهاية الدوام'),
-            subtitle: const Text(
-              'تذكير اختياري في وقت محدد',
-              style: TextStyle(fontSize: 11.5),
-            ),
             value: cfg.shiftEnabled,
             onChanged: isVisit
                 ? null
@@ -3848,7 +3681,8 @@ class _DailyAndShiftNotificationsSectionState
               contentPadding: EdgeInsets.zero,
               enabled: !isVisit,
               leading: const Icon(Icons.access_time_filled_rounded, color: Color(0xFF0EA5E9)),
-              title: const Text('موعد تنبيه نهاية الدوام'),
+              dense: true,
+              title: const Text('وقت نهاية الدوام'),
               subtitle: Text(
                 cfg.arabicShiftTimeLabel,
                 style: const TextStyle(fontSize: 11.5),
