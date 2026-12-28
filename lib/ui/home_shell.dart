@@ -300,6 +300,22 @@ class _HomeShellState extends ConsumerState<HomeShell>
     // 🌐 مركز التحكم السحابي ومراقب الانضمام — يعملان فقط عند الجاهزية السحابية الفعلية
     unawaited(() async {
       final repo = ref.read(repoProvider);
+      try {
+        final st = await repo.settings();
+        final ownDevId = (st['sync.deviceId'] ?? '').trim();
+        if (ownDevId.isNotEmpty) {
+          final db = await repo.database;
+          await db.update(
+            'devices',
+            {
+              'app_version': appFullVersion,
+              'last_seen_at': DateTime.now().toIso8601String(),
+            },
+            where: 'id = ?',
+            whereArgs: [ownDevId],
+          );
+        }
+      } catch (_) {}
       if (await SubscriptionGuard.isWorkspaceCloudReady(repo)) {
         if (!mounted) return;
         CloudControlService.instance.startPeriodicHeartbeat(repo);
@@ -1823,6 +1839,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
       workspaceTitle: bizName,
       facilityName: effectiveFacility,
       deviceId: devId,
+      canManageWarehouses:
+          isOwner || (me?.can('manage_warehouses') ?? false),
       onOpenSyncOps: allowSync
           ? () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
@@ -1872,11 +1890,27 @@ class _HomeShellState extends ConsumerState<HomeShell>
         Icons.receipt_long_outlined,
         const VouchersScreen(),
       ),
-      onOpenWarehouses: () => pushUtilityScreen(
-        'إدارة المخازن',
-        Icons.warehouse_outlined,
-        const WarehousesScreen(),
-      ),
+      onOpenWarehouses: () async {
+        final repo = ref.read(repoProvider);
+        final allowed = await repo.isWorkspaceOwner() ||
+            await repo.can('manage_warehouses');
+        if (!allowed) {
+          if (mounted) {
+            showSnack(
+              context,
+              'ليست لديك صلاحية إدارة المخازن والتحويلات.',
+              error: true,
+            );
+          }
+          return;
+        }
+        if (!mounted) return;
+        pushUtilityScreen(
+          'إدارة المخازن',
+          Icons.warehouse_outlined,
+          const WarehousesScreen(),
+        );
+      },
       onOpenCashboxes: () => pushUtilityScreen(
         'إدارة الصناديق',
         Icons.account_balance_wallet_outlined,
@@ -5360,6 +5394,53 @@ class _Drawer extends ConsumerWidget {
                       isRestaurant: isRestaurant,
                     ),
                   ],
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Material(
+                      color: Colors.transparent,
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () {
+                          Navigator.pop(context);
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const DeviceAndUpdatesScreen(),
+                            ),
+                          );
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 11,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.system_update_rounded,
+                                color: Color(0xFF0284C7),
+                                size: 22,
+                              ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Text(
+                                  context.tr('التحديثات'),
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.textOf(context),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                   if (isMasterAdmin)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 3),
@@ -5427,13 +5508,27 @@ class _Drawer extends ConsumerWidget {
             ),
             const Divider(height: 1),
             Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text(
-                appVersionLabel,
-                style: TextStyle(
-                  fontSize: 10.5,
-                  color: AppColors.text3Of(context),
-                ),
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    appVersionLabel,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      color: AppColors.text3Of(context),
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'تطوير: منير الوصابي 774190040',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.text3Of(context),
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
@@ -5715,9 +5810,9 @@ class DrawerItems {
         if (s == AppScreen.cashboxes || s == AppScreen.employees) {
           return isAdmin || isAccountant;
         }
-        // المخازن والتحويلات: للمدير والمحاسب ومن يملك تعديل العمليات والجرد.
+        // المخازن والتحويلات: للمالك أو من يملك صلاحية manage_warehouses صراحةً فقط.
         if (s == AppScreen.warehouses) {
-          return isAdmin || isAccountant || can('edit_tx');
+          return isOwner || (user?.can('manage_warehouses') ?? false);
         }
         // العملات: صلاحية إدارة العملات.
         if (s == AppScreen.currencies) return can('manage_currencies');
